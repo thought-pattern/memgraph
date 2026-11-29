@@ -1,7 +1,17 @@
-from mage.constraint_programming.solver import (  # noqa: F401, F402, F403
+"""Public API for the constraint programming package."""
+
+from mage.constraint_programming.solver import (
     GekkoMatchingProblem,
     GekkoMPSolver,
     GreedyMatchingProblem,
     GreedyMPSolver,
 )
-from mage.constraint_programming.vrp_cp_solver import VRPConstraintProgrammingSolver  # noqa: F401, F402, F403
+from mage.constraint_programming.vrp_cp_solver import VRPConstraintProgrammingSolver
+
+__all__ = [
+    "GekkoMatchingProblem",
+    "GekkoMPSolver",
+    "GreedyMatchingProblem",
+    "GreedyMPSolver",
+    "VRPConstraintProgrammingSolver",
+]
