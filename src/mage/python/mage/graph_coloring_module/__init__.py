@@ -2,8 +2,8 @@
 
 from mage.graph_coloring_module.algorithms.algorithm import Algorithm
 from mage.graph_coloring_module.algorithms.greedy.LDO import LDO
-from mage.graph_coloring_module.algorithms.greedy.random import Random
 from mage.graph_coloring_module.algorithms.greedy.SDO import SDO
+from mage.graph_coloring_module.algorithms.greedy.random import Random
 from mage.graph_coloring_module.algorithms.meta_heuristics.parallel_algorithm import ParallelAlgorithm
 from mage.graph_coloring_module.algorithms.meta_heuristics.quantum_annealing import QA
 from mage.graph_coloring_module.components.chain_chunk import ChainChunk
