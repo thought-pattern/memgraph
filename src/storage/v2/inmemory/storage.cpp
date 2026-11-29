@@ -3518,6 +3518,9 @@ void InMemoryStorage::SetStorageMode(StorageMode new_storage_mode) {
       });
       snapshot_progress_.Start();
       auto const reset_mode_change_progress = utils::OnScopeExit{[this] { snapshot_progress_.Reset(); }};
+      // See the pins in CreateSnapshot: the vector index snapshot walks raw vertex and edge pointers.
+      auto const vertex_pin = MakeVertexPin();
+      auto const edge_pin = MakeEdgePin();
       const auto snapshot_path = durability::CreateSnapshot(this,
                                                             txn,
                                                             recovery_.snapshot_directory_,
@@ -5136,6 +5139,12 @@ std::expected<std::filesystem::path, InMemoryStorage::CreateSnapshotError> InMem
     if (!force && last_snapshot_digest_ == current_digest)
       return std::unexpected{CreateSnapshotError::NothingNewToWrite};
   }
+
+  // The vector index snapshot walks raw vertex and edge pointers while it holds no index lock, because it must take
+  // entity locks first and the index lock second, like property writers do. Garbage collection retires an object
+  // only after it has dropped it from the vector indices; these pins keep that memory alive until the snapshot ends.
+  auto const vertex_pin = MakeVertexPin();
+  auto const edge_pin = MakeEdgePin();
 
   const auto snapshot_path = durability::CreateSnapshot(this,
                                                         transaction,

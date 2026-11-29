@@ -572,6 +572,15 @@ void VectorIndex::SerializeAllVectorIndices(durability::BaseEncoder *encoder, st
     if (size > 0) {
       mg_index.index.export_keys(candidates.data(), 0, size);
     }
+    auto const dimensions = mg_index.index.dimensions();
+
+    // Lock order is vertex lock first, index lock second: property writers hold the vertex lock exclusively while
+    // they update the index. The index lock must therefore not be held while vertex locks are taken below.
+    // Releasing it is safe: a writer links a delta onto the vertex before it touches the index, so the visibility
+    // reconstruction below does not need the index membership to stay frozen, and the caller keeps vertex memory
+    // pinned (InMemoryStorage::MakeVertexPin) so a candidate cannot be freed while the index lock is not held.
+    guard.unlock();
+
     std::unordered_set<Vertex *> seen(candidates.begin(), candidates.end());
     for (auto *dv : delta_vertices) {
       if (seen.insert(dv).second) {
@@ -581,7 +590,7 @@ void VectorIndex::SerializeAllVectorIndices(durability::BaseEncoder *encoder, st
 
     std::vector<std::pair<uint64_t, utils::small_vector<double>>> visible_entries;
     visible_entries.reserve(candidates.size());
-    utils::small_vector<double> live_buffer(mg_index.index.dimensions());
+    utils::small_vector<double> live_buffer(dimensions);
 
     for (auto *vertex : candidates) {
       if (vertex == nullptr || vertex->gid.AsUint() >= unused_vertex_gid) continue;
@@ -598,6 +607,8 @@ void VectorIndex::SerializeAllVectorIndices(durability::BaseEncoder *encoder, st
         labels = vertex->labels;
         prop = vertex->properties.GetProperty(spec.property);
         if (prop.IsVectorIndexId() && prop.ValueVectorIndexList().empty()) {
+          // The vector lives only in the index: read it under a short index lock taken inside the vertex lock.
+          auto index_guard = utils::SharedResourceLockGuard(mg_index.mutex, utils::SharedResourceLockGuard::READ_ONLY);
           if (mg_index.index.get(vertex, live_buffer.data())) {
             prop.ValueVectorIndexList() = live_buffer;
           }

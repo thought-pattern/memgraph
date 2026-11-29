@@ -811,22 +811,40 @@ void VectorEdgeIndex::SerializeAllVectorEdgeIndices(durability::BaseEncoder *enc
       }
     }
 
-    std::vector<std::pair<uint64_t, utils::small_vector<double>>> visible_entries;
-    visible_entries.reserve(candidates.size());
-    utils::small_vector<double> live_buffer(mg_index.index.dimensions());
-    auto ep_lock = std::shared_lock{edge_endpoints_mutex_};
+    // Resolve the edge type of every candidate while the index lock still holds the membership steady: a writer
+    // that drops an edge from the index also erases its endpoints, so this cannot be looked up later.
+    std::vector<Edge *> matching_edges;
+    matching_edges.reserve(candidates.size());
+    {
+      auto ep_lock = std::shared_lock{edge_endpoints_mutex_};
+      for (auto *edge : candidates) {
+        if (edge == nullptr || edge->gid.AsUint() >= unused_edge_gid) continue;
 
-    for (auto *edge : candidates) {
-      if (edge == nullptr || edge->gid.AsUint() >= unused_edge_gid) continue;
-
-      std::optional<EdgeTypeId> edge_type;
-      if (auto ep_it = edge_endpoints_.find(edge); ep_it != edge_endpoints_.end()) {
-        edge_type = ep_it->second.edge_type;
-      } else if (auto de_it = delta_edges.find(edge); de_it != delta_edges.end()) {
-        edge_type = de_it->second;
+        std::optional<EdgeTypeId> edge_type;
+        if (auto ep_it = edge_endpoints_.find(edge); ep_it != edge_endpoints_.end()) {
+          edge_type = ep_it->second.edge_type;
+        } else if (auto de_it = delta_edges.find(edge); de_it != delta_edges.end()) {
+          edge_type = de_it->second;
+        }
+        if (!edge_type || !spec.edge_type_filter.Matches(*edge_type)) continue;
+        matching_edges.push_back(edge);
       }
-      if (!edge_type || !spec.edge_type_filter.Matches(*edge_type)) continue;
+    }
+    auto const dimensions = mg_index.index.dimensions();
 
+    // Lock order is edge lock first, index lock second, endpoints lock last: property writers hold the edge lock
+    // exclusively while they update the index and then the endpoints. Neither the index lock nor the endpoints
+    // lock may be held while edge locks are taken below. Releasing the index lock is safe: a writer links a delta
+    // onto the edge before it touches the index, so the visibility reconstruction below does not need the index
+    // membership to stay frozen, and the caller keeps edge memory pinned (InMemoryStorage::MakeEdgePin) so a
+    // candidate cannot be freed while the index lock is not held.
+    guard.unlock();
+
+    std::vector<std::pair<uint64_t, utils::small_vector<double>>> visible_entries;
+    visible_entries.reserve(matching_edges.size());
+    utils::small_vector<double> live_buffer(dimensions);
+
+    for (auto *edge : matching_edges) {
       bool exists = true;
       bool deleted = false;
       Delta *delta = nullptr;
@@ -837,6 +855,8 @@ void VectorEdgeIndex::SerializeAllVectorEdgeIndices(durability::BaseEncoder *enc
         delta = edge->delta();
         prop = edge->properties.GetProperty(spec.property);
         if (prop.IsVectorIndexId() && prop.ValueVectorIndexList().empty()) {
+          // The vector lives only in the index: read it under a short index lock taken inside the edge lock.
+          auto index_guard = utils::SharedResourceLockGuard(mg_index.mutex, utils::SharedResourceLockGuard::READ_ONLY);
           if (mg_index.index.get(edge, live_buffer.data())) {
             prop.ValueVectorIndexList() = live_buffer;
           }

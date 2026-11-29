@@ -327,8 +327,8 @@ class VectorEdgeIndex {
   std::shared_ptr<VectorEdgeIndexContainer> index_ = std::make_shared<VectorEdgeIndexContainer>();
 
   mutable std::unordered_map<Edge *, EdgeEndpoints> edge_endpoints_;
-  // Lock order: mg_index.mutex → edge_endpoints_mutex_ (never acquire mg_index.mutex while holding
-  // edge_endpoints_mutex_)
+  // Lock order: edge lock → mg_index.mutex → edge_endpoints_mutex_ (never acquire mg_index.mutex while holding
+  // edge_endpoints_mutex_, and never acquire an edge lock while holding either of them)
   mutable std::shared_mutex edge_endpoints_mutex_;
 };
 
