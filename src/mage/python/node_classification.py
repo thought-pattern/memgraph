@@ -631,20 +631,19 @@ def load_model(ctx: mgp.ProcCtx, num: int = 0) -> mgp.Record(path=str, status=st
     checkpoint = torch_load(path_to_load_model, map_location=device, weights_only=False)
     if not isinstance(checkpoint, dict):
         raise ValueError(f"Checkpoint {path_to_load_model} is not a checkpoint dictionary.")
+    missing = [key for key in (*CHECKPOINT_TASK_FIELDS, CHECKPOINT_STATE_DICT) if key not in checkpoint]
+    if missing:
+        raise ValueError(f"Checkpoint {path_to_load_model} does not record {', '.join(missing)}.")
+    if not isinstance(checkpoint.get(HeteroParams.INV_LABEL_REINDEXING), dict) or not checkpoint.get(
+        HeteroParams.INV_LABEL_REINDEXING
+    ):
+        raise ValueError(f"Checkpoint {path_to_load_model} does not record a valid class vocabulary.")
 
     candidate = deepcopy(current_values)
-    if CHECKPOINT_STATE_DICT in checkpoint:
-        missing = [key for key in CHECKPOINT_TASK_FIELDS if key not in checkpoint]
-        if missing:
-            raise ValueError(f"Checkpoint {path_to_load_model} does not record {', '.join(missing)}.")
-        candidate.update({key: deepcopy(checkpoint.get(key, default)) for key, default in CHECKPOINT_TASK_FIELDS.items()})
-        candidate[OtherParams.DEVICE_TYPE] = device
-        loaded_model = hetero_network_from_values(candidate)
-        loaded_model.load_state_dict(checkpoint[CHECKPOINT_STATE_DICT])
-    else:
-        declare_data_into(ctx, candidate)
-        loaded_model = hetero_network_from_values(candidate)
-        loaded_model.load_state_dict(checkpoint)
+    candidate.update({key: deepcopy(checkpoint.get(key, default)) for key, default in CHECKPOINT_TASK_FIELDS.items()})
+    candidate[OtherParams.DEVICE_TYPE] = device
+    loaded_model = hetero_network_from_values(candidate)
+    loaded_model.load_state_dict(checkpoint.get(CHECKPOINT_STATE_DICT, {}))
 
     model = loaded_model
     current_values = candidate

@@ -441,22 +441,16 @@ def test_set_role_syntax_variations(memgraph):
     memgraph.execute("SET ROLES FOR test_user TO role1, role2;")
 
     # Test SET ROLE with database-specific clause
-    try:
+    with pytest.raises(Exception):
         memgraph.execute("SET ROLE FOR test_user TO role1, role2 ON db1, db2;")
-        assert False, "Expected exception"
-    except Exception as e:
-        pass
 
     memgraph.execute("CREATE DATABASE db1;")
     memgraph.execute("CREATE DATABASE db2;")
     memgraph.execute("CREATE DATABASE db3;")
 
     # Test SET ROLES with database-specific clause
-    try:
+    with pytest.raises(Exception):
         memgraph.execute("SET ROLES FOR test_user TO role1, role2, role3 ON db1, db2, db3;")
-        assert False, "Expected exception"
-    except Exception as e:
-        pass
 
     memgraph.execute("GRANT DATABASE db1 TO role1;")
     memgraph.execute("GRANT DATABASE db2 TO role1;")
@@ -660,8 +654,11 @@ def test_role_syntax_compatibility(memgraph):
     memgraph.execute("SET ROLES FOR test_user TO role1, role2;")
     results2 = list(memgraph.execute_and_fetch("SHOW ROLES FOR test_user;"))
 
-    # Both should show the same roles
-    assert len(results1) == len(results2)
+    # Both should show the exact same expected roles
+    roles1 = sorted(row["role"] for row in results1)
+    roles2 = sorted(row["role"] for row in results2)
+    assert roles1 == ["role1", "role2"]
+    assert roles2 == roles1
 
     # Test that CLEAR ROLE and CLEAR ROLES work the same
     memgraph.execute("CLEAR ROLE FOR test_user;")
@@ -671,8 +668,9 @@ def test_role_syntax_compatibility(memgraph):
     memgraph.execute("CLEAR ROLES FOR test_user;")
     results4 = list(memgraph.execute_and_fetch("SHOW ROLES FOR test_user;"))
 
-    # Both should clear the roles
-    assert len(results3) == len(results4)
+    # Both should clear all roles
+    assert results3 == []
+    assert results4 == []
 
     # Clean up
     memgraph.execute("DROP USER test_user;")
@@ -794,6 +792,7 @@ def test_show_databases_for_user_and_role(memgraph):
     # We want to check that architect can access all except db1 (i.e., all except denied)
     # For this test, since only db1 is denied, and grants is "*", the accessible dbs are all except db1.
     # But for the test setup, only db1, db2, db3 exist, so accessible = db2, db3
+    assert len(result) == 1, f"Expected 1 database privilege row for architect, got {result}"
     for row in result:
         grants = row.get("grants", [])
         denies = row.get("denies", [])
@@ -802,6 +801,7 @@ def test_show_databases_for_user_and_role(memgraph):
         assert denies == ["db2"], f"architect should see only db2, got {denies}"
 
     result = list(memgraph.execute_and_fetch("SHOW DATABASE PRIVILEGES FOR moderator;"))
+    assert len(result) == 1, f"Expected 1 database privilege row for moderator, got {result}"
     for row in result:
         grants = row.get("grants", [])
         denies = row.get("denies", [])
@@ -810,6 +810,7 @@ def test_show_databases_for_user_and_role(memgraph):
 
     # As admin, check SHOW DATABASES FOR <user>
     result = list(memgraph.execute_and_fetch("SHOW DATABASE PRIVILEGES FOR alice;"))
+    assert len(result) == 1, f"Expected 1 database privilege row for alice, got {result}"
     for row in result:
         grants = row.get("grants", [])
         denies = row.get("denies", [])
@@ -817,6 +818,7 @@ def test_show_databases_for_user_and_role(memgraph):
         assert denies == ["db2"], f"alice should see no denies, got {denies}"
 
     result = list(memgraph.execute_and_fetch("SHOW DATABASE PRIVILEGES FOR bob;"))
+    assert len(result) == 1, f"Expected 1 database privilege row for bob, got {result}"
     for row in result:
         grants = row.get("grants", [])
         denies = row.get("denies", [])

@@ -82,6 +82,7 @@ def create_indices_and_constraints() -> None:
 
 def import_data(s3_secret: str) -> None:
     s3_base = f"s3://{S3_BUCKET}/{S3_DATASET_PATH}"
+    import_params = {"setup_queries": [s3_secret]}
 
     imports = [
         (
@@ -90,7 +91,7 @@ def import_data(s3_secret: str) -> None:
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/concepts.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (n:Concept {{concept_id: row.concept_id}})
 SET n += row;""",
@@ -101,7 +102,7 @@ SET n += row;""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/journals.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (n:Journal {{journal_name: row.journal_name}})
 SET n += row;""",
@@ -112,7 +113,7 @@ SET n += row;""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/publications.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (n:Publication {{doi: row.doi}});""",
         ),
@@ -122,7 +123,7 @@ MERGE (n:Publication {{doi: row.doi}});""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/publish_dates.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (n:Date {{publish_date: row.publish_date}})
 SET n += row;""",
@@ -133,7 +134,7 @@ SET n += row;""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/sections.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (n:Section {{section_id: row.section_id}})
 SET n += row;""",
@@ -144,7 +145,7 @@ SET n += row;""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/authors.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (n:Author {{author_id: row.author_id}})
 SET n += row;""",
@@ -155,7 +156,7 @@ SET n += row;""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/rel_authored_by.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (a:Author {{author_id: row.author_id}})
 MERGE (p:Publication {{doi: row.publication_doi}})
@@ -167,7 +168,7 @@ MERGE (p)-[:AUTHORED_BY]->(a);""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/rel_cites_paper.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (citing:Publication {{doi: row.citing_doi}})
 MERGE (cited:Publication {{doi: row.cited_doi}})
@@ -179,7 +180,7 @@ MERGE (citing)-[:CITES]->(cited);""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/rel_part_of.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (section:Section {{section_id: row.section_id}})
 MERGE (publication:Publication {{doi: row.publication_doi}})
@@ -191,7 +192,7 @@ MERGE (section)-[:PART_OF]->(publication);""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/rel_published_in.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (journal:Journal {{journal_name: row.journal_name}})
 MERGE (publication:Publication {{doi: row.publication_doi}})
@@ -203,7 +204,7 @@ MERGE (publication)-[:PUBLISHED_IN]->(journal);""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/rel_published_on.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (publication:Publication {{doi: row.publication_doi}})
 MERGE (d:Date {{publish_date: row.publish_date}})
@@ -215,7 +216,7 @@ MERGE (publication)-[:PUBLISHED_ON]->(d);""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/rel_references.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (concept:Concept {{concept_id: row.concept_id}})
 MERGE (section:Section {{section_id: row.section_id}})
@@ -227,7 +228,7 @@ CREATE (section)-[:row.type {{score: row.confidence_score}}]->(concept);""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/rel_subfield_of.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (parent_concept:Concept {{concept_id: row.parent_concept_id}})
 MERGE (child_concept:Concept {{concept_id: row.child_concept_id}})
@@ -239,7 +240,7 @@ MERGE (child_concept)-[:SUBFIELD_OF]->(parent_concept);""",
 USING PERIODIC COMMIT 100000
 CALL migrate.duckdb(
   "SELECT * FROM read_parquet('{s3_base}/rel_synonym_of.parquet')",
-  ["{s3_secret}"])
+  $setup_queries)
 YIELD row
 MERGE (concept:Concept {{concept_id: row.concept_id}})
 MERGE (similar_concept:Concept {{concept_id: row.synonym_id}})
@@ -250,7 +251,13 @@ MERGE (concept)-[:SYNONYM_OF]->(similar_concept);""",
     for name, query in imports:
         print(f"\nImporting {name}...")
         start_time = time.time()
-        execute_query(COORDINATOR, query, protocol=Protocol.BOLT_ROUTING, query_type=QueryType.WRITE)
+        execute_query(
+            COORDINATOR,
+            query,
+            params=import_params,
+            protocol=Protocol.BOLT_ROUTING,
+            query_type=QueryType.WRITE,
+        )
         elapsed = time.time() - start_time
         print(f"  Completed in {elapsed:.1f}s")
 
@@ -286,7 +293,7 @@ def _random_unique_value(label: str) -> int | str:
     return rand
 
 
-def op_create_node_no_edges(label: str) -> None:
+def op_create_node_no_edges(label: str) -> bool:
     """Pick a random existing node, create a new node with the same labels and
     properties but a freshly generated unique property value (no edges)."""
     prop = LABEL_UNIQUE_PROP[label]
@@ -297,7 +304,7 @@ def op_create_node_no_edges(label: str) -> None:
     )
     props: dict = dict(rows[0]["props"]) if rows else {}
     props[prop] = _random_unique_value(label)
-    execute_query(
+    summary = execute_query(
         COORDINATOR,
         f"CREATE (n:{label}) SET n = $props",
         params={"props": props},
@@ -305,13 +312,14 @@ def op_create_node_no_edges(label: str) -> None:
         query_type=QueryType.WRITE,
         apply_retry_mechanism=True,
     )
+    return summary is not None and summary.counters.nodes_created > 0
 
 
-def op_create_node_with_edges() -> None:
+def op_create_node_with_edges() -> bool:
     """Pick a random Publication, create a new one with a fresh DOI linked to
     the same Journal, Date, and Authors — all in a single query."""
     new_doi = f"10.stress/{random.randint(10_000_000, 999_999_999)}"
-    execute_query(
+    summary = execute_query(
         COORDINATOR,
         """
         MATCH (p:Publication)
@@ -339,23 +347,25 @@ def op_create_node_with_edges() -> None:
         query_type=QueryType.WRITE,
         apply_retry_mechanism=True,
     )
+    return summary is not None and summary.counters.nodes_created > 0
 
 
-def op_detach_delete_random() -> None:
+def op_detach_delete_random() -> bool:
     """Pick a random node from a random label and detach delete it."""
     label = random.choice(LABELS)
-    execute_query(
+    summary = execute_query(
         COORDINATOR,
         f"MATCH (n:{label}) WITH n ORDER BY rand() LIMIT 1 DETACH DELETE n",
         protocol=Protocol.BOLT_ROUTING,
         query_type=QueryType.WRITE,
         apply_retry_mechanism=True,
     )
+    return summary is not None and summary.counters.nodes_deleted > 0
 
 
-def op_add_journal_edge() -> None:
+def op_add_journal_edge() -> bool:
     """Add a PUBLISHED_IN edge from a random Publication to a random Journal."""
-    execute_query(
+    summary = execute_query(
         COORDINATOR,
         """
         MATCH (p:Publication) WITH p ORDER BY rand() LIMIT 1
@@ -366,11 +376,12 @@ def op_add_journal_edge() -> None:
         query_type=QueryType.WRITE,
         apply_retry_mechanism=True,
     )
+    return summary is not None and summary.counters.relationships_created > 0
 
 
-def op_remove_journal_edge() -> None:
+def op_remove_journal_edge() -> bool:
     """Remove a random PUBLISHED_IN edge between a Publication and a Journal."""
-    execute_query(
+    summary = execute_query(
         COORDINATOR,
         """
         MATCH (p:Publication)-[r:PUBLISHED_IN]->(j:Journal)
@@ -381,12 +392,14 @@ def op_remove_journal_edge() -> None:
         query_type=QueryType.WRITE,
         apply_retry_mechanism=True,
     )
+    return summary is not None and summary.counters.relationships_deleted > 0
 
 
 def run_worker(worker_id: int, num_iterations: int) -> dict:
     """Run random concurrent workload iterations for one worker."""
-    counts = {"create_no_edge": 0, "create_with_edge": 0, "delete": 0, "add_edge": 0, "remove_edge": 0}
-    ops = list(counts.keys())
+    attempted = {"create_no_edge": 0, "create_with_edge": 0, "delete": 0, "add_edge": 0, "remove_edge": 0}
+    applied = {"create_no_edge": 0, "create_with_edge": 0, "delete": 0, "add_edge": 0, "remove_edge": 0}
+    ops = list(attempted.keys())
 
     for i in range(num_iterations):
         if i > 0 and i % 100 == 0:
@@ -394,22 +407,27 @@ def run_worker(worker_id: int, num_iterations: int) -> dict:
         choice = random.choice(ops)
         try:
             if choice == "create_no_edge":
-                op_create_node_no_edges(random.choice(LABELS))
+                mutated = op_create_node_no_edges(random.choice(LABELS))
             elif choice == "create_with_edge":
-                op_create_node_with_edges()
+                mutated = op_create_node_with_edges()
             elif choice == "delete":
-                op_detach_delete_random()
+                mutated = op_detach_delete_random()
             elif choice == "add_edge":
-                op_add_journal_edge()
+                mutated = op_add_journal_edge()
             else:
-                op_remove_journal_edge()
-            counts[choice] += 1
+                mutated = op_remove_journal_edge()
+            attempted[choice] += 1
+            if mutated:
+                applied[choice] += 1
         except Exception as e:
             print(f"  [Worker {worker_id}] {choice} error: {e}")
             raise
 
-    print(f"  [Worker {worker_id}] done: " + ", ".join(f"{k}={v:,}" for k, v in counts.items()))
-    return {"worker_id": worker_id, **counts}
+    print(
+        f"  [Worker {worker_id}] done (applied/attempted): "
+        + ", ".join(f"{k}={applied[k]:,}/{attempted[k]:,}" for k in ops)
+    )
+    return {"worker_id": worker_id, "attempted": attempted, "applied": applied}
 
 
 def run_concurrent_workload() -> None:
@@ -418,12 +436,17 @@ def run_concurrent_workload() -> None:
     tasks = [(worker_id, iters_per_worker) for worker_id in range(NUM_WORKERS)]
     results = run_parallel(run_worker, tasks, num_workers=NUM_WORKERS)
 
-    totals: dict[str, int] = {}
+    total_attempted: dict[str, int] = {}
+    total_applied: dict[str, int] = {}
     for r in results:
-        for k, v in r.items():
-            if k != "worker_id":
-                totals[k] = totals.get(k, 0) + v
-    print("Totals: " + ", ".join(f"{k}={v:,}" for k, v in totals.items()))
+        for k, v in r["attempted"].items():
+            total_attempted[k] = total_attempted.get(k, 0) + v
+        for k, v in r["applied"].items():
+            total_applied[k] = total_applied.get(k, 0) + v
+    print(
+        "Totals (applied/attempted): "
+        + ", ".join(f"{k}={total_applied[k]:,}/{total_attempted[k]:,}" for k in total_attempted)
+    )
 
 
 # ---------------------------------------------------------------------------

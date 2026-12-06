@@ -200,7 +200,7 @@ def format_es_datetime(value: datetime) -> str:
     """Formats a datetime in UTC ISO-8601 with microsecond precision and a single Z suffix."""
     if value.tzinfo is not None:
         value = value.astimezone(datetime_timezone.utc)
-    iso_body = value.isoformat().removesuffix("+00:00")
+    iso_body = value.isoformat(timespec="microseconds").removesuffix("+00:00")
     return f"{iso_body}Z"
 
 

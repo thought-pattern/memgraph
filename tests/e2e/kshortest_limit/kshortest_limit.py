@@ -186,15 +186,21 @@ def test_kshortest_limit_is_per_input_row():
         """
         )
 
-    for limit, expected in ((1, 3), (2, 6), (3, 6)):
+    for limit, expected_per_row in ((1, 1), (2, 2), (3, 2)):
         results = execute_query(
             f"""
             MATCH (s:Src),(t:Dst) WHERE s.id = t.id
-            WITH s, t MATCH (s)-[r:LINK *KSHORTEST|{limit}]->(t) RETURN r
+            WITH s, t MATCH (s)-[r:LINK *KSHORTEST|{limit}]->(t) RETURN s.id AS id, r
         """
         )
-        print(f"  limit {limit}: {len(results)} paths")
-        assert len(results) == expected, f"Expected {expected} paths with limit {limit}, got {len(results)}"
+        per_row = {}
+        for record in results:
+            per_row[record["id"]] = per_row.get(record["id"], 0) + 1
+        expected_counts = {0: expected_per_row, 1: expected_per_row, 2: expected_per_row}
+        expected_total = 3 * expected_per_row
+        print(f"  limit {limit}: {len(results)} paths, per-row: {per_row}")
+        assert per_row == expected_counts, f"Expected per-row counts {expected_counts} with limit {limit}, got {per_row}"
+        assert len(results) == expected_total, f"Expected {expected_total} paths with limit {limit}, got {len(results)}"
 
     # Zero is a legal request for no paths, and yields nothing on every row.
     results = execute_query(

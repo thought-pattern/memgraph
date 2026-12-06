@@ -61,6 +61,8 @@ def inject_restricted_labels(memgraph: MemgraphWrapper, count: int, scenario: Re
     The parallel_user only has access to :A.
     """
     memgraph.clear_database()
+    if count <= 0:
+        return 0
     # First create all as :A
     memgraph.execute_query(f"UNWIND range(1, {count}) AS i CREATE (:A{{p:i}})")
 
@@ -71,7 +73,7 @@ def inject_restricted_labels(memgraph: MemgraphWrapper, count: int, scenario: Re
     elif scenario == RestrictionScenario.LAST:
         indices = [count]
     elif scenario == RestrictionScenario.MIDDLE:
-        indices = [count // 2]
+        indices = [max(1, count // 2)]
     elif scenario == RestrictionScenario.EVERY_OTHER:
         indices = list(range(1, count + 1, 2))
     elif scenario == RestrictionScenario.ALL:

@@ -119,13 +119,30 @@ def test_map_literal_over_edges(diamond):
     assert results[0][0] == [{"w": 1, "z": 0}, {"w": 1, "z": 0}, {"w": 10, "z": 0}]
 
 
-def test_one_symbol_holding_a_node_then_an_edge(diamond):
-    # The first node and the first edge carry the same id, since the two come from separate sequences.
+def test_one_symbol_holding_a_node_then_an_edge(cursor):
+    # Align the vertex and edge id sequences so the node and edge share the same numeric id.
+    v_id, e_id = execute_and_fetch_all(cursor, "CREATE (p:Probe), (p)-[r:Probe]->(p) RETURN id(p), id(r)")[0]
+    if v_id > e_id:
+        execute_and_fetch_all(
+            cursor,
+            "MATCH (p:Probe) UNWIND range(1, $pad) AS i CREATE (p)-[:Pad]->(p)",
+            {"pad": v_id - e_id},
+        )
+    elif e_id > v_id:
+        execute_and_fetch_all(cursor, "UNWIND range(1, $pad) AS i CREATE (:Pad)", {"pad": e_id - v_id})
+
+    execute_and_fetch_all(cursor, "CREATE (:A)")
+    execute_and_fetch_all(cursor, "MATCH (a:A) CREATE (a)-[:E {w: 10, z: 0}]->(:B)")
+
     results = execute_and_fetch_all(
-        diamond,
-        "MATCH (a:A)-[e]->(:B) RETURN [x IN [a, e] | {first: x.w, second: x.z}] AS maps",
+        cursor,
+        "MATCH (a:A)-[e:E]->(:B) RETURN id(a) AS node_id, id(e) AS edge_id, "
+        "[x IN [a, e] | {first: x.w, second: x.z}] AS maps",
     )
-    assert results[0][0] == [{"first": None, "second": None}, {"first": 10, "second": 0}]
+    assert len(results) == 1
+    node_id, edge_id, maps = results[0]
+    assert node_id == edge_id, f"expected colliding node and edge ids, got node={node_id}, edge={edge_id}"
+    assert maps == [{"first": None, "second": None}, {"first": 10, "second": 0}]
 
 
 if __name__ == "__main__":

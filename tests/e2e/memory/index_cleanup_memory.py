@@ -101,6 +101,13 @@ def _assert_node_str_index_count(cursor, expected):
     assert matches[0][3] == expected, f"Expected {expected} entries in :Node(str) index, got {matches[0][3]}."
 
 
+def _assert_indexed_str_overwrite(cursor, expected_count):
+    new_count = execute_and_fetch_all(cursor, "MATCH (n:Node {str: 1}) RETURN count(n);")[0][0]
+    old_count = execute_and_fetch_all(cursor, f'MATCH (n:Node {{str: "{LONG_STRING}"}}) RETURN count(n);')[0][0]
+    assert new_count == expected_count, f"Expected {expected_count} nodes indexed at str=1, got {new_count}."
+    assert old_count == 0, f"Expected 0 nodes indexed at old str value, got {old_count}."
+
+
 def _parse_mib(value: str) -> float:
     value = value.strip()
     if value.endswith("GiB"):
@@ -134,6 +141,7 @@ def test_analytical_label_property_index_cleanup_on_set():
     execute_and_fetch_all(cursor, "MATCH (n) SET n.str = 1;")
 
     _assert_node_str_index_count(cursor, NODE_COUNT)
+    _assert_indexed_str_overwrite(cursor, NODE_COUNT)
 
 
 def test_transactional_label_property_index_cleanup_on_set():
@@ -151,6 +159,7 @@ def test_transactional_label_property_index_cleanup_on_set():
     execute_and_fetch_all(cursor, "FREE MEMORY;")
 
     _assert_node_str_index_count(cursor, NODE_COUNT)
+    _assert_indexed_str_overwrite(cursor, NODE_COUNT)
 
 
 def test_analytical_label_property_index_cleanup_on_remove_label():

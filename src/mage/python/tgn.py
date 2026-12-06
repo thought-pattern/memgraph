@@ -378,27 +378,58 @@ def set_tgn(
 #
 
 
+def draw_unobserved_pairs(
+    known_nodes: list[int], observed: set, count: int, allow_self_pairs: bool, replace: bool
+) -> list[tuple[int, int]]:
+    """
+    Draws count random pairs of known_nodes that are not in observed, rejecting observed pairs, and self pairs unless
+    allowed, as they come up. Pairs repeat only when replace is set. The caller guarantees that most possible pairs are
+    unobserved, so draws are accepted at a steady rate and the loop ends without a bound on attempts.
+    """
+    picks: list[tuple[int, int]] = []
+    seen: set = set()
+    while len(picks) < count:
+        for src_idx, dest_idx in np_random.randint(0, len(known_nodes), size=(count, 2)):
+            pair = (known_nodes[src_idx], known_nodes[dest_idx])
+            if (pair[0] == pair[1] and not allow_self_pairs) or pair in observed or (not replace and pair in seen):
+                continue
+            picks.append(pair)
+            seen.add(pair)
+            if len(picks) == count:
+                break
+    return picks
+
+
 def sample_negative(negative_num: int) -> tuple[np_ndarray, np_ndarray]:
     """
     Samples negative (source, destination) pairs strictly outside observed interactions in all_edges.
     Prefers distinct endpoints when unobserved distinct pairs exist; returns empty arrays only when every
-    possible pair among known nodes has already been observed.
+    possible pair among known nodes has already been observed. Pairs differ from one another unless fewer unobserved
+    pairs exist than requested. Unobserved pairs are listed only when they are no more numerous than the observed pairs
+    already held; otherwise they are drawn at random with observed pairs rejected, so memory never grows with the
+    square of the node count.
     """
     if negative_num <= 0:
         return np_empty(0, dtype=int), np_empty(0, dtype=int)
     all_edges = query_module_tgn.get("all_edges", set())
     known_nodes = sorted({int(node) for src, dest in all_edges for node in (src, dest)})
-    distinct_candidates = [(u, v) for u in known_nodes for v in known_nodes if u != v and (u, v) not in all_edges]
-    candidates = (
-        distinct_candidates
-        if distinct_candidates
-        else [(u, v) for u in known_nodes for v in known_nodes if (u, v) not in all_edges]
-    )
-    if not candidates:
+    node_count = len(known_nodes)
+    observed_distinct = sum(1 for src, dest in all_edges if src != dest)
+    allow_self_pairs = node_count * (node_count - 1) <= observed_distinct
+    if allow_self_pairs:
+        unobserved_total = node_count * node_count - len(all_edges)
+    else:
+        unobserved_total = node_count * (node_count - 1) - observed_distinct
+    if unobserved_total <= 0:
         return np_empty(0, dtype=int), np_empty(0, dtype=int)
-    chosen = np_random.choice(len(candidates), negative_num, replace=len(candidates) < negative_num)
-    neg_sources = np_array([candidates[idx][0] for idx in chosen], dtype=int)
-    neg_destinations = np_array([candidates[idx][1] for idx in chosen], dtype=int)
+    replace = unobserved_total < negative_num
+    if unobserved_total <= len(all_edges):
+        candidates = [(u, v) for u in known_nodes for v in known_nodes if (allow_self_pairs or u != v) and (u, v) not in all_edges]
+        picks = [candidates[idx] for idx in np_random.choice(len(candidates), negative_num, replace=replace)]
+    else:
+        picks = draw_unobserved_pairs(known_nodes, all_edges, negative_num, allow_self_pairs, replace)
+    neg_sources = np_array([pair[0] for pair in picks], dtype=int)
+    neg_destinations = np_array([pair[1] for pair in picks], dtype=int)
     return neg_sources, neg_destinations
 
 
@@ -435,9 +466,10 @@ def update_mode_reset_grads_check_dims() -> bool:
     timestamps = query_module_tgn_batch.get("timestamps", np_empty(0, dtype=int))
     edge_idxs = query_module_tgn_batch.get("edge_idxs", np_empty(0, dtype=int))
     edge_features = query_module_tgn_batch.get("edge_features", {})
-    labels = query_module_tgn_batch.get("labels", np_empty((0, 2), dtype=int))
+    labels = query_module_tgn_batch.get("labels", np_empty((0, 2), dtype=float))
+    label_mask = query_module_tgn_batch.get("label_mask", np_empty((0, 2), dtype=bool))
     assert (
-        len(sources) == len(destinations) == len(timestamps) == len(edge_features) == len(edge_idxs) == len(labels)
+        len(sources) == len(destinations) == len(timestamps) == len(edge_features) == len(edge_idxs) == len(labels) == len(label_mask)
     ), "Batch size training error"
     return False
 
@@ -572,6 +604,7 @@ def process_batch_supervised() -> float:
     node_features = query_module_tgn_batch.get("node_features", {})
     edge_features = query_module_tgn_batch.get("edge_features", {})
     labels = query_module_tgn_batch.get("labels", np_empty((0, 2), dtype=float))
+    label_mask = query_module_tgn_batch.get("label_mask", np_empty((0, 2), dtype=bool))
 
     current_batch_size = len(sources)
 
@@ -607,7 +640,7 @@ def process_batch_supervised() -> float:
         ]
     )
     true_label = np_concatenate([np_array(labels[:, 0], dtype=float), np_array(labels[:, 1], dtype=float)])
-    observed_mask = true_label >= 0.0
+    observed_mask = np_concatenate([np_array(label_mask[:, 0], dtype=bool), np_array(label_mask[:, 1], dtype=bool)])
     precision = binary_precision(true_label[observed_mask], pred_score[observed_mask]) if bool(observed_mask.any()) else 0.0
 
     # update embeddings to newest ones that we can return on caller request
@@ -656,11 +689,26 @@ def create_torch_tensor(properties, feature_property: str, num_features: int) ->
     return computed_return_value
 
 
+def parse_supervised_label(raw_label, label_property: str) -> tuple[float, bool]:
+    """
+    Validates one node's supervised binary label. Missing labels return (0.0, False);
+    present labels must be numeric 0 or 1 and return (value, True).
+    """
+    if raw_label is None:
+        return 0.0, False
+    if isinstance(raw_label, bool) or not isinstance(raw_label, (int, float)):
+        raise ValueError(f"Label property '{label_property}' must be 0 or 1; received {raw_label!r}")
+    label_value = float(raw_label)
+    if label_value not in (0.0, 1.0):
+        raise ValueError(f"Label property '{label_property}' must be 0 or 1; received {raw_label!r}")
+    return label_value, True
+
+
 def parse_mgp_edges_into_tgn_batch(edges: mgp_List[mgp_Edge]) -> dict:
     """
-    Admits edges into the pending batch. Every edge is converted and its features validated first; the pending batch
-    and the negative-sampling edge set change only after the whole list is admitted, and each batch array grows by
-    one concatenation per call. The edge ID is the event timestamp.
+    Admits edges into the pending batch. Every edge is converted and its features, labels, and uniqueness validated
+    first; the pending batch and the negative-sampling edge set change only after the whole list is admitted, and each
+    batch array grows by one concatenation per call. The edge ID is the event timestamp.
     """
     objects_properties = query_module_tgn.get("memgraph_objects_properties", {})
     node_features_property = objects_properties.get(MemgraphObjectsProperties.NODE_FEATURES_PROPERTY, "")
@@ -669,11 +717,14 @@ def parse_mgp_edges_into_tgn_batch(edges: mgp_List[mgp_Edge]) -> dict:
     config = query_module_tgn.get("config", {})
     num_node_features = config.get(TGNParameters.NUM_NODE_FEATURES, 0)
     num_edge_features = config.get(TGNParameters.NUM_EDGE_FEATURES, 0)
+    is_supervised = query_module_tgn.get("learning_type", DEFAULT_LEARNING_TYPE) == LearningType.Supervised
+    pending_edge_ids = set(query_module_tgn_batch.get("edge_features", {}).keys())
 
     sources: list[int] = []
     destinations: list[int] = []
     edge_idxs: list[int] = []
-    labels: list[list[object]] = []
+    labels: list[list[float]] = []
+    label_mask: list[list[bool]] = []
     node_features: dict[int, torch_Tensor] = {}
     edge_features: dict[int, torch_Tensor] = {}
     for edge in edges:
@@ -682,22 +733,25 @@ def parse_mgp_edges_into_tgn_batch(edges: mgp_List[mgp_Edge]) -> dict:
         src_id = int(source.id)
         dest_id = int(dest.id)
         edge_idx = int(edge.id)
+        if edge_idx in edge_features or edge_idx in pending_edge_ids:
+            raise ValueError(f"Duplicate edge ID {edge_idx} in pending TGN batch.")
 
         node_features[src_id] = create_torch_tensor(source.properties, node_features_property, num_node_features)
         node_features[dest_id] = create_torch_tensor(dest.properties, node_features_property, num_node_features)
         edge_features[edge_idx] = create_torch_tensor(edge.properties, edge_features_property, num_edge_features)
 
+        if is_supervised:
+            src_label, src_present = parse_supervised_label(source.properties.get(node_label_property, None), node_label_property)
+            dest_label, dest_present = parse_supervised_label(dest.properties.get(node_label_property, None), node_label_property)
+        else:
+            src_label, src_present = 0.0, False
+            dest_label, dest_present = 0.0, False
+
         sources.append(src_id)
         destinations.append(dest_id)
         edge_idxs.append(edge_idx)
-        raw_src_label = source.properties.get(node_label_property, None)
-        raw_dest_label = dest.properties.get(node_label_property, None)
-        labels.append(
-            [
-                -1.0 if raw_src_label is None else float(raw_src_label),
-                -1.0 if raw_dest_label is None else float(raw_dest_label),
-            ]
-        )
+        labels.append([src_label, dest_label])
+        label_mask.append([src_present, dest_present])
 
     # every edge is admitted: commit the batch in one step
     # the edge set is also used later for negative sampling
@@ -735,6 +789,12 @@ def parse_mgp_edges_into_tgn_batch(edges: mgp_List[mgp_Edge]) -> dict:
             np_array(labels, dtype=float).reshape((-1, 2)),
         ]
     )
+    query_module_tgn_batch["label_mask"] = np_concatenate(
+        [
+            query_module_tgn_batch.get("label_mask", np_empty((0, 2), dtype=bool)),
+            np_array(label_mask, dtype=bool).reshape((-1, 2)),
+        ]
+    )
     query_module_tgn_batch["current_batch_size"] = len(batch_sources)
     return query_module_tgn_batch
 
@@ -751,6 +811,7 @@ def reset_tgn_batch(batch_size: int) -> bool:
         "edge_features": {},
         "batch_size": batch_size,
         "labels": np_empty((0, 2), dtype=float),
+        "label_mask": np_empty((0, 2), dtype=bool),
     }
     return False
 
@@ -1012,12 +1073,11 @@ def set_eval() -> mgp_Record:
     if not is_tgn_initialized():
         raise RuntimeError("TGN is not initialized still. Call `set_params` function in order to initialize it.")
 
-    in_train_mode = query_module_tgn.get("tgn_mode", INITIAL_TGN_MODE) == TGNMode.Train
-    if in_train_mode and query_module_tgn_batch.get("current_batch_size", 0) > 0:
-        process_pending_batch()
-
-    query_module_tgn["train_eval_index_split"] = query_module_tgn.get("global_edge_count", 0)
-    query_module_tgn["tgn_mode"] = TGNMode.Eval
+    if query_module_tgn.get("tgn_mode", INITIAL_TGN_MODE) == TGNMode.Train:
+        if query_module_tgn_batch.get("current_batch_size", 0) > 0:
+            process_pending_batch()
+        query_module_tgn["train_eval_index_split"] = query_module_tgn.get("global_edge_count", 0)
+        query_module_tgn["tgn_mode"] = TGNMode.Eval
 
     computed_return_value = mgp_Record(message="TGN mode changed to 'eval'.")
     return computed_return_value

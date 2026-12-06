@@ -20,17 +20,25 @@ from neo4j import GraphDatabase, Query
 from neo4j.exceptions import ClientError, TransientError
 
 
+EXPECTED_LOG_COUNTS = {
+    """'SHOW TRANSACTIONS' - {num:123, str:"aha", ver:"session"}""": 2,
+    """'MATCH (n) RETURN n LIMIT 1' - {num:456, str:"oho", ver:"transaction"}""": 1,
+    """'SHOW STORAGE INFO' - {num:-1, str:"info", ver:"session"}""": 1,
+}
+
+
 def check_md(tx_md):
-    n = 0
+    session_matches = 0
+    tx_matches = 0
     for record in tx_md:
         md = record[4]
         # Background-task rows (GC, snapshot) also appear in SHOW TRANSACTIONS with
         # their own metadata keys, so match with .get() instead of indexing.
         if md.get("ver") == "session" and md.get("str") == "aha" and md.get("num") == 123:
-            n = n + 1
+            session_matches += 1
         elif md.get("ver") == "transaction" and md.get("str") == "oho" and md.get("num") == 456:
-            n = n + 1
-    return n
+            tx_matches += 1
+    return session_matches, tx_matches
 
 
 def check_md_logged(metadata):
@@ -43,7 +51,7 @@ def session_run(session):
     print("Checking implicit transaction metadata...")
     query = Query("SHOW TRANSACTIONS", timeout=2, metadata={"ver": "session", "str": "aha", "num": 123})
     result = session.run(query).values()
-    assert check_md(result) == 1, "metadata info error!"
+    assert check_md(result) == (1, 0), "metadata info error!"
 
 
 def session_run2(session):
@@ -68,7 +76,7 @@ def transaction_run(session, driver):
     if th.is_alive():
         th.join()
     tx.commit()
-    assert check_md(tx_md) == 2, "metadata info error!"
+    assert check_md(tx_md) == (1, 1), "metadata info error!"
 
 
 def parse_metadata_to_dict(metadata_str):
@@ -97,29 +105,30 @@ def check_logs(session):
     log_path = get_log_file_path(session)
     assert len(log_path) != 0, "No log file found! Test requires logging to file."
     metadata_pattern = re.compile(r"\[Run.*\{(.*)\}\s*$")
-    md_lines = 0
+    md_counts = {signature: 0 for signature in EXPECTED_LOG_COUNTS}
     with open(log_path) as log_file:
         for line in log_file:
             match = metadata_pattern.search(line)
             if match:
-                if (
-                    line.find("""'SHOW TRANSACTIONS' - {num:123, str:"aha", ver:"session"}""") != -1
-                    or line.find("""'MATCH (n) RETURN n LIMIT 1' - {num:456, str:"oho", ver:"transaction"}""") != -1
-                    or line.find("""'SHOW STORAGE INFO' - {num:-1, str:"info", ver:"session"}""") != -1
-                ):
-                    md_lines += 1
-    return md_lines
+                for signature in md_counts:
+                    if line.find(signature) != -1:
+                        md_counts[signature] += 1
+                        break
+    return md_counts
 
 
 if __name__ == "__main__":
     with GraphDatabase.driver("bolt://localhost:7687", auth=None, encrypted=False) as driver:
         with driver.session() as session:
-            old_md_lines = check_logs(session)
+            old_md_counts = check_logs(session)
             old_log_level = trace_on(session)
-            session_run(session)
-            transaction_run(session, driver)
-            session_run2(session)
-            md_lines = check_logs(session)
-            assert md_lines - old_md_lines == 4, f"Found {md_lines - old_md_lines} metadata lines instead of 4"
-            trace_off(session, old_log_level)
+            try:
+                session_run(session)
+                transaction_run(session, driver)
+                session_run2(session)
+                md_counts = check_logs(session)
+                delta = {sig: md_counts[sig] - old_md_counts[sig] for sig in EXPECTED_LOG_COUNTS}
+                assert delta == EXPECTED_LOG_COUNTS, f"Found metadata log counts {delta} instead of {EXPECTED_LOG_COUNTS}"
+            finally:
+                trace_off(session, old_log_level)
     print("All ok!")

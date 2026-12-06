@@ -25,7 +25,7 @@ def check_requirements(benchmark_context: BenchmarkContext):
         command = ["docker", "info"]
         try:
             subprocess.run(command, check=True, capture_output=True, text=True)
-        except CalledProcessError:
+        except (CalledProcessError, FileNotFoundError):
             log.error("Docker is not installed or not running")
             return False
 

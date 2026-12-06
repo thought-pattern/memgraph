@@ -139,8 +139,16 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=None, encrypted=False) a
     # Wrong query.
     try:
         add_person(tx_error, "mirko", "slavko")
-    except ClientError:
-        pass
+    except ClientError as e:
+        msg = str(e).lower()
+        assert "parsing error" in msg or "syntax" in msg, f"Expected syntax error, got: {e}"
+    else:
+        raise AssertionError("Expected ClientError for invalid query!")
+    with driver.session() as session:
+        persisted = session.run(
+            "MATCH (a:Person) WHERE a.name IN ['mirko', 'slavko'] RETURN a.name"
+        ).values()
+        assert persisted == [], f"Rolled-back transaction persisted nodes: {persisted}"
     # Correct query.
     add_person(tx_good, "mirka", "slavka")
 
@@ -153,11 +161,12 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=None, encrypted=False) a
         default_timeout = get_timeout(session)
     test_timeout(driver, default_timeout)
 
-    with driver.session() as session:
-        set_timeout(session, 1)
-    test_timeout(driver, 1)
-
-    with driver.session() as session:
-        set_timeout(session, default_timeout)
+    try:
+        with driver.session() as session:
+            set_timeout(session, 1)
+        test_timeout(driver, 1)
+    finally:
+        with driver.session() as session:
+            set_timeout(session, default_timeout)
 
     print("All ok!")

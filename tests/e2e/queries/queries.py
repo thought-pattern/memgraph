@@ -46,7 +46,8 @@ def test_equality_against_a_null_holding_list_answers_the_same_way_whichever_pla
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     joined_on_a_null = "MATCH (a:V), (b:V) WHERE a.p = b.p RETURN count(*) AS c;"
     joined_without_a_null = "MATCH (a:W), (b:W) WHERE a.p = b.p RETURN count(*) AS c;"
@@ -76,7 +77,8 @@ def test_an_edge_property_equality_answers_the_same_way_with_and_without_an_inde
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     sought_holding_a_null = "MATCH ()-[r:T]->() WHERE r.p = [1, null] RETURN count(r) AS c;"
     sought_holding_none = "MATCH ()-[r:T]->() WHERE r.p = [1, 2] RETURN count(r) AS c;"
@@ -102,7 +104,8 @@ def test_equality_against_an_unstorable_value_holding_a_null_raises_on_no_plan(m
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     sought_holding_a_node = "MATCH (x:Anchor), (n:V) WHERE n.p = [null, x] RETURN count(n) AS c;"
     sought_on_an_edge = "MATCH (x:Anchor), ()-[r:T]->() WHERE r.p = [null, x] RETURN count(r) AS c;"
@@ -132,7 +135,8 @@ def test_a_scan_does_not_raise_over_a_sought_value_no_filter_needs_stored(memgra
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     sought = "MATCH (x:Anchor), (n:V) WHERE n.p = x RETURN count(n) AS c;"
     # The element that is not storable settles for nothing; the one beside it
@@ -171,7 +175,8 @@ def test_negated_membership_keeps_no_row_whose_sought_value_is_null(memgraph):
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     # Four rows hold a value that is decidedly not 1, and the row holding none is
     # undecided rather than kept.
@@ -198,7 +203,8 @@ def test_a_range_bound_is_read_once_however_the_scan_is_planned(memgraph):
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     # The counter starts at 0, so a bound of its first answer keeps all five
     # rows. A second call would bound at 1 and keep four.
@@ -267,7 +273,8 @@ def test_a_nan_bound_keeps_no_row_however_the_scan_is_planned(memgraph):
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     bounded_by_nan = [
         "MATCH (n:N) WHERE n.v < sqrt(-1) RETURN count(n) AS c;",
@@ -311,7 +318,8 @@ def test_an_index_over_a_column_holding_a_nan_answers_as_the_filter_does(memgrap
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     # An ordinary bound answers over a column holding a NaN, and keeps none of
     # the NaN rows: no comparison against one is true.
@@ -346,7 +354,8 @@ def test_equality_against_a_nan_keeps_no_row_however_the_scan_is_planned(memgrap
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     # Each paired with what it must answer. A NaN matches nothing; a number
     # beside one still matches what it should, so the whole predicate is not
@@ -382,7 +391,8 @@ def test_an_edge_equality_against_a_nan_keeps_no_row_however_the_scan_is_planned
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     # Each paired with what it must answer. The last two are what the scan must
     # still find, so a predicate answering nothing at all would not pass here.
@@ -413,7 +423,8 @@ def test_a_hash_join_over_a_nan_keeps_no_row_however_the_join_is_planned(memgrap
 
     def count(query):
         rows = list(memgraph.execute_and_fetch(query))
-        return rows[0]["c"] if rows else 0
+        assert len(rows) == 1, f"expected 1 aggregate row for {query!r}, got {len(rows)}: {rows}"
+        return rows[0]["c"]
 
     joined = "MATCH (a:X), (b:Y) WHERE a.v = b.v RETURN count(*) AS c;"
     # The same question asked so that a filter reads the equality instead.
@@ -482,9 +493,9 @@ def test_dump_float_roundtrip(memgraph):
     re-parses to the stored value and kind: shortest round-trip, an integral float
     keeps its `.0`, and a non-finite value is written as an expression that
     produces it. Index-backed floats are spelled at the index's precision."""
-    for query in DUMP_FLOAT_SETUP:
-        memgraph.execute(query)
     try:
+        for query in DUMP_FLOAT_SETUP:
+            memgraph.execute(query)
         before = [dump_float_read(memgraph, query) for query in DUMP_FLOAT_PROBES]
 
         dump = list(memgraph.execute_and_fetch("DUMP DATABASE"))

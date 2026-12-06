@@ -1,3 +1,4 @@
+import math
 import sys
 from typing import Any, Dict, List
 
@@ -71,14 +72,17 @@ def compare_with_tolerance(val1: Any, val2: Any, rel_tol: float = 1e-9, abs_tol:
     Compare two values with tolerance for floating point numbers.
     Recursively handles nested structures (tuples, lists).
     """
-    # Handle floating point numbers
+    # Booleans must match type and value strictly (bool subclasses int in Python)
+    if isinstance(val1, bool) or isinstance(val2, bool):
+        return type(val1) is type(val2) and val1 == val2
+
+    # Integers require exact equality to avoid precision loss and tolerance drift
+    if isinstance(val1, int) and isinstance(val2, int):
+        return val1 == val2
+
+    # Handle floating point numbers (and mixed int/float comparisons)
     if isinstance(val1, (float, int)) and isinstance(val2, (float, int)):
-        # Convert int to float for comparison
-        f1, f2 = float(val1), float(val2)
-        # Use relative and absolute tolerance (similar to math.isclose)
-        if abs(f1 - f2) <= max(rel_tol * max(abs(f1), abs(f2)), abs_tol):
-            return True
-        return False
+        return math.isclose(float(val1), float(val2), rel_tol=rel_tol, abs_tol=abs_tol)
 
     # Handle tuples (which are used in normalized results)
     if isinstance(val1, tuple) and isinstance(val2, tuple):
@@ -273,13 +277,19 @@ class TestParallelIndices:
         memgraph.execute_query("CREATE INDEX ON :Person(age);")
         memgraph.execute_query("CREATE INDEX ON :Person(city);")
         # 3. Edge Type Index
-        memgraph.execute_query("CREATE INDEX ON :KNOWS;")
+        memgraph.execute_query("CREATE EDGE INDEX ON :KNOWS;")
         # 4. Edge Type Property Index
-        memgraph.execute_query("CREATE INDEX ON :KNOWS(since);")
+        memgraph.execute_query("CREATE EDGE INDEX ON :KNOWS(since);")
         # 5. Global Vertex Property Index
         memgraph.execute_query("CREATE GLOBAL INDEX ON :(age);")
 
         return memgraph
+
+    def _assert_explain_uses_operator(self, memgraph, query: str, expected_operator: str) -> None:
+        """Verify that the parallel query plan uses the expected index scan operator."""
+        explain_rows = memgraph.fetch_all(f"EXPLAIN {pq(query)}")
+        plan_text = "\n".join(str(list(row.values())[0]) for row in explain_rows)
+        assert expected_operator in plan_text, f"Expected {expected_operator} in plan for {query!r}.\nFull Plan:\n{plan_text}"
 
     def test_vertex_label_index(self, indexed_db):
         """Test scanning with label index."""
@@ -299,19 +309,27 @@ class TestParallelIndices:
 
     def test_edge_type_index(self, indexed_db):
         """Test edge type index."""
-        verify_parallel_matches_serial(indexed_db, "MATCH ()-[e:KNOWS]->() RETURN e")
+        query = "MATCH ()-[e:KNOWS]->() RETURN e"
+        self._assert_explain_uses_operator(indexed_db, query, "ScanAllByEdgeType")
+        verify_parallel_matches_serial(indexed_db, query)
 
     def test_edge_property_index_specific(self, indexed_db):
         """Test edge property index with specific value."""
-        verify_parallel_matches_serial(indexed_db, "MATCH ()-[e:KNOWS]->() WHERE e.since = 2020 RETURN e")
+        query = "MATCH ()-[e:KNOWS]->() WHERE e.since = 2020 RETURN e"
+        self._assert_explain_uses_operator(indexed_db, query, "ScanAllByEdgeTypeProperty")
+        verify_parallel_matches_serial(indexed_db, query)
 
     def test_edge_property_index_range(self, indexed_db):
         """Test edge property index with range."""
-        verify_parallel_matches_serial(indexed_db, "MATCH ()-[e:KNOWS]->() WHERE e.since > 2020 RETURN e")
+        query = "MATCH ()-[e:KNOWS]->() WHERE e.since > 2020 RETURN e"
+        self._assert_explain_uses_operator(indexed_db, query, "ScanAllByEdgeTypeProperty")
+        verify_parallel_matches_serial(indexed_db, query)
 
     def test_edge_property_index_all(self, indexed_db):
         """Test edge property index for all values."""
-        verify_parallel_matches_serial(indexed_db, "MATCH ()-[e:KNOWS]->() WHERE e.since IS NOT NULL RETURN e")
+        query = "MATCH ()-[e:KNOWS]->() WHERE e.since IS NOT NULL RETURN e"
+        self._assert_explain_uses_operator(indexed_db, query, "ScanAllByEdgeTypeProperty")
+        verify_parallel_matches_serial(indexed_db, query)
 
     def test_edge_property_index_range_matching_nothing(self, indexed_db):
         """A bound the ordered comparisons place no pair of holds for no row, which is not the same
@@ -473,13 +491,13 @@ class TestParallelIndexFallback:
             specialized_index_db.execute_query(
                 'CREATE VECTOR INDEX item_vec_index ON :Item(vec) WITH CONFIG {"dimension": 2, "capacity": 10};'
             )
-
-            # Similarity query
-            # We verify that a query potentially using the index works correctly (parallel or fallback)
-            # A typical vector search query might strict filters or distance calculation
-            verify_parallel_matches_serial(specialized_index_db, "MATCH (n:Item) WHERE size(n.vec) = 2 RETURN n")
         except Exception:
             pytest.skip("Vector index creation failed")
+
+        # Similarity query
+        # We verify that a query potentially using the index works correctly (parallel or fallback)
+        # A typical vector search query might strict filters or distance calculation
+        verify_parallel_matches_serial(specialized_index_db, "MATCH (n:Item) WHERE size(n.vec) = 2 RETURN n")
 
 
 class TestParallelIsolation:

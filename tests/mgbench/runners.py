@@ -93,8 +93,89 @@ def _get_docker_container_ip(container_name):
     return subprocess.run(command, check=True, capture_output=True, text=True).stdout.strip()
 
 
+SENSITIVE_ARG_TOKENS = ("password", "passwd", "secret", "token", "api-key", "apikey", "credential", "private-key")
+
+
+def redact_command_args(args):
+    redacted = []
+    redact_next = False
+    for arg in args:
+        arg_str = str(arg)
+        if redact_next:
+            redacted.append("<redacted>")
+            redact_next = False
+            continue
+        if "=" in arg_str:
+            key_part, _ = arg_str.split("=", 1)
+            key_lower = key_part.lower().replace("_", "-")
+            if any(token in key_lower for token in SENSITIVE_ARG_TOKENS):
+                redacted.append(f"{key_part}=<redacted>")
+                continue
+        elif arg_str.startswith("--"):
+            flag_lower = arg_str.lower().replace("_", "-")
+            if any(token in flag_lower for token in SENSITIVE_ARG_TOKENS):
+                redacted.append(arg)
+                redact_next = True
+                continue
+        redacted.append(arg)
+    return redacted
+
+
+TERMINAL_CLIENT_ERROR_MARKERS = (
+    "authentication failed",
+    "autherror",
+    "authenticationerror",
+    "unauthorized",
+    "invalid credentials",
+    "wrongpass",
+    "noauth",
+    "invalid username-password",
+    "unknown vendor",
+    "modulenotfounderror",
+    "importerror",
+    "syntaxerror",
+    "invalid json format",
+    "input file is empty",
+    "no queries provided",
+    "does not exist",
+    "filenotfounderror",
+    "permissionerror",
+    "usage:",
+)
+
+TRANSIENT_CLIENT_ERROR_MARKERS = (
+    "connection refused",
+    "connectionrefusederror",
+    "serviceunavailable",
+    "failed to establish connection",
+    "could not connect",
+    "connection reset",
+    "starting up",
+    "loading",
+    "timed out",
+    "timeout",
+    "broken pipe",
+    "cannot connect",
+    "unable to connect",
+)
+
+
+def is_retryable_client_readiness_error(error):
+    if error.returncode == 2:
+        return False
+    combined = "{}\n{}".format(error.stderr or "", error.stdout or "").lower()
+    if any(marker in combined for marker in TERMINAL_CLIENT_ERROR_MARKERS):
+        return False
+    return any(marker in combined for marker in TRANSIENT_CLIENT_ERROR_MARKERS)
+
+
 def run_command(command):
-    ret = subprocess.run(command, capture_output=True, check=True, text=True)
+    try:
+        ret = subprocess.run(command, capture_output=True, check=True, text=True)
+    except subprocess.CalledProcessError as e:
+        raise subprocess.CalledProcessError(
+            e.returncode, redact_command_args(command), output=e.output, stderr=e.stderr
+        ) from None
     time.sleep(0.2)
     return ret
 
@@ -282,7 +363,7 @@ class BoltClient(BaseClient):
         )
 
         if log_args:
-            log.info("Client args: {}".format(args))
+            log.info("Client args: {}".format(redact_command_args(args)))
 
         ret = subprocess.run(args, capture_output=True)
         error = [line for line in ret.stderr.decode("utf-8", errors="replace").strip().split("\n") if line]
@@ -293,7 +374,9 @@ class BoltClient(BaseClient):
             log.error(error)
             log.error("Results for this query or benchmark run are probably invalid!")
         if ret.returncode != 0:
-            raise subprocess.CalledProcessError(ret.returncode, args, output=ret.stdout, stderr=ret.stderr)
+            raise subprocess.CalledProcessError(
+                ret.returncode, redact_command_args(args), output=ret.stdout, stderr=ret.stderr
+            )
         data = [x for x in data if not x.startswith("[")]
         return list(map(json.loads, data))
 
@@ -532,6 +615,10 @@ class PythonClient(BaseClient):
                 log.log("Checking if database is up and running failed...")
                 log.warning("Reported errors from client:")
                 log.warning("Error: {}".format(e.stderr))
+                if not is_retryable_client_readiness_error(e):
+                    raise subprocess.CalledProcessError(
+                        e.returncode, redact_command_args(check_db_args), output=e.output, stderr=e.stderr
+                    ) from None
                 log.warning("Database is not up yet, waiting 3 seconds...")
                 time.sleep(3)
 
@@ -569,7 +656,9 @@ class PythonClient(BaseClient):
             log.error(error)
             log.error("Results for this query or benchmark run are probably invalid!")
         if ret.returncode != 0:
-            raise subprocess.CalledProcessError(ret.returncode, args, output=ret.stdout, stderr=ret.stderr)
+            raise subprocess.CalledProcessError(
+                ret.returncode, redact_command_args(args), output=ret.stdout, stderr=ret.stderr
+            )
         data = [x for x in data if not x.startswith("[")]
         return list(map(json.loads, data))
 
@@ -687,14 +776,18 @@ class Memgraph(BaseRunner):
         atexit.unregister(self._cleanup)
 
     def _set_args(self, **kwargs):
-        data_directory = os.path.join(self._directory.name, "memgraph")
-        kwargs["bolt_port"] = self._bolt_port
-        kwargs["data_directory"] = data_directory
-        kwargs["storage_properties_on_edges"] = True
-        kwargs["bolt_num_workers"] = self._bolt_num_workers
+        # Precedence: runner defaults < phase-specific settings < caller vendor_args overrides.
+        resolved = {
+            "bolt_port": self._bolt_port,
+            "data_directory": os.path.join(self._directory.name, "memgraph"),
+            "storage_properties_on_edges": True,
+            "bolt_num_workers": self._bolt_num_workers,
+        }
+        for key, value in kwargs.items():
+            resolved[key.replace("-", "_")] = value
         for key, value in self._vendor_args.items():
-            kwargs[key] = value
-        return _convert_args_to_flags(self._memgraph_binary, **kwargs)
+            resolved[key.replace("-", "_")] = value
+        return _convert_args_to_flags(self._memgraph_binary, **resolved)
 
     def _start(self, **kwargs):
         if self._proc_mg is not None:
@@ -723,7 +816,7 @@ class Memgraph(BaseRunner):
             self._stop_event.clear()
             self._rss.clear()
             p.start()
-        self._start(storage_snapshot_on_exit=True, **self._vendor_args)
+        self._start(storage_snapshot_on_exit=True)
 
     def stop_db_init(self, workload):
         if self._performance_tracking:
@@ -738,7 +831,7 @@ class Memgraph(BaseRunner):
             self._stop_event.clear()
             self._rss.clear()
             p.start()
-        self._start(data_recovery_on_startup=True, **self._vendor_args)
+        self._start(data_recovery_on_startup=True)
 
     def stop_db(self, workload):
         if self._performance_tracking:
@@ -972,9 +1065,15 @@ class MemgraphHA(BaseRunner):
             replicas = self._fetch(main_name, "SHOW REPLICAS;")
         except Exception as error:
             return None, "main {} is not answering SHOW REPLICAS ({})".format(main_name, error)
-        expected_replicas = len(self._data_instances) - 1
-        if len(replicas) != expected_replicas:
-            return None, "main {} reports {} replicas, expected {}".format(main_name, len(replicas), expected_replicas)
+        expected_replicas = {name for name in self._data_instances if name != main_name}
+        reported_replicas = {row[0] for row in replicas}
+        if len(replicas) != len(expected_replicas) or reported_replicas != expected_replicas:
+            return (
+                None,
+                "main {} reports replicas {}, expected {}".format(
+                    main_name, sorted(reported_replicas), sorted(expected_replicas)
+                ),
+            )
         for row in replicas:
             statuses = [field["status"] for field in row if isinstance(field, dict) and "status" in field]
             if not statuses or any(status != "ready" for status in statuses):
@@ -1063,13 +1162,21 @@ class MemgraphHA(BaseRunner):
         started_at = time.time()
         deadline = started_at + self.CATCHUP_TIMEOUT_SEC
         reported_at = 0.0
-        behind = self._replication_lag()
-        if behind is None:
-            log.warning("Could not read replication lag from any coordinator, not waiting for catch-up.")
-            return
+        behind = None
 
-        while any(behind.values()):
+        while True:
+            lag = self._replication_lag()
+            if lag is not None:
+                behind = lag
+                if not any(behind.values()):
+                    break
             if time.time() > deadline:
+                if behind is None:
+                    raise Exception(
+                        "Could not read replication lag from any coordinator within {}s, cannot verify catch-up.".format(
+                            self.CATCHUP_TIMEOUT_SEC
+                        )
+                    )
                 raise Exception(
                     "Replicas were still behind main after {}s, by this many transactions: {}".format(
                         self.CATCHUP_TIMEOUT_SEC, {k: v for k, v in behind.items() if v}
@@ -1077,13 +1184,19 @@ class MemgraphHA(BaseRunner):
                 )
             if time.time() - reported_at >= self.READY_REPORT_SEC:
                 reported_at = time.time()
-                log.info(
-                    "Waiting for replicas to catch up ({:.0f}s): {}".format(
-                        time.time() - started_at, {k: v for k, v in behind.items() if v}
+                if behind is None:
+                    log.info(
+                        "Waiting for replicas to catch up ({:.0f}s): no coordinator answered SHOW REPLICATION LAG yet".format(
+                            time.time() - started_at
+                        )
                     )
-                )
+                else:
+                    log.info(
+                        "Waiting for replicas to catch up ({:.0f}s): {}".format(
+                            time.time() - started_at, {k: v for k, v in behind.items() if v}
+                        )
+                    )
             time.sleep(self.READY_POLL_SEC)
-            behind = self._replication_lag() or behind
 
         elapsed = time.time() - started_at
         if elapsed >= 1.0:
@@ -1270,7 +1383,7 @@ class Neo4j(BaseRunner):
         configs = []
         memory_flag = "server.jvm.additional=-XX:NativeMemoryTracking=detail"
         auth_flag = "dbms.security.auth_enabled=false"
-        bolt_flag = "server.bolt.listen_address=:7687"
+        bolt_flag = f"server.bolt.listen_address=:{self._bolt_port}"
         http_flag = "server.http.listen_address=:7474"
         if self._performance_tracking:
             configs.append(memory_flag)
@@ -1295,21 +1408,37 @@ class Neo4j(BaseRunner):
         configs.append(http_flag)
         print("Check neo4j config flags:")
         for conf in configs:
-            with self._neo4j_config.open("r+") as file:
+            conf_key = conf.split("=", 1)[0]
+            with self._neo4j_config.open("r") as file:
                 lines = file.readlines()
-                line_exist = False
-                for line in lines:
-                    if conf == line.rstrip():
+            line_exist = False
+            updated = False
+            new_lines = []
+            for idx, line in enumerate(lines):
+                stripped = line.rstrip()
+                if conf == stripped:
+                    if not line_exist:
                         line_exist = True
-                        print("Config line exist at line: " + str(lines.index(line)))
+                        print("Config line exist at line: " + str(idx))
                         print("Line content: " + line)
-                        file.close()
-                        break
-                if not line_exist:
-                    print("Setting config line: " + conf)
-                    file.write(conf)
-                    file.write("\n")
-                    file.close()
+                        new_lines.append(line)
+                    else:
+                        updated = True
+                elif conf_key != "server.jvm.additional" and stripped.startswith(f"{conf_key}="):
+                    if not line_exist:
+                        print("Updating config line: " + conf)
+                        new_lines.append(conf + "\n")
+                        line_exist = True
+                    updated = True
+                else:
+                    new_lines.append(line)
+            if not line_exist:
+                print("Setting config line: " + conf)
+                new_lines.append(conf + "\n")
+                updated = True
+            if updated:
+                with self._neo4j_config.open("w") as file:
+                    file.writelines(new_lines)
 
     def __del__(self):
         self._cleanup()
@@ -1585,22 +1714,21 @@ class MemgraphDocker(BaseRunner):
 
     def _replace_config_args(self, argument):
         config_lines = []
+        key, value = argument.split("=", 1)
         with self._config_file.open("r") as file:
             lines = file.readlines()
-            file.close()
-            key, value = argument.split("=")
-            for line in lines:
-                if line[0] == "#" or line.strip("\n") == "":
-                    config_lines.append(line)
-                else:
-                    key_file, value_file = line.split("=")
-                    if key_file == key and value != value_file:
-                        line = argument + "\n"
-                    config_lines.append(line)
+        for line in lines:
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in line:
+                config_lines.append(line)
+            else:
+                key_file, value_file = line.split("=", 1)
+                if key_file.strip() == key and value != value_file.strip():
+                    line = argument + "\n"
+                config_lines.append(line)
 
         with self._config_file.open("w") as file:
             file.writelines(config_lines)
-            file.close()
 
     def _get_cpu_memory_usage(self):
         command = [
@@ -1830,6 +1958,7 @@ class FalkorDBDocker(BaseRunner):
             )
             raise e
 
+        _wait_for_server_socket(self._falkordb_port, delay=0)
         _wait_for_server_socket(self._bolt_port, delay=0.5)
         log.log("Database started.")
 
@@ -1837,7 +1966,8 @@ class FalkorDBDocker(BaseRunner):
         log.init("Starting FalkorDB for benchmark...")
         command = ["docker", "start", self._container_name]
         run_command(command)
-        _wait_for_server_socket(self._falkordb_port, delay=0.5)
+        _wait_for_server_socket(self._falkordb_port, delay=0)
+        _wait_for_server_socket(self._bolt_port, delay=0.5)
         log.log("Database started.")
 
     def stop_db_init(self, message):
@@ -1912,7 +2042,7 @@ class PostgreSQLDocker(BaseRunner):
             "-e",
             f"POSTGRES_DB={self._database}",
             "-p",
-            f"{self._port}:{self._port}/tcp",
+            f"{self._port}:5432/tcp",
             self._image,
         ]
         run_command(command)

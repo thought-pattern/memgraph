@@ -9,8 +9,6 @@
 # by the Apache License, Version 2.0, included in the file
 # licenses/APL.txt.
 
-from typing import Union
-
 import mgp
 
 
@@ -79,22 +77,38 @@ def remove_label(ctx: mgp.ProcCtx, object: mgp.Any, name: str) -> mgp.Record(o=m
 
 @mgp.write_proc
 def access_deleted(ctx: mgp.ProcCtx, event: mgp.Any) -> mgp.Record(status=bool):
-    def process_obj(obj: Union[mgp.Vertex, mgp.Edge]) -> None:
-        for label in obj.labels:
+    def process_vertex(vertex: mgp.Vertex) -> None:
+        for label in vertex.labels:
             assert label
-        for prop in obj.properties:
+        for prop in vertex.properties:
             assert prop
 
-    try:
-        if "event_type" not in event:
-            return False
-        if event["event_type"] == "deleted_vertex":
-            process_obj(event["vertex"])
-        if event["event_type"] == "deleted_edge":
-            e = event["edge"]
-            process_obj(e)
-            process_obj(e.from_vertex)
-            process_obj(e.to_vertex)
-    except Exception as e:
-        raise e
+    def process_edge(edge: mgp.Edge) -> None:
+        assert edge.type and edge.type.name
+        for prop in edge.properties:
+            assert prop
+
+    if isinstance(event, dict):
+        events = [event]
+    elif isinstance(event, (list, tuple)):
+        events = list(event)
+    else:
+        return mgp.Record(status=False)
+
+    if not events:
+        return mgp.Record(status=False)
+
+    for item in events:
+        if not isinstance(item, dict) or "event_type" not in item:
+            return mgp.Record(status=False)
+        event_type = item["event_type"]
+        if event_type == "deleted_vertex":
+            process_vertex(item["vertex"])
+        elif event_type == "deleted_edge":
+            edge = item["edge"]
+            process_edge(edge)
+            process_vertex(edge.from_vertex)
+            process_vertex(edge.to_vertex)
+        else:
+            return mgp.Record(status=False)
     return mgp.Record(status=True)

@@ -31,6 +31,14 @@ def get_summary(query: str):
             return result.consume().metadata
 
 
+def get_records_and_summary(query: str):
+    with GraphDatabase.driver(URI, auth=AUTH) as driver:
+        with driver.session() as session:
+            result = session.run(query)
+            records = list(result)
+            return records, result.consume().metadata
+
+
 def test_hops_count_1():
     # prepare simple graph
     execute_query("MATCH (n) DETACH DELETE n")
@@ -238,19 +246,24 @@ def test_hops_count_kshortest_bounded_spur():
         "       (c)-[:E]->(p), (p)-[:E]->(q), (q)-[:E]->(r)"
     )
 
-    prefix = "MATCH (a:N {n: 'a'}), (t:N {n: 't'}) WITH a, t MATCH (a)-[r:E *KSHORTEST"
+    prefix = "MATCH (a:N {n: 'a'}), (t:N {n: 't'}) WITH a, t MATCH p=(a)-[r:E *KSHORTEST"
+    suffix = "]->(t) RETURN [node IN nodes(p) | node.n] AS path"
+    expected_paths = [("a", "b", "c", "t"), ("a", "b", "m", "t")]
 
     # Both paths are found either way; only the budget differs. The full-depth spur cost 9 here.
-    summary = get_summary(f"{prefix} 1..3]->(t) RETURN r")
+    records, summary = get_records_and_summary(f"{prefix} 1..3{suffix}")
+    assert sorted(tuple(record["path"]) for record in records) == expected_paths
     assert summary["number_of_hops"] == 8
 
     # A looser bound wasted more - the whole three-hop dead end was walked. This cost 10 before.
-    summary = get_summary(f"{prefix} 1..4]->(t) RETURN r")
+    records, summary = get_records_and_summary(f"{prefix} 1..4{suffix}")
+    assert sorted(tuple(record["path"]) for record in records) == expected_paths
     assert summary["number_of_hops"] == 8
 
     # Control: nothing to subtract without an upper bound, so the assertions above are about the
     # bound and not the graph.
-    summary = get_summary(f"{prefix}]->(t) RETURN r")
+    records, summary = get_records_and_summary(f"{prefix}{suffix}")
+    assert sorted(tuple(record["path"]) for record in records) == expected_paths
     assert summary["number_of_hops"] == 10
 
 

@@ -21,6 +21,7 @@ REPLICA_SYNC_TIMEOUT_SEC = 120
 
 
 def setup_graph() -> None:
+    cleanup(COORDINATOR)
     print("Creating supernode...")
     execute_query(
         COORDINATOR,
@@ -165,11 +166,8 @@ def main():
         print("=" * 60)
         print(f"Completed in {total_elapsed:.1f}s ({total_elapsed / 60:.1f} min)")
         print("Workload completed successfully!")
-    except SystemExit:
-        raise
-    # finally:
-    # TODO: Inspect why this is failing to replicate
-    #     cleanup()
+    finally:
+        cleanup(COORDINATOR)
 
 
 if __name__ == "__main__":

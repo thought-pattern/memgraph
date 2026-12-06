@@ -2,16 +2,18 @@
 """
 High-concurrency random edge ingestion workload.
 
-Stress tests driver lifecycle management by deliberately creating a brand-new
-Neo4j driver for every single edge insertion — the driver is never reused
-across tasks.  The goal is to observe cluster behaviour (routing table refresh,
-connection churn, bolt-level backpressure) under sustained driver open/close
-cycles from many concurrent workers.
+Stress tests driver lifecycle management under high concurrency by creating one
+long-lived Neo4j driver per worker process (with a small connection pool and a
+short max_connection_lifetime to force connection expiry and churn) and reusing
+it across tasks. The goal is to observe cluster behaviour (routing table
+refresh, connection expiry, bolt-level backpressure, and SessionExpired
+handling) under sustained session churn from many concurrent workers.
 
   Phase 1 – Ingest 100 :Node nodes (id 0–99) via bolt+routing on coord_1.
-  Phase 2 – 20 worker processes share 1 000 000 tasks.
-             Each task: open driver (pool_size=5) → session.run CREATE edge
-             between two random nodes → close driver.
+  Phase 2 – 10 worker processes share 1 000 000 tasks.
+             Each worker opens one driver (pool_size=5, max_connection_lifetime=5s),
+             verifies connectivity, and runs session.run CREATE edge between two
+             random nodes for each task.
 
 All driver/session management lives entirely in this file; ha_common is only
 used by ClusterMonitor for background health reporting.
@@ -57,6 +59,7 @@ COORDINATORS: list[str] = ["coord_1", "coord_2", "coord_3"]
 
 # Per-process driver — created once by _init_worker(), reused for all tasks.
 _worker_driver = None
+_worker_init_error: Exception | None = None
 
 
 def _init_worker() -> None:
@@ -65,19 +68,35 @@ def _init_worker() -> None:
     A small random jitter before verify_connectivity() spreads the initial
     routing table fetches across all workers so the coordinator is not hit
     by all NUM_WORKERS processes simultaneously.
+
+    Exceptions are captured rather than raised here so multiprocessing.Pool
+    does not respawn failed workers in an infinite loop; the first task run
+    in the worker re-raises the initialization error to the parent.
     """
-    global _worker_driver
-    time.sleep(random.uniform(0, 2))
-    _worker_driver = GraphDatabase.driver(
-        COORD_URI,
-        auth=AUTH,
-        max_connection_pool_size=CONNECTION_POOL_SIZE,
-        keep_alive=KEEP_ALIVE,
-        max_connection_lifetime=MAX_CONNECTION_LIFETIME,
-    )
-    # Force the routing table fetch now (while jittered) rather than lazily
-    # on the first session.run() call when all workers would collide.
-    _worker_driver.verify_connectivity()
+    global _worker_driver, _worker_init_error
+    _worker_driver = None
+    _worker_init_error = None
+    try:
+        time.sleep(random.uniform(0, 2))
+        _worker_driver = GraphDatabase.driver(
+            COORD_URI,
+            auth=AUTH,
+            max_connection_pool_size=CONNECTION_POOL_SIZE,
+            keep_alive=KEEP_ALIVE,
+            max_connection_lifetime=MAX_CONNECTION_LIFETIME,
+        )
+        # Force the routing table fetch now (while jittered) rather than lazily
+        # on the first session.run() call when all workers would collide.
+        _worker_driver.verify_connectivity()
+    except Exception as exc:
+        _worker_init_error = exc
+        print(f"[worker init] failed with {type(exc).__name__}: {exc}", flush=True)
+        if _worker_driver is not None:
+            try:
+                _worker_driver.close()
+            except Exception:
+                pass
+            _worker_driver = None
 
 
 def add_edge_worker(node_a: int, node_b: int) -> None:
@@ -89,6 +108,10 @@ def add_edge_worker(node_a: int, node_b: int) -> None:
     This allows SessionExpired to surface when an established connection goes
     defunct (e.g. during a failover) rather than failing at routing table fetch.
     """
+    if _worker_init_error is not None:
+        raise RuntimeError(f"Worker initialization failed: {_worker_init_error}") from _worker_init_error
+    if _worker_driver is None:
+        raise RuntimeError("Worker driver was not initialized")
     try:
         with _worker_driver.session() as session:
             session.run(

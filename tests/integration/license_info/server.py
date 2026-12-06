@@ -45,8 +45,8 @@ class ServerHandler(SimpleHTTPRequestHandler):
 
         for expected_field, expected_type in EXPECTED_LICENSE_INFO_FIELDS.items():
             assert expected_field in data, f"Field {expected_field} not found in received data"
-            assert isinstance(
-                data[expected_field], expected_type
+            assert (
+                type(data[expected_field]) is expected_type
             ), f"Field {expected_field} is not correct type: expected {expected_type} got {type(data[expected_field])}"
         assert len(EXPECTED_LICENSE_INFO_FIELDS) == len(data), "Expected data size does not match received"
 

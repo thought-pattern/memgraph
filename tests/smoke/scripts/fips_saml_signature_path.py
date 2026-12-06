@@ -49,7 +49,7 @@ def make_key_and_cert():
     return key_pem, cert.public_bytes(serialization.Encoding.PEM)
 
 
-def sign(doc, key_pem, sig_alg, digest_alg):
+def prepare_signature(doc, key_pem, sig_alg, digest_alg):
     signature = xmlsec.template.create(doc, xmlsec.Transform.EXCL_C14N, sig_alg)
     doc.append(signature)
     reference = xmlsec.template.add_reference(signature, digest_alg)
@@ -57,6 +57,11 @@ def sign(doc, key_pem, sig_alg, digest_alg):
     xmlsec.template.ensure_key_info(signature)
     ctx = xmlsec.SignatureContext()
     ctx.key = xmlsec.Key.from_memory(key_pem, xmlsec.KeyFormat.PEM)
+    return ctx, signature
+
+
+def sign(doc, key_pem, sig_alg, digest_alg):
+    ctx, signature = prepare_signature(doc, key_pem, sig_alg, digest_alg)
     ctx.sign(signature)
     return signature
 
@@ -94,10 +99,11 @@ def main():
     # must refuse it in the signature path too, not only in hashlib -- this is
     # the assertion that makes this a FIPS test rather than a generic one.
     doc2 = ET.fromstring('<E xmlns="urn:x"><D>d</D></E>')
+    ctx2, signature2 = prepare_signature(doc2, key_pem, xmlsec.Transform.RSA_SHA1, xmlsec.Transform.SHA1)
     try:
-        sign(doc2, key_pem, xmlsec.Transform.RSA_SHA1, xmlsec.Transform.SHA1)
-    except Exception:
-        print("  RSA-SHA1 sign: correctly refused")
+        ctx2.sign(signature2)
+    except xmlsec.Error as error:
+        print(f"  RSA-SHA1 sign: correctly refused ({type(error).__name__}: {error})")
     else:
         sys.exit("RSA-SHA1 signing succeeded in approved mode")
 

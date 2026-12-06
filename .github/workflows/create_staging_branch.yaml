@@ -118,11 +118,12 @@ jobs:
           echo "$output"
 
           # Extract the COMMENT_ID from the output
-          comment_id=$(echo "$output" | grep "^COMMENT_ID=" | cut -d'=' -f2-)
+          comment_id=$(echo "$output" | grep "^COMMENT_ID=" | head -n 1 | cut -d'=' -f2- || true)
 
           if [ -n "$comment_id" ]; then
-            echo "comment_id=$comment_id" >> $GITHUB_OUTPUT
+            echo "comment_id=$comment_id" >> "$GITHUB_OUTPUT"
             echo "Comment ID captured: $comment_id"
           else
-            echo "Warning: COMMENT_ID not found in output"
+            echo "Error: COMMENT_ID not found in output" >&2
+            exit 1
           fi

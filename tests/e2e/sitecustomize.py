@@ -60,6 +60,19 @@ def _patch_socket():
     socket.socket.bind = bind
 
 
+def _map_value(value):
+    """Rewrites local endpoint ports in strings nested anywhere inside bound query parameters."""
+    if isinstance(value, str):
+        return PORT_REMAP.map_text(value)
+    if isinstance(value, tuple):
+        return tuple(_map_value(v) for v in value)
+    if isinstance(value, list):
+        return [_map_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _map_value(v) for k, v in value.items()}
+    return value
+
+
 class _CursorProxy:
     """Rewrites ports in executed queries and maps them back in fetched rows."""
 
@@ -67,7 +80,9 @@ class _CursorProxy:
         object.__setattr__(self, "_cursor", cursor)
 
     def execute(self, query, *args, **kwargs):
-        return self._cursor.execute(PORT_REMAP.map_text(query), *args, **kwargs)
+        mapped_args = tuple(_map_value(arg) for arg in args)
+        mapped_kwargs = {k: _map_value(v) for k, v in kwargs.items()}
+        return self._cursor.execute(PORT_REMAP.map_text(query), *mapped_args, **mapped_kwargs)
 
     def fetchall(self):
         return PORT_REMAP.unmap_value(self._cursor.fetchall())
@@ -79,7 +94,12 @@ class _CursorProxy:
         return PORT_REMAP.unmap_value(self._cursor.fetchmany(*args, **kwargs))
 
     def __iter__(self):
-        return iter(self.fetchall())
+        if hasattr(self._cursor, "__iter__"):
+            for row in self._cursor:
+                yield PORT_REMAP.unmap_value(row)
+        else:
+            while (row := self._cursor.fetchone()) is not None:
+                yield PORT_REMAP.unmap_value(row)
 
     def __getattr__(self, name):
         return getattr(self._cursor, name)
@@ -134,7 +154,9 @@ def _patch_neo4j():
         original_run = cls.run
 
         def run(self, query, *args, **kwargs):
-            return original_run(self, PORT_REMAP.map_text(query), *args, **kwargs)
+            mapped_args = tuple(_map_value(arg) for arg in args)
+            mapped_kwargs = {k: _map_value(v) for k, v in kwargs.items()}
+            return original_run(self, PORT_REMAP.map_text(query), *mapped_args, **mapped_kwargs)
 
         cls.run = run
 

@@ -37,13 +37,14 @@ def pump_transactions(card_count, pos_count, tx_count, report_pct):
     # fraudulent and detected (regardless of POS).
     q = ("MATCH (c:Card {{id: {}}}), (p:Pos {{id: {}}}) "
          "CREATE (t:Transaction "
-         "{{id: {}, fraud_reported: c.compromised AND (rand() < %f)}}) "
+         "{{id: {}, fraud_reported: c.compromised AND {}}}) "
          "CREATE (c)<-[:Using]-(t)-[:At]->(p) "
-         "SET c.compromised = p.compromised;" % report_pct)
+         "SET c.compromised = p.compromised;")
 
     def rint(max): return random.randint(0, max - 1)  # NOQA
     for i in range(tx_count):
-        print(q.format(rint(card_count), rint(pos_count), i))
+        reported = "true" if random.random() < report_pct else "false"
+        print(q.format(rint(card_count), rint(pos_count), i, reported))
 
 
 POS_COUNT = 1000

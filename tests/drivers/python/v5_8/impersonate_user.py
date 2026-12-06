@@ -39,19 +39,25 @@ def assert_no_exception(func):
         assert False, "Exception raised"
 
 
+def assert_impersonation_rejected(driver, impersonated_user, database=None, query="SHOW CURRENT USER;"):
+    kwargs = {"impersonated_user": impersonated_user}
+    if database is not None:
+        kwargs["database"] = database
+    try:
+        with driver.session(**kwargs) as session:
+            session.run(query).consume()
+    except ClientError:
+        return
+    assert False, f"Expected ClientError when impersonating {impersonated_user!r} on database {database!r}"
+
+
 print("Checking user impersonation...")
 
 # Check user-less state
 with GraphDatabase.driver("bolt://localhost:7687", auth=None, encrypted=False) as driver:
     with driver.session() as session:
         assert session.run("SHOW CURRENT USER;").values()[0][0] == None
-    failed = False
-    try:
-        with driver.session(impersonated_user="user") as session:
-            assert session.run("SHOW CURRENT USER;").values()[0][0] == "user"
-    except:
-        failed = True
-    assert failed
+    assert_impersonation_rejected(driver, "user")
     with driver.session() as session:
         assert session.run("SHOW CURRENT USER;").values()[0][0] == None
 
@@ -86,13 +92,7 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
 
 # Try to impersonate a non-existent user
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
-    failed = False
-    try:
-        with driver.session(impersonated_user="does not exist") as session:
-            assert session.run("SHOW CURRENT USER;").values()[0][0] == "admin"
-    except:
-        failed = True
-    assert failed
+    assert_impersonation_rejected(driver, "does not exist")
 
 # Try to impersonate a user you don't have access to
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
@@ -100,16 +100,7 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
         session.run("GRANT IMPERSONATE_USER user2,user3 TO USER admin;").consume()
 
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
-    failed = False
-    try:
-        with driver.session(impersonated_user="user") as session:
-            assert session.run("SHOW CURRENT USER;").values()[0][0] == "user"
-            assert_exception(lambda: session.run("CREATE (n:Node)"))
-            assert_exception(lambda: session.run("CREATE USER abc"))
-            assert_no_exception(lambda: session.run("MATCH(n) SET n.p = 2"))
-    except:
-        failed = True
-    assert failed
+    assert_impersonation_rejected(driver, "user")
 
     with driver.session(impersonated_user="user2") as session:
         assert session.run("SHOW CURRENT USER;").values()[0][0] == "user2"
@@ -123,16 +114,7 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
         session.run("DENY IMPERSONATE_USER user3 TO USER admin;").consume()
 
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
-    failed = False
-    try:
-        with driver.session(impersonated_user="user3") as session:
-            assert session.run("SHOW CURRENT USER;").values()[0][0] == "user3"
-            assert_exception(lambda: session.run("CREATE (n:Node)"))
-            assert_exception(lambda: session.run("CREATE USER abc"))
-            assert_exception(lambda: session.run("MATCH(n) SET n.p = 4"))
-    except:
-        failed = True
-    assert failed
+    assert_impersonation_rejected(driver, "user3")
 
     with driver.session(impersonated_user="user2") as session:
         assert session.run("SHOW CURRENT USER;").values()[0][0] == "user2"
@@ -151,17 +133,7 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
         session.run("REVOKE IMPERSONATE_USER FROM ROLE admin;").consume()
 
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
-    failed = False
-    try:
-        with driver.session(impersonated_user="user2") as session:
-            assert session.run("SHOW CURRENT USER;").values()[0][0] == "user2"
-            assert_exception(lambda: session.run("CREATE (n:Node)"))
-            assert_no_exception(lambda: session.run("CREATE USER abc"))
-            assert_exception(lambda: session.run("MATCH(n) SET n.p = 6"))
-    except:
-        failed = True
-
-    assert failed
+    assert_impersonation_rejected(driver, "user2")
 
 
 # Try to impersonate a different user with the same username
@@ -176,16 +148,7 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
         session.run("CREATE USER user2;").consume()
 
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
-    failed = False
-    try:
-        with driver.session(impersonated_user="user2") as session:
-            assert session.run("SHOW CURRENT USER;").values()[0][0] == "user2"
-            assert_exception(lambda: session.run("CREATE (n:Node)"))
-            assert_exception(lambda: session.run("CREATE USER abc"))
-            assert_exception(lambda: session.run("MATCH(n) SET n.p = 7"))
-    except:
-        failed = True
-    assert failed
+    assert_impersonation_rejected(driver, "user2")
 
     with driver.session(impersonated_user="user") as session:
         assert session.run("SHOW CURRENT USER;").values()[0][0] == "user"
@@ -320,45 +283,34 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
         session.run("GRANT IMPERSONATE_USER user2 TO db2_role;").consume()
         session.run("GRANT IMPERSONATE_USER user3 TO memgraph_role;").consume()
 
-        # Attach test roles per database only. A global SET ROLE would
-        # ClearAllRoles() and drop the built-in admin role, leaving admin
-        # without AUTH (cannot run SET ROLE / GRANT to recover).
-        session.run("SET ROLE FOR USER admin TO db1_role ON db1").consume()
-        session.run("SET ROLE FOR USER admin TO db2_role ON db2").consume()
-        session.run("SET ROLE FOR USER admin TO memgraph_role ON memgraph").consume()
+        # Use a dedicated user without global direct IMPERSONATE_USER * so that
+        # impersonation permissions come solely from the per-database roles.
+        session.run("CREATE USER db_impersonator;").consume()
+        session.run("SET ROLE FOR USER db_impersonator TO db1_role ON db1").consume()
+        session.run("SET ROLE FOR USER db_impersonator TO db2_role ON db2").consume()
+        session.run("SET ROLE FOR USER db_impersonator TO memgraph_role ON memgraph").consume()
 
 # Test database-specific impersonation through roles
-with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
-    # Admin should be able to impersonate user when using db1_role context (db1)
+with GraphDatabase.driver("bolt://localhost:7687", auth=("db_impersonator", ""), encrypted=False) as driver:
+    # Should be able to impersonate user when using db1_role context (db1)
     with driver.session(impersonated_user="user", database="db1") as session:
         assert session.run("SHOW CURRENT USER;").values()[0][0] == "user"
         assert session.run("SHOW DATABASE").values()[0][0] == "db1"
 
-    # Admin should NOT be able to impersonate user on db2 (no permission through roles)
-    try:
-        with driver.session(impersonated_user="user", database="db2") as session:
-            session.run("SHOW CURRENT USER;").consume()
-        assert False, "Should not be able to impersonate user on db2"
-    except:
-        pass
+    # Should NOT be able to impersonate user on db2 (no permission through roles)
+    assert_impersonation_rejected(driver, "user", database="db2")
 
-    # Admin should be able to impersonate user2 when using db2_role context (db2)
+    # Should be able to impersonate user2 when using db2_role context (db2)
     with driver.session(impersonated_user="user2", database="db2") as session:
         assert session.run("SHOW CURRENT USER;").values()[0][0] == "user2"
         assert session.run("SHOW DATABASE").values()[0][0] == "db2"
 
-    # Admin should NOT be able to impersonate user2 on db1 (no permission through roles)
-    try:
-        with driver.session(impersonated_user="user2", database="db1") as session:
-            session.run("SHOW CURRENT USER;").consume()
-        assert False, "Should not be able to impersonate user2 on db1"
-    except:
-        pass
+    # Should NOT be able to impersonate user2 on db1 (no permission through roles)
+    assert_impersonation_rejected(driver, "user2", database="db1")
 
-    # Admin should be able to impersonate user3 when using memgraph_role context (memgraph)
+    # Should be able to impersonate user3 when using memgraph_role context (memgraph)
     # However, user3 doesn't have access to memgraph, so it should fail
-    with driver.session(impersonated_user="user3", database="memgraph") as session:
-        assert_exception(lambda: session.run("SHOW DATABASE"))
+    assert_impersonation_rejected(driver, "user3", database="memgraph", query="SHOW DATABASE")
 
 print("Testing main database selection during impersonation...")
 
@@ -450,7 +402,8 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
         # Grant different permissions per database
         # Remove per-DB role links from the database-specific impersonation test
         # so roles can be dropped.
-        session.run("CLEAR ROLES FOR USER admin ON db1, db2, memgraph").consume()
+        session.run("CLEAR ROLES FOR USER db_impersonator ON db1, db2, memgraph").consume()
+        session.run("DROP USER db_impersonator;").consume()
         session.run("DROP ROLE db1_role;").consume()
         session.run("DROP ROLE db2_role;").consume()
 
@@ -571,28 +524,13 @@ print("Testing database access denial during impersonation...")
 # Test that impersonated users cannot access databases they don't have permissions for
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
     # Test user2 trying to access memgraph (denied)
-    try:
-        with driver.session(impersonated_user="user2", database="memgraph") as session:
-            session.run("SHOW DATABASE").consume()
-        assert False, "Should not be able to access memgraph"
-    except:
-        pass
+    assert_impersonation_rejected(driver, "user2", database="memgraph", query="SHOW DATABASE")
 
     # Test user3 trying to access memgraph (denied)
-    try:
-        with driver.session(impersonated_user="user3", database="memgraph") as session:
-            session.run("SHOW DATABASE").consume()
-        assert False, "Should not be able to access memgraph"
-    except:
-        pass
+    assert_impersonation_rejected(driver, "user3", database="memgraph", query="SHOW DATABASE")
 
     # Test user3 trying to access db1 (denied)
-    try:
-        with driver.session(impersonated_user="user3", database="db1") as session:
-            session.run("SHOW DATABASE").consume()
-        assert False, "Should not be able to access db1"
-    except:
-        pass
+    assert_impersonation_rejected(driver, "user3", database="db1", query="SHOW DATABASE")
 
 print("Testing session isolation between impersonated and non-impersonated sessions...")
 
@@ -772,15 +710,18 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
     assert sessions == 2, f"Sessions should be 2, got {sessions}"
     assert memory != "0B", f"Memory should be non-zero, got {memory}"
 
-    # Go over the sessions limit - this should fail when trying to create a session
+    # Go over the sessions limit - this should fail when running a query on the extra session
+    session3 = driver.session(impersonated_user="limit_user1")
     try:
-        session3 = driver.session(impersonated_user="limit_user1")
-        session3.run("CREATE ()").consume()
+        try:
+            session3.run("CREATE ()").consume()
+        except ClientError as e:
+            msg = str(e).lower()
+            assert "session" in msg and "limit" in msg, f"Unexpected error: {e}"
+        else:
+            assert False, "Should have failed due to session limit"
+    finally:
         session3.close()
-        assert False, "Should have failed due to session limit"
-    except Exception as e:
-        # Expected to fail due to session limit
-        pass
 
     tx1.commit()
     tx2.commit()
@@ -792,14 +733,15 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted
 # Test memory limits with impersonated users
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:
     with driver.session(impersonated_user="limit_user2") as session:  # 50MB limit
-        # Try to create data that might exceed the 50MB limit
+        # Run a single transaction whose allocation exceeds the 50MB transaction memory limit
         try:
-            # Create a large number of nodes to test memory limit
-            for i in range(10000):
-                session.run(f"CREATE ()")
-        except Exception as e:
+            session.run("UNWIND range(1, 10000000) AS i CREATE ()").consume()
+        except (TransientError, ClientError) as e:
             # Expected behavior - memory limit should be enforced
-            assert "memory" in str(e).lower() or "limit" in str(e).lower(), f"Unexpected error: {e}"
+            msg = str(e).lower()
+            assert "memory" in msg and "limit" in msg, f"Unexpected error: {e}"
+        else:
+            assert False, "Expected memory limit error was not raised"
 
 # Test profile changes affect impersonated users
 with GraphDatabase.driver("bolt://localhost:7687", auth=("admin", ""), encrypted=False) as driver:

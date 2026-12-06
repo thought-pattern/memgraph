@@ -49,13 +49,17 @@ def execute_test(cursor, write_query, read_query, api, check_correctness):
         args=(write_query,),
     )
 
-    reader.start()
-    writer.start()
+    try:
+        reader.start()
+        writer.start()
 
-    writer.join()
-    reader.join()
+        writer.join()
+        reader.join()
+    finally:
+        cursor.execute(f"CALL {api}_api.reset()")
 
-    cursor.execute(f"CALL {api}_api.reset()")
+    assert writer.exitcode == 0, f"Writer process failed with exit code {writer.exitcode}"
+    assert reader.exitcode == 0, f"Reader process failed with exit code {reader.exitcode}"
 
     return success.value
 

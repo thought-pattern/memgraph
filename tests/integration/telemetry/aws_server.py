@@ -81,6 +81,7 @@ def build_handler(storage, args):
             ip = get_ip_address(self.headers)
 
             # Process each item
+            validated_items = []
             for item in items:
                 # Default to telemetry if no "type" field
                 dtype = item.get("type", "telemetry")
@@ -99,9 +100,7 @@ def build_handler(storage, args):
 
                 # Annotate with IP (simulating Lambda behavior)
                 item["ip"] = ip
-
-                # Store for verification
-                storage.append(item)
+                validated_items.append(item)
 
             if args.no_response_count > 0:
                 args.no_response_count -= 1
@@ -114,6 +113,9 @@ def build_handler(storage, args):
                 self.end_headers()
                 self.wfile.write(json.dumps({"success": False, "msg": "server error"}).encode("utf-8"))
                 return
+
+            # Store for verification
+            storage.extend(validated_items)
 
             if args.hang:
                 time.sleep(20)
@@ -150,10 +152,23 @@ def item_sort_key(obj):
     return obj["timestamp"]
 
 
+def drop_resends(storage):
+    first_by_event = {}
+    unique = []
+    for item in storage:
+        key = (item["run_id"], repr(item["event"]))
+        if key in first_by_event:
+            assert item == first_by_event[key], f"event {item['event']} arrived twice with different content"
+            continue
+        first_by_event[key] = item
+        unique.append(item)
+    return unique
+
+
 def verify_storage(storage, args):
-    if not storage:
-        print("No telemetry data received")
-        return
+    assert len(storage) >= 2, (
+        f"Incomplete telemetry sequence: expected at least startup and shutdown, got {len(storage)} item(s)"
+    )
 
     rid = storage[0]["run_id"]
     timestamp = 0
@@ -179,6 +194,16 @@ def verify_storage(storage, args):
         # Verify timestamp ordering
         assert item["timestamp"] >= timestamp, f"Timestamp ordering violation: {item['timestamp']} < {timestamp}"
         timestamp = item["timestamp"]
+
+        # Verify event sequence: startup, ordered integer samples 0..N-1, shutdown
+        if i == 0:
+            assert item["event"] == "startup", f"Expected first event to be 'startup', got {item['event']!r}"
+        elif i == len(storage) - 1:
+            assert item["event"] == "shutdown", f"Expected last event to be 'shutdown', got {item['event']!r}"
+        else:
+            assert (
+                type(item["event"]) is int and item["event"] == i - 1
+            ), f"Expected sample event {i - 1}, got {item['event']!r}"
 
         # Verify machine_id consistency
         assert (
@@ -217,28 +242,18 @@ if __name__ == "__main__":
     httpd.serve_forever()
     httpd.server_close()
 
-    if args.field_check:
-        # If field_check is True, validate the telemetry structure with detailed field checking
-        if storage:
-            print(f"Validating {len(storage)} telemetry items with detailed field validation...")
-            for item in storage:
-                try:
-                    verify_telemetry_item(item)
-                    print(f"✓ Validated item: {item.get('event', 'unknown')}")
-                except Exception as e:
-                    print(f"✗ Validation failed for item: {e}")
-                    sys.exit(1)
-            print("All telemetry validation passed!")
-        sys.exit(0)
-
     if args.no_check:
         sys.exit(0)
 
     # Order the received data.
     storage.sort(key=item_sort_key)
 
+    storage = drop_resends(storage)
+
+    assert storage, "No telemetry data received"
+
     # Split the data into individual startups.
-    startups = [[storage[0]]] if storage else []
+    startups = [[storage[0]]]
     for item in storage[1:]:
         if item["run_id"] != startups[-1][-1]["run_id"]:
             startups.append([])
@@ -252,8 +267,18 @@ if __name__ == "__main__":
         verify_storage(startup, args)
 
     # machine id has to be same for every run on the same machine
-    if storage:
-        machine_ids = set(map(lambda x: x["machine_id"], itertools.chain(*startups)))
-        assert len(machine_ids) == 1, f"Multiple machine IDs found: {machine_ids}"
+    machine_ids = set(map(lambda x: x["machine_id"], itertools.chain(*startups)))
+    assert len(machine_ids) == 1, f"Multiple machine IDs found: {machine_ids}"
+
+    if args.field_check:
+        # If field_check is True, validate the telemetry structure with detailed field checking
+        print(f"Validating {len(storage)} telemetry items with detailed field validation...")
+        for item in storage:
+            try:
+                verify_telemetry_item(item)
+                print(f"✓ Validated item: {item.get('event', 'unknown')}")
+            except Exception as e:
+                print(f"✗ Validation failed for item: {e}")
+                sys.exit(1)
 
     print("All telemetry validation passed!")

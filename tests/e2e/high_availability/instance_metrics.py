@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import urllib.request
+import uuid
 
 from common import connect, execute_and_fetch_all, get_data_path, get_logs_path, show_instances
 import interactive_mg_runner
@@ -132,7 +133,16 @@ EXPECTED_INSTANCES = [
     ("instance_2", "localhost:7689", "", "localhost:10012", "up", "replica"),
     ("instance_3", "localhost:7687", "", "localhost:10013", "up", "main"),
 ]
-UUID_LABEL = re.compile(r'uuid="([^"]*)"')
+UUID_LABEL = re.compile(r'uuid="([^"]+)"')
+
+
+def is_valid_uuid(value):
+    if not isinstance(value, str):
+        return False
+    try:
+        return uuid.UUID(value).int != 0
+    except ValueError:
+        return False
 
 
 def scrape_metrics(port: int = 9095):
@@ -200,7 +210,11 @@ def test_default_db_uuid_label_agrees_across_instances(test_name):
     # The replicas realign onto the main's uuid during system recovery, so retry until they
     # converge. Retrying on the dict means a timeout reports the uuids each instance presented.
     def agreed(uuids):
-        return None not in uuids.values() and len(set(uuids.values())) == 1
+        return (
+            len(uuids) == len(INSTANCE_METRICS_PORTS)
+            and all(is_valid_uuid(value) for value in uuids.values())
+            and len(set(uuids.values())) == 1
+        )
 
     mg_sleep_and_assert_eval_function(agreed, default_db_uuids)
 

@@ -183,6 +183,24 @@ class PackageMageSetup:
             if requested_sbom == "true" and requested_image == "none":
                 print("Error: generate_sbom=true requires build_docker_image != 'none'", file=sys.stderr)
                 sys.exit(1)
+            download_links = [
+                name
+                for name in (
+                    "memgraph_download_link",
+                    "memgraph_rpm_download_link",
+                    "memgraph_debuginfo_download_link",
+                )
+                if self.workflow_inputs.get(name, "").strip()
+            ]
+            if download_links:
+                print(
+                    "Error: explicit Memgraph download link inputs "
+                    f"({', '.join(download_links)}) cannot be combined with matrix_build=true "
+                    "(the matrix spans multiple architectures and allocators); "
+                    "run a single-target build instead",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
             # arch/os/cuda/cugraph/malloc come from each MATRIX_BUILDS entry; the
             # remaining inputs above are applied uniformly across the matrix.
             suite = []
@@ -192,6 +210,9 @@ class PackageMageSetup:
                     {
                         **build,
                         **common,
+                        "memgraph_download_link": "",
+                        "memgraph_rpm_download_link": "",
+                        "memgraph_debuginfo_download_link": "",
                         "build_docker_image": resolved_image,
                         "generate_sbom": "true" if (requested_sbom == "true" and resolved_image != "none") else "false",
                     }

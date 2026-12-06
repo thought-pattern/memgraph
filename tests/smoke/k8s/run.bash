@@ -49,11 +49,18 @@ setup_cluster() {
 
 execute_query_against_main() {
   query="$1"
+  rm -f "$SCRIPT_DIR/mg_main.out"
   with_kubectl_portforward memgraph-coordinator-1-0 17687:7687 'wait_for_memgraph_coordinator localhost 17687 5' -- \
     "MAIN_INSTANCE=\$(echo \"SHOW INSTANCES;\" | $MEMGRAPH_CONSOLE_BINARY --port 17687 --output-format=csv | python3 $SMOKE_DIR/validator.py get_main_parser)" \
+    "test -n \"\$MAIN_INSTANCE\"" \
     "echo \"NOTE: MAIN instance is \$MAIN_INSTANCE\"" \
     "echo \"MG_MAIN=\$MAIN_INSTANCE\" > $SCRIPT_DIR/mg_main.out" # Couldn't get export to move the info -> used file instead.
-  source $SCRIPT_DIR/mg_main.out
+  MG_MAIN=""
+  source "$SCRIPT_DIR/mg_main.out"
+  if [ -z "$MG_MAIN" ]; then
+    echo "ERROR: Failed to identify MAIN instance" >&2
+    return 1
+  fi
   # NOTE: Waiting for MAIN is required because sometimes all instances are up, but MAIN is not yet fully configured.
   with_kubectl_portforward "$MG_MAIN-0" 17687:7687 'wait_for_memgraph localhost 17687 5' -- \
     "wait_for_memgraph_main localhost 17687 10" \
@@ -62,11 +69,18 @@ execute_query_against_main() {
 
 validate_nodes_against_main() {
   expected=$1
+  rm -f "$SCRIPT_DIR/mg_main.out"
   with_kubectl_portforward memgraph-coordinator-1-0 17687:7687 'wait_for_memgraph_coordinator localhost 17687 5' -- \
     "MAIN_INSTANCE=\$(echo \"SHOW INSTANCES;\" | $MEMGRAPH_CONSOLE_BINARY --port 17687 --output-format=csv | python3 $SMOKE_DIR/validator.py get_main_parser)" \
+    "test -n \"\$MAIN_INSTANCE\"" \
     "echo \"NOTE: MAIN instance is \$MAIN_INSTANCE\"" \
     "echo \"MG_MAIN=\$MAIN_INSTANCE\" > $SCRIPT_DIR/mg_main.out" # Couldn't get export to move the info -> used file instead.
-  source $SCRIPT_DIR/mg_main.out
+  MG_MAIN=""
+  source "$SCRIPT_DIR/mg_main.out"
+  if [ -z "$MG_MAIN" ]; then
+    echo "ERROR: Failed to identify MAIN instance" >&2
+    return 1
+  fi
   with_kubectl_portforward "$MG_MAIN-0" 17687:7687 'wait_for_memgraph localhost 17687 5' -- \
     "echo \"MATCH (n) RETURN n;\" | $MEMGRAPH_CONSOLE_BINARY --port 17687 --output-format=csv | python3 $SMOKE_DIR/validator.py validate_number_of_results -e $expected"
   echo "validate_nodes_against_main PASSED"

@@ -75,11 +75,12 @@ def extract_grammar_keywords(grammar_file):
     if not match:
         raise RuntimeError("Could not find memgraphCypherKeyword rule")
 
-    rule_content = match.group(1)
+    rule_content = re.sub(r"//[^\n]*|/\*.*?\*/", "", match.group(1), flags=re.DOTALL)
 
-    token_pattern = r"\|\s*([A-Z_]+)"
-    for match in re.finditer(token_pattern, rule_content):
-        keywords.add(match.group(1))
+    for alternative in rule_content.split("|"):
+        token = alternative.strip()
+        if re.fullmatch(r"[A-Z_]+", token):
+            keywords.add(token)
 
     return keywords
 

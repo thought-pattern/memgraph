@@ -28,6 +28,12 @@ file = "recovery_failure_broken"
 BROKEN_ERROR = "Database is in the broken state because the recovery process failed."
 
 
+@pytest.fixture(autouse=True)
+def cleanup_after_test():
+    yield
+    interactive_mg_runner.kill_all(keep_directories=False)
+
+
 @pytest.fixture
 def test_name(request):
     return request.node.name
@@ -85,7 +91,7 @@ def test_broken_on_corrupt_snapshot(test_name):
             execute_and_fetch_all(cursor, query)
         assert BROKEN_ERROR in str(einfo.value), f"{query} did not surface the broken state"
 
-    interactive_mg_runner.stop_all()
+    interactive_mg_runner.stop_all(keep_directories=False)
 
 
 if __name__ == "__main__":

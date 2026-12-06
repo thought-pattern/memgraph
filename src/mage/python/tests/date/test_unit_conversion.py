@@ -10,12 +10,16 @@ UNIT_NAMES = list(Units.MILLISECOND | Units.SECOND | Units.MINUTE | Units.HOUR |
 
 @pytest.mark.parametrize("unit", UNIT_NAMES)
 def test_roundtrip_positive(unit):
-    assert POSITIVE_VALUE == to_int(to_timedelta(POSITIVE_VALUE, unit), unit)
+    result = to_int(to_timedelta(POSITIVE_VALUE, unit), unit)
+    assert type(result) is int
+    assert POSITIVE_VALUE == result
 
 
 @pytest.mark.parametrize("unit", UNIT_NAMES)
 def test_roundtrip_negative(unit):
-    assert NEGATIVE_VALUE == to_int(to_timedelta(NEGATIVE_VALUE, unit), unit)
+    result = to_int(to_timedelta(NEGATIVE_VALUE, unit), unit)
+    assert type(result) is int
+    assert NEGATIVE_VALUE == result
 
 
 def test_incorrect_unit_to_int():

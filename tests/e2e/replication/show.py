@@ -65,7 +65,7 @@ def test_show_replicas(connection):
             {"memgraph": {"ts": 0, "behind": 0, "status": "ready"}},
         ),
     ]
-    assert all([x in actual_data for x in expected_data])
+    assert sorted(actual_data, key=lambda x: x[0]) == sorted(expected_data, key=lambda x: x[0])
 
 
 def test_show_replicas_while_inserting_data(connection):

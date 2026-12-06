@@ -26,6 +26,7 @@ Memory tracking in parallel execution:
 - User profile limits apply to total user memory across all concurrent queries
 """
 
+import queue
 import re
 import sys
 import time
@@ -223,11 +224,11 @@ class TestParallelConcurrentMemory:
         for q in queues:
             try:
                 status, result = q.get(timeout=1)
-                if status == "success":
-                    successes += 1
-                    assert result == 2000
-            except Exception:
-                pass
+            except queue.Empty:
+                continue
+            if status == "success":
+                assert result == 2000, f"Expected 2000 rows, got {result}"
+                successes += 1
 
         # At least some queries should succeed
         assert successes >= 1, "At least one concurrent query should succeed"
@@ -706,7 +707,10 @@ class TestParallelMemoryWithOccupiedWorkers:
             try:
                 driver = GraphDatabase.driver(uri)
                 with driver.session() as session:
-                    query = f"MATCH (n:OccupiedNode) WHERE n.id <= {node_limit} RETURN count(n) QUERY MEMORY LIMIT {mem_limit_mb}MB USING PARALLEL EXECUTION"
+                    query = pq(
+                        f"MATCH (n:OccupiedNode) WHERE n.id <= {node_limit} "
+                        f"RETURN count(n) QUERY MEMORY LIMIT {mem_limit_mb}MB"
+                    )
                     result = session.run(query)
                     record = result.single()
                     result_queue.put(("success", record["count(n)"]))
@@ -723,9 +727,9 @@ class TestParallelMemoryWithOccupiedWorkers:
         try:
             # Run queries with different limits
             test_cases = [
-                (500, 50),  # 500 nodes, 50MB limit
+                (500, 25),  # 500 nodes, 25MB limit
                 (1000, 50),  # 1000 nodes, 50MB limit
-                (1500, 50),  # 1500 nodes, 50MB limit
+                (1500, 100),  # 1500 nodes, 100MB limit
             ]
 
             processes = []
@@ -736,17 +740,27 @@ class TestParallelMemoryWithOccupiedWorkers:
                 processes.append((p, q, node_limit))
 
             # Check results
+            successes = 0
+            errors = []
             for p, q, expected_count in processes:
                 p.join(timeout=30)
-                if not p.is_alive():
-                    try:
-                        status, result = q.get(timeout=1)
-                        if status == "success":
-                            assert result == expected_count, f"Expected {expected_count}, got {result}"
-                    except Exception:
-                        pass
-                else:
+                if p.is_alive():
                     p.terminate()
+                    errors.append(f"Process for expected_count={expected_count} timed out")
+                    continue
+                try:
+                    status, result = q.get(timeout=1)
+                except queue.Empty:
+                    errors.append(f"No result returned for expected_count={expected_count}")
+                    continue
+                if status == "success":
+                    assert result == expected_count, f"Expected {expected_count}, got {result}"
+                    successes += 1
+                else:
+                    errors.append(result)
+
+            assert not errors, f"Interleaved child queries failed: {errors}"
+            assert successes == len(test_cases), f"Expected {len(test_cases)} successes, got {successes}"
         finally:
             bg_proc.terminate()
             bg_proc.join(timeout=2)

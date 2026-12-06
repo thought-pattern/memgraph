@@ -28,6 +28,10 @@ def create_distance_matrix(points: list[dict[str, float]]):
     :return: Distance matrix
     """
 
+    for point in points:
+        if calculate_distance_between_points(point, point) is False:
+            return False
+
     distance_matrix = np_zeros([len(points), len(points)])
 
     for i in range(len(points) - 1):

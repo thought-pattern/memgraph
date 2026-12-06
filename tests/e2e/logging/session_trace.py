@@ -41,10 +41,7 @@ def _connect():
 def _run(conn, query):
     cur = conn.cursor()
     cur.execute(query)
-    try:
-        return cur.fetchall()
-    except mgclient.DatabaseError:
-        return []
+    return cur.fetchall()
 
 
 def _enable_trace(conn):
@@ -89,9 +86,9 @@ def test_sessions_interleave_into_one_tagged_log():
     uuid_b = _enable_trace(b)
     # c stays untraced.
 
-    _run(a, "RETURN 'marker_alpha'")
-    _run(b, "RETURN 'marker_beta'")
-    _run(c, "RETURN 'marker_gamma'")
+    assert _run(a, "RETURN 'marker_alpha'") == [("marker_alpha",)]
+    assert _run(b, "RETURN 'marker_beta'") == [("marker_beta",)]
+    assert _run(c, "RETURN 'marker_gamma'") == [("marker_gamma",)]
 
     by_session = _tags_by_session(_read_appended(log_path, start_offset, expect=["marker_alpha", "marker_beta"]))
 
@@ -115,10 +112,10 @@ def test_set_session_trace_off_stops_emission():
 
     conn = _connect()
     uuid = _enable_trace(conn)
-    _run(conn, "RETURN 'marker_while_on'")
+    assert _run(conn, "RETURN 'marker_while_on'") == [("marker_while_on",)]
 
-    _run(conn, "SET SESSION TRACE OFF")
-    _run(conn, "RETURN 'marker_while_off'")
+    assert _run(conn, "SET SESSION TRACE OFF") == [(uuid,)]
+    assert _run(conn, "RETURN 'marker_while_off'") == [("marker_while_off",)]
 
     own = "\n".join(_tags_by_session(_read_appended(log_path, start_offset, expect=["marker_while_on"])).get(uuid, []))
 

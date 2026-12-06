@@ -85,12 +85,12 @@ def test_scoped_subquery_import_with_optional_and_edge_index(memgraph):
         query = """
             WITH 1 AS v
             CALL (v) { MATCH (a) OPTIONAL MATCH ()-[e:T]->() WHERE e.p = v RETURN a, e }
-            RETURN count(*) AS c
+            RETURN a.p AS ap, e.p AS ep ORDER BY ap
         """
-        assert [row["c"] for row in memgraph.execute_and_fetch(query)] == [2]
+        assert [(row["ap"], row["ep"]) for row in memgraph.execute_and_fetch(query)] == [(1, 1), (2, 1)]
         # CALL (*) reaches the same code path via all_variables_scoped_.
         star = query.replace("CALL (v)", "CALL (*)")
-        assert [row["c"] for row in memgraph.execute_and_fetch(star)] == [2]
+        assert [(row["ap"], row["ep"]) for row in memgraph.execute_and_fetch(star)] == [(1, 1), (2, 1)]
     finally:
         # the memgraph fixture's drop_indexes() does not cover edge indexes
         memgraph.execute("DROP EDGE INDEX ON :T;")

@@ -38,9 +38,9 @@ def get_log_file_path(session):
     if len(log_path) == 0:
         return ""
     assert log_path.endswith(".log")
-    log_dir_path = os.path.dirname(log_path)
-    pattern = re.compile(log_path[len(log_dir_path) + 1 : -4] + r".*\.log$")
-    matching_files = [f for f in Path(log_dir_path).iterdir() if pattern.match(f.name)]
+    path = Path(log_path)
+    pattern = re.compile(re.escape(path.name[:-4]) + r".*\.log$")
+    matching_files = [f for f in path.parent.iterdir() if pattern.match(f.name)]
     if not matching_files:
         return ""
     last_created_file = max(matching_files, key=lambda f: f.stat().st_ctime)

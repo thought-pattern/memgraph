@@ -9,7 +9,7 @@
 # by the Apache License, Version 2.0, included in the file
 # licenses/APL.txt.
 
-from multiprocessing import Manager, Process, Value
+from multiprocessing import Event, Manager, Process, Value
 import os
 import time
 
@@ -216,6 +216,7 @@ def test_start_and_stop_during_check(
 
     check_counter = Value("i", 0)
     check_result_len = Value("i", 0)
+    operation_started = Event()
     operation_counter = Value("i", 0)
 
     CHECK_BEFORE_EXECUTE = 1
@@ -245,12 +246,13 @@ def test_start_and_stop_during_check(
     OP_INCORRECT_ALREADY_STOPPED_EXCEPTION = 4
     OP_UNEXPECTED_EXCEPTION = 5
 
-    def call_operation(counter):
-        # This porcess will call the query with the specified operation and
-        # increment the counter based on its progress and expected behavior
+    def call_operation(started, counter):
+        # This process will call the query with the specified operation and
+        # record its entry persistently before updating the outcome counter.
         connection = connect()
         cursor = connection.cursor()
         counter.value = OP_BEFORE_EXECUTE
+        started.set()
         try:
             execute_and_fetch_all(cursor, f"{operation} STREAM test_stream")
             counter.value = OP_AFTER_FETCHALL
@@ -263,7 +265,7 @@ def test_start_and_stop_during_check(
             counter.value = OP_UNEXPECTED_EXCEPTION
 
     check_stream_proc = Process(target=call_check, daemon=True, args=(check_counter, check_result_len))
-    operation_proc = Process(target=call_operation, daemon=True, args=(operation_counter,))
+    operation_proc = Process(target=call_operation, daemon=True, args=(operation_started, operation_counter))
 
     try:
         check_stream_proc.start()
@@ -274,7 +276,7 @@ def test_start_and_stop_during_check(
         assert timed_wait(lambda: get_is_running(cursor, "test_stream"))
         assert check_counter.value == CHECK_BEFORE_EXECUTE, "SHOW STREAMS " "was blocked until the end of CHECK STREAM"
         operation_proc.start()
-        assert timed_wait(lambda: operation_counter.value == OP_BEFORE_EXECUTE)
+        assert operation_started.wait(timeout=10)
 
         message_sender(SIMPLE_MSG)
         assert timed_wait(lambda: check_counter.value > CHECK_AFTER_FETCHALL)
@@ -450,9 +452,19 @@ def test_check_stream_different_number_of_queries_than_messages(connection, stre
     assert expected_queries_and_raw_messages_3 == results.value[2]
 
 
+def reap_process(proc, timeout):
+    proc.join(timeout=timeout)
+    if proc.is_alive():
+        proc.terminate()
+        proc.join()
+        pytest.fail("Child stream process did not exit in time")
+    assert proc.exitcode == 0, f"Child stream process failed with exit code {proc.exitcode}"
+
+
 def test_start_stream_with_batch_limit(connection, stream_name, stream_creator, messages_sender):
     BATCH_LIMIT = 5
     TIMEOUT = 10000
+    TIMEOUT_IN_SECONDS = TIMEOUT / 1000
 
     cursor = connection.cursor()
     execute_and_fetch_all(cursor, stream_creator())
@@ -469,19 +481,24 @@ def test_start_stream_with_batch_limit(connection, stream_name, stream_creator, 
 
     thread_stream_running = Process(target=start_new_stream_with_limit)
     thread_stream_running.start()
+    try:
+        execute_and_fetch_all(connection.cursor(), "SHOW STREAMS")
+        assert mg_sleep_and_assert(True, is_running)
+        messages_sender(BATCH_LIMIT - 1)
 
-    execute_and_fetch_all(connection.cursor(), "SHOW STREAMS")
-    assert mg_sleep_and_assert(True, is_running)
-    messages_sender(BATCH_LIMIT - 1)
+        # We have not sent enough batches to reach the limit. We check that the stream is still correctly running.
+        assert get_is_running(cursor, stream_name)
 
-    # We have not sent enough batches to reach the limit. We check that the stream is still correctly running.
-    assert get_is_running(cursor, stream_name)
+        # We send a last message to reach the batch_limit
+        messages_sender(1)
 
-    # We send a last message to reach the batch_limit
-    messages_sender(1)
-
-    # We check that the stream has correctly stoped.
-    assert not mg_sleep_and_assert(False, is_running)
+        # We check that the stream has correctly stoped and the child query succeeded.
+        reap_process(thread_stream_running, TIMEOUT_IN_SECONDS + 10)
+        assert not mg_sleep_and_assert(False, is_running)
+    finally:
+        if thread_stream_running.is_alive():
+            thread_stream_running.terminate()
+        thread_stream_running.join()
 
 
 def test_start_stream_with_batch_limit_timeout(connection, stream_creator):
@@ -533,6 +550,7 @@ def test_start_stream_with_batch_limit_while_check_running(
     STREAM_NAME = "test_check_and_batch_limit"
     BATCH_LIMIT = 1
     TIMEOUT = 10000
+    TIMEOUT_IN_SECONDS = TIMEOUT / 1000
 
     cursor = connection.cursor()
     execute_and_fetch_all(cursor, stream_creator(STREAM_NAME))
@@ -544,32 +562,41 @@ def test_start_stream_with_batch_limit_while_check_running(
     # 1/
     thread_stream_check = Process(target=start_check_stream, daemon=True, args=(STREAM_NAME, BATCH_LIMIT, TIMEOUT))
     thread_stream_check.start()
+    try:
+        def is_running():
+            return get_is_running(cursor, STREAM_NAME)
 
-    def is_running():
-        return get_is_running(cursor, STREAM_NAME)
+        assert mg_sleep_and_assert(True, is_running)
 
-    assert mg_sleep_and_assert(True, is_running)
+        with pytest.raises(mgclient.DatabaseError):
+            start_stream_with_limit(cursor, STREAM_NAME, BATCH_LIMIT, timeout=TIMEOUT)
 
-    with pytest.raises(mgclient.DatabaseError):
-        start_stream_with_limit(cursor, STREAM_NAME, BATCH_LIMIT, timeout=TIMEOUT)
+        assert get_is_running(cursor, STREAM_NAME)
+        message_sender(SIMPLE_MSG)
+        reap_process(thread_stream_check, TIMEOUT_IN_SECONDS + 10)
 
-    assert get_is_running(cursor, STREAM_NAME)
-    message_sender(SIMPLE_MSG)
-    thread_stream_check.join()
-
-    assert not get_is_running(cursor, STREAM_NAME)
+        assert not get_is_running(cursor, STREAM_NAME)
+    finally:
+        if thread_stream_check.is_alive():
+            thread_stream_check.terminate()
+        thread_stream_check.join()
 
     # 2/
     thread_stream_running = Process(
         target=start_new_stream_with_limit, daemon=True, args=(STREAM_NAME, BATCH_LIMIT + 1, TIMEOUT)
     )  # Sending BATCH_LIMIT + 1 messages as BATCH_LIMIT messages have already been sent during the CHECK STREAM (and not consumed)
     thread_stream_running.start()
+    try:
+        assert mg_sleep_and_assert(True, is_running)
 
-    assert mg_sleep_and_assert(True, is_running)
+        message_sender(SIMPLE_MSG)
 
-    message_sender(SIMPLE_MSG)
-
-    assert not mg_sleep_and_assert(False, is_running)
+        reap_process(thread_stream_running, TIMEOUT_IN_SECONDS + 10)
+        assert not mg_sleep_and_assert(False, is_running)
+    finally:
+        if thread_stream_running.is_alive():
+            thread_stream_running.terminate()
+        thread_stream_running.join()
 
 
 def test_check_while_stream_with_batch_limit_running(connection, stream_creator, message_sender):
@@ -588,6 +615,7 @@ def test_check_while_stream_with_batch_limit_running(connection, stream_creator,
     STREAM_NAME = "test_batch_limit_and_check"
     BATCH_LIMIT = 1
     TIMEOUT = 10000
+    TIMEOUT_IN_SECONDS = TIMEOUT / 1000
 
     cursor = connection.cursor()
     execute_and_fetch_all(cursor, stream_creator(STREAM_NAME))
@@ -596,32 +624,44 @@ def test_check_while_stream_with_batch_limit_running(connection, stream_creator,
     thread_stream_running = Process(
         target=start_new_stream_with_limit, daemon=True, args=(STREAM_NAME, BATCH_LIMIT, TIMEOUT)
     )
-    start_time = time.time()
     thread_stream_running.start()
+    try:
+        def is_running():
+            return get_is_running(cursor, STREAM_NAME)
 
-    def is_running():
-        return get_is_running(cursor, STREAM_NAME)
+        assert mg_sleep_and_assert(True, is_running)
 
-    assert mg_sleep_and_assert(True, is_running)
+        start_time = time.time()
+        with pytest.raises(mgclient.DatabaseError, match=f"consumer {STREAM_NAME} is already running"):
+            execute_and_fetch_all(cursor, f"CHECK STREAM {STREAM_NAME} BATCH_LIMIT {BATCH_LIMIT} TIMEOUT {TIMEOUT}")
 
-    with pytest.raises(mgclient.DatabaseError):
-        execute_and_fetch_all(cursor, f"CHECK STREAM {STREAM_NAME} BATCH_LIMIT {BATCH_LIMIT} TIMEOUT {TIMEOUT}")
+        end_time = time.time()
+        assert (
+            end_time - start_time
+        ) < 0.8 * TIMEOUT_IN_SECONDS, "The CHECK STREAM has probably thrown due to timeout!"
 
-    end_time = time.time()
-    assert (end_time - start_time) < 0.8 * TIMEOUT, "The CHECK STREAM has probably thrown due to timeout!"
+        message_sender(SIMPLE_MSG)
 
-    message_sender(SIMPLE_MSG)
-
-    assert not mg_sleep_and_assert(False, is_running)
+        reap_process(thread_stream_running, TIMEOUT_IN_SECONDS + 10)
+        assert not mg_sleep_and_assert(False, is_running)
+    finally:
+        if thread_stream_running.is_alive():
+            thread_stream_running.terminate()
+        thread_stream_running.join()
 
     # 2/
     thread_stream_check = Process(target=start_check_stream, daemon=True, args=(STREAM_NAME, BATCH_LIMIT, TIMEOUT))
-    start_time = time.time()
     thread_stream_check.start()
-    assert mg_sleep_and_assert(True, is_running)
+    try:
+        assert mg_sleep_and_assert(True, is_running)
 
-    message_sender(SIMPLE_MSG)
-    assert not mg_sleep_and_assert(False, is_running)
+        message_sender(SIMPLE_MSG)
+        reap_process(thread_stream_check, TIMEOUT_IN_SECONDS + 10)
+        assert not mg_sleep_and_assert(False, is_running)
+    finally:
+        if thread_stream_check.is_alive():
+            thread_stream_check.terminate()
+        thread_stream_check.join()
 
 
 def test_start_stream_with_batch_limit_with_invalid_batch_limit(connection, stream_creator):

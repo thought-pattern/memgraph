@@ -90,11 +90,11 @@ def _pop_cleanup_key(stacks: Dict[int, List[str]], state_dict: dict, cleanup_fn)
     with _state_lock:
         thread_stack = stacks.get(tid)
         if thread_stack:
-            target_key = thread_stack.pop()
+            candidate = thread_stack.pop()
             if not thread_stack:
                 stacks.pop(tid, None)
-        elif state_dict:
-            target_key = next(reversed(state_dict))
+            if candidate in state_dict:
+                target_key = candidate
     if target_key is not None:
         cleanup_fn(target_key)
 
@@ -282,7 +282,12 @@ def _formulate_cypher_query(label_or_rel_or_query: str) -> str:
     return label_or_rel_or_query
 
 
-def _convert_bolt_value(value):
+def _is_mg_enum_map(value: dict) -> bool:
+    """Match Memgraph's Bolt wire encoding for enums (exact 2-key map with string __type and __value)."""
+    return len(value) == 2 and value.get("__type") == "mg_enum" and isinstance(value.get("__value"), str)
+
+
+def _convert_bolt_value(value, reject_mg_enum: bool = True):
     """Convert Bolt protocol values (Neo4j/Memgraph) to Python-compatible formats."""
     if value is None:
         return None
@@ -306,28 +311,28 @@ def _convert_bolt_value(value):
         return mgp.Point3d(value.x, value.y, value.z, value.srid)
 
     if isinstance(value, list):
-        return [_convert_bolt_value(item) for item in value]
+        return [_convert_bolt_value(item, reject_mg_enum=reject_mg_enum) for item in value]
 
     if isinstance(value, Decimal):
         return _convert_decimal(value)
 
     if isinstance(value, dict):
-        if value.get("__type") == "mg_enum":
-            raise ValueError(f"Enum type is not yet supported in cross-database queries: {value.get('__value')}")
-        return {key: _convert_bolt_value(val) for key, val in value.items()}
+        if reject_mg_enum and _is_mg_enum_map(value):
+            raise ValueError(f"Enum type is not yet supported in cross-database queries: {value['__value']}")
+        return {key: _convert_bolt_value(val, reject_mg_enum=reject_mg_enum) for key, val in value.items()}
 
     return value
 
 
-def _convert_bolt_record(record):
+def _convert_bolt_record(record, reject_mg_enum: bool = True):
     """Convert a Bolt protocol record to a Python dict with proper type conversion."""
     if hasattr(record, "keys") and not isinstance(record, dict):
         keys = _validate_column_names(list(record.keys()))
         values = list(record.values())
         if len(values) != len(keys):
             raise ValueError(f"Row width ({len(values)}) does not match column header width ({len(keys)}).")
-        return {key: _convert_bolt_value(val) for key, val in zip(keys, values)}
-    return {key: _convert_bolt_value(value) for key, value in record.items()}
+        return {key: _convert_bolt_value(val, reject_mg_enum=reject_mg_enum) for key, val in zip(keys, values)}
+    return {key: _convert_bolt_value(value, reject_mg_enum=reject_mg_enum) for key, value in record.items()}
 
 
 def _build_uri(config: mgp.Map) -> str:
@@ -395,6 +400,7 @@ def _bolt_fetch_batch(
     config: mgp.Map,
     config_path: str,
     params: mgp.Nullable[mgp.Any],
+    reject_mg_enum: bool = True,
 ):
     query = _formulate_cypher_query(label_or_rel_or_query)
     cache_key = _get_cache_key(start_ts, query, config, params, config_path=config_path)
@@ -403,7 +409,7 @@ def _bolt_fetch_batch(
     batch = []
     try:
         for record in result:
-            batch.append(mgp.Record(row=_convert_bolt_record(record)))
+            batch.append(mgp.Record(row=_convert_bolt_record(record, reject_mg_enum=reject_mg_enum)))
             if len(batch) >= Constants.BATCH_SIZE:
                 break
     except Exception:
@@ -529,7 +535,13 @@ def neo4j(
     :return: Stream of rows from Neo4j
     """
     return _bolt_fetch_batch(
-        _neo4j_state, ctx.graph.start_timestamp, label_or_rel_or_query, config, config_path, params
+        _neo4j_state,
+        ctx.graph.start_timestamp,
+        label_or_rel_or_query,
+        config,
+        config_path,
+        params,
+        reject_mg_enum=False,
     )
 
 
@@ -541,7 +553,7 @@ def _cleanup_neo4j():
 mgp.add_batch_read_proc(neo4j, _init_neo4j, _cleanup_neo4j)
 
 
-def _close_sql_entry(state_dict: dict, cache_key: str) -> None:
+def _close_sql_entry(state_dict: dict, cache_key: str, commit: bool = False) -> None:
     entry = state_dict.pop(cache_key, None)
     if entry is None:
         return
@@ -553,14 +565,21 @@ def _close_sql_entry(state_dict: dict, cache_key: str) -> None:
                 cursor.close()
             except Exception:
                 pass
+        if connection is not None:
+            if commit:
+                if hasattr(connection, "commit"):
+                    connection.commit()
+            elif hasattr(connection, "rollback"):
+                try:
+                    connection.rollback()
+                except Exception:
+                    pass
     finally:
         if connection is not None:
             try:
-                if hasattr(connection, "commit"):
-                    connection.commit()
+                connection.close()
             except Exception:
                 pass
-            connection.close()
 
 
 # ---------------------------------------------------------------------------
@@ -654,17 +673,17 @@ def mysql(
         rows = cursor.fetchmany(Constants.BATCH_SIZE)
         result = [mgp.Record(row=_name_row_cells_mysql(row, column_names)) for row in rows]
     except Exception:
-        _cleanup_mysql_by_key(cache_key)
+        _cleanup_mysql_by_key(cache_key, commit=False)
         raise
 
     if not result:
-        _cleanup_mysql_by_key(cache_key)
+        _cleanup_mysql_by_key(cache_key, commit=True)
 
     return result
 
 
-def _cleanup_mysql_by_key(cache_key: str):
-    _close_sql_entry(mysql_dict, cache_key)
+def _cleanup_mysql_by_key(cache_key: str, commit: bool = False):
+    _close_sql_entry(mysql_dict, cache_key, commit=commit)
 
 
 def cleanup_migrate_mysql():
@@ -769,17 +788,17 @@ def sql_server(
         rows = cursor.fetchmany(Constants.BATCH_SIZE)
         result = [mgp.Record(row=_name_row_cells(row, column_names)) for row in rows]
     except Exception:
-        _cleanup_sql_server_by_key(cache_key)
+        _cleanup_sql_server_by_key(cache_key, commit=False)
         raise
 
     if not result:
-        _cleanup_sql_server_by_key(cache_key)
+        _cleanup_sql_server_by_key(cache_key, commit=True)
 
     return result
 
 
-def _cleanup_sql_server_by_key(cache_key: str):
-    _close_sql_entry(sql_server_dict, cache_key)
+def _cleanup_sql_server_by_key(cache_key: str, commit: bool = False):
+    _close_sql_entry(sql_server_dict, cache_key, commit=commit)
 
 
 def cleanup_migrate_sql_server():
@@ -887,17 +906,17 @@ def oracle_db(
         rows = cursor.fetchmany(Constants.BATCH_SIZE)
         result = [mgp.Record(row=_name_row_cells(row, column_names)) for row in rows]
     except Exception:
-        _cleanup_oracle_db_by_key(cache_key)
+        _cleanup_oracle_db_by_key(cache_key, commit=False)
         raise
 
     if not result:
-        _cleanup_oracle_db_by_key(cache_key)
+        _cleanup_oracle_db_by_key(cache_key, commit=True)
 
     return result
 
 
-def _cleanup_oracle_db_by_key(cache_key: str):
-    _close_sql_entry(oracle_db_dict, cache_key)
+def _cleanup_oracle_db_by_key(cache_key: str, commit: bool = False):
+    _close_sql_entry(oracle_db_dict, cache_key, commit=commit)
 
 
 def cleanup_migrate_oracle_db():
@@ -1002,17 +1021,17 @@ def postgresql(
         rows = cursor.fetchmany(Constants.BATCH_SIZE)
         result = [mgp.Record(row=_name_row_cells(row, column_names)) for row in rows]
     except Exception:
-        _cleanup_postgresql_by_key(cache_key)
+        _cleanup_postgresql_by_key(cache_key, commit=False)
         raise
 
     if not result:
-        _cleanup_postgresql_by_key(cache_key)
+        _cleanup_postgresql_by_key(cache_key, commit=True)
 
     return result
 
 
-def _cleanup_postgresql_by_key(cache_key: str):
-    _close_sql_entry(postgres_dict, cache_key)
+def _cleanup_postgresql_by_key(cache_key: str, commit: bool = False):
+    _close_sql_entry(postgres_dict, cache_key, commit=commit)
 
 
 def cleanup_migrate_postgresql():
@@ -1075,7 +1094,9 @@ def init_migrate_s3(
 
     get_object_kwargs = {"Bucket": bucket_name, "Key": s3_key}
     expected_bucket_owner = effective_config.get("bucket_owner", None)
-    if expected_bucket_owner:
+    if expected_bucket_owner is not None:
+        if isinstance(expected_bucket_owner, bool) or not isinstance(expected_bucket_owner, (str, int)):
+            raise ValueError("Invalid 'bucket_owner'. Expected a 12-digit AWS account ID.")
         expected_bucket_owner = str(expected_bucket_owner)
         if not re.fullmatch(r"[0-9]{12}", expected_bucket_owner):
             raise ValueError("Invalid 'bucket_owner'. Expected a 12-digit AWS account ID.")
@@ -1451,7 +1472,7 @@ servicenow_dict = {}
 _servicenow_stacks: Dict[int, List[str]] = {}
 
 
-def _extract_servicenow_page(response, origin_endpoint: str):
+def _extract_servicenow_page(response, origin_endpoint: str, base_url: str = ""):
     payload = response.json()
     if not isinstance(payload, dict):
         raise ValueError("ServiceNow response body must be a JSON object.")
@@ -1483,7 +1504,9 @@ def _extract_servicenow_page(response, origin_endpoint: str):
                         next_url = url_val
 
     if next_url:
-        resolved_next = urljoin(origin_endpoint, next_url)
+        response_url = getattr(response, "url", None)
+        resolution_base = response_url if isinstance(response_url, str) and response_url else (base_url or origin_endpoint)
+        resolved_next = urljoin(resolution_base, next_url)
         origin_parts = urlparse(origin_endpoint)
         next_parts = urlparse(resolved_next)
         if (next_parts.scheme, next_parts.netloc) != (origin_parts.scheme, origin_parts.netloc):
@@ -1504,9 +1527,10 @@ def _iter_servicenow_rows(session, first_rows: list, first_next_url, origin_endp
         if next_url in seen_urls:
             raise RuntimeError(f"ServiceNow pagination repeated next-page URL {next_url!r}.")
         seen_urls.add(next_url)
-        response = session.get(next_url, headers=headers)
+        current_url = next_url
+        response = session.get(current_url, headers=headers)
         response.raise_for_status()
-        page_rows, next_url = _extract_servicenow_page(response, origin_endpoint)
+        page_rows, next_url = _extract_servicenow_page(response, origin_endpoint, base_url=current_url)
         for row in page_rows:
             yield _convert_generic_value(row)
 

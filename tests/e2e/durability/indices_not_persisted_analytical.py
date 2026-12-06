@@ -55,6 +55,12 @@ def memgraph_instances(dir):
     }
 
 
+@pytest.fixture(autouse=True)
+def cleanup_after_test():
+    yield
+    interactive_mg_runner.kill_all(keep_directories=False)
+
+
 @pytest.fixture
 def test_name(request):
     return request.node.name
@@ -85,7 +91,7 @@ def test_indices_not_persisted_in_analytical_mode(test_name):
     result = execute_and_fetch_all(cursor, "SHOW INDEX INFO;")
     assert len(result) == 0, "Expected no indices after restart in analytical mode"
 
-    interactive_mg_runner.kill_all()
+    interactive_mg_runner.kill_all(keep_directories=False)
 
 
 if __name__ == "__main__":

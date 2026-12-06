@@ -135,12 +135,14 @@ def main_test(data_directory, snapshot, database, clean):
 
     # 2
     # Check that the snapshot has been copied over (datetime will be different)
-    for entry in os.listdir(data_directory + "/snapshots"):
-        if not os.path.isdir(data_directory + "/snapshots/" + entry):
-            assert entry.endswith(
-                os.path.basename(snapshot).split("_timestamp_")[1]
-            ), "Missing recovered snapshot from local dir"
-            break
+    snapshots_dir = os.path.join(data_directory, "snapshots")
+    expected_suffix = os.path.basename(snapshot).split("_timestamp_")[1]
+    regular_files = [
+        entry for entry in os.listdir(snapshots_dir) if os.path.isfile(os.path.join(snapshots_dir, entry))
+    ]
+    assert any(
+        entry.endswith(expected_suffix) for entry in regular_files
+    ), f"Missing recovered snapshot ending with {expected_suffix!r} in {snapshots_dir}; found {regular_files}"
     # Check that the old wal/snapshots have been moved to .old directory
     if not clean:
         found = False
@@ -882,7 +884,8 @@ def test_tenant_memory_tracked_recover_snapshot_into_correct_db(test_name):
     after_other = _get_tenant_memory_tracked_bytes(other_cursor)
 
     # Switch back to memgraph and verify it did NOT grow
-    cursor2 = mt_cursor(connection, "memgraph")
+    cursor2 = connection.cursor()
+    execute_and_fetch_all(cursor2, "USE DATABASE memgraph;")
     after_memgraph = _get_tenant_memory_tracked_bytes(cursor2)
 
     interactive_mg_runner.kill_all()

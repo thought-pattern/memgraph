@@ -192,9 +192,6 @@ class Properties:
             edge.properties.set(property_name, value)
             ```
         """
-        if not self._vertex_or_edge.underlying_graph_is_mutable():
-            raise ImmutableObjectError("Cannot modify immutable object.")
-
         self[property_name] = value
 
     def items(self) -> typing.Iterable[Property]:
@@ -379,6 +376,9 @@ class Properties:
         if not self._vertex_or_edge.is_valid():
             raise InvalidContextError()
 
+        if not isinstance(property_name, str):
+            raise TypeError(f"Expected 'str', got '{type(property_name)}'")
+
         if not self._vertex_or_edge.underlying_graph_is_mutable():
             raise ImmutableObjectError("Cannot modify immutable object.")
 
@@ -425,6 +425,9 @@ class Properties:
         if not self._vertex_or_edge.is_valid():
             raise InvalidContextError()
 
+        if not isinstance(properties, dict):
+            raise TypeError("Expected a dict")
+
         if not self._vertex_or_edge.underlying_graph_is_mutable():
             raise ImmutableObjectError("Cannot modify immutable object.")
 
@@ -432,6 +435,8 @@ class Properties:
             raise DeletedObjectError("Accessing deleted object.")
 
         for property_name, value in properties.items():
+            if not isinstance(property_name, str):
+                raise TypeError("Dictionary keys must be strings")
             if isinstance(value, (Vertex, Edge, Path)):
                 raise ValueConversionError("Value conversion failed")
 
@@ -821,6 +826,8 @@ class Vertex:
 
         for edge in self._vertex.in_edges:
             yield Edge(edge)
+            if not self.is_valid():
+                raise InvalidContextError()
 
     @property
     def out_edges(self) -> typing.Iterable[Edge]:
@@ -846,6 +853,8 @@ class Vertex:
 
         for edge in self._vertex.out_edges:
             yield Edge(edge)
+            if not self.is_valid():
+                raise InvalidContextError()
 
     def __eq__(self, other) -> bool:
         if not self.is_valid():

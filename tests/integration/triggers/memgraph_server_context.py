@@ -4,6 +4,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 
 
@@ -53,39 +54,43 @@ def memgraph_server(memgraph, data_dir: Path, port, logger, extra_args=None, tim
         "--metrics-format=OpenMetrics",
     ] + (extra_args if extra_args else [])
 
-    logger.info("Starting Memgraph server...")
-    memgraph_proc = subprocess.Popen(memgraph_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    def read_output(output_file) -> str:
+        output_file.seek(0)
+        return output_file.read().decode(errors="replace")
 
-    try:
-        # Wait for the server to be ready
-        wait_for_server(memgraph_proc, port)
-        yield memgraph_proc  # Give control back to the caller within the context
-    finally:
-        stdout, stderr = None, None
-
-        # Cleanup: send SIGINT to Memgraph to shut it down
-        logger.info("Shutting down Memgraph server...")
-        memgraph_proc.send_signal(signal.SIGINT)
+    with tempfile.TemporaryFile() as stdout_file, tempfile.TemporaryFile() as stderr_file:
+        logger.info("Starting Memgraph server...")
+        memgraph_proc = subprocess.Popen(memgraph_cmd, stdout=stdout_file, stderr=stderr_file)
 
         try:
-            stdout, stderr = memgraph_proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            logger.error("Memgraph process is still running after terminate, force kill.")
-            memgraph_proc.kill()
+            # Wait for the server to be ready
+            wait_for_server(memgraph_proc, port)
+            yield memgraph_proc  # Give control back to the caller within the context
+        finally:
+            # Cleanup: send SIGINT to Memgraph to shut it down
+            logger.info("Shutting down Memgraph server...")
+            if memgraph_proc.poll() is None:
+                memgraph_proc.send_signal(signal.SIGINT)
+
             try:
-                stdout, stderr = memgraph_proc.communicate(timeout=3)
-                raise RuntimeError(
-                    f"Memgraph process had to be killed, durability maybe incorrect\n\nStdout:\n{stdout.decode()}\n\nStderr:\n{stderr.decode()}"
-                )
+                memgraph_proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                raise RuntimeError("Memgraph process is in bad state and could not be killed.")
+                logger.error("Memgraph process is still running after terminate, force kill.")
+                memgraph_proc.kill()
+                try:
+                    memgraph_proc.wait(timeout=3)
+                    raise RuntimeError(
+                        f"Memgraph process had to be killed, durability maybe incorrect\n\nStdout:\n{read_output(stdout_file)}\n\nStderr:\n{read_output(stderr_file)}"
+                    )
+                except subprocess.TimeoutExpired:
+                    raise RuntimeError("Memgraph process is in bad state and could not be killed.")
 
-        if memgraph_proc.returncode is None:
-            raise RuntimeError("Memgraph process did not terminate properly (possibly hung after kill).")
+            if memgraph_proc.returncode is None:
+                raise RuntimeError("Memgraph process did not terminate properly (possibly hung after kill).")
 
-        if memgraph_proc.returncode != 0:
-            raise RuntimeError(
-                f"Memgraph exited with non-zero return code: {memgraph_proc.returncode}\n\nStdout:\n{stdout.decode()}\n\nStderr:\n{stderr.decode()}"
-            )
+            if memgraph_proc.returncode != 0:
+                raise RuntimeError(
+                    f"Memgraph exited with non-zero return code: {memgraph_proc.returncode}\n\nStdout:\n{read_output(stdout_file)}\n\nStderr:\n{read_output(stderr_file)}"
+                )
 
-        logger.info(f"Memgraph process finished with return code: {memgraph_proc.returncode}")
+            logger.info(f"Memgraph process finished with return code: {memgraph_proc.returncode}")

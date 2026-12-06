@@ -33,6 +33,9 @@ class VectorSearchEdgeIndex(Workload):
         self._nodes_count = self._size["vertices"]
         self._edges_count = self._size["edges"]
         self._next_edge_id = self._edges_count
+        self._delete_edge_ids = list(range(self._edges_count))
+        random.Random(10).shuffle(self._delete_edge_ids)
+        self._delete_edge_idx = 0
 
     def indexes_generator(self):
         return [
@@ -106,12 +109,19 @@ class VectorSearchEdgeIndex(Workload):
             case _:
                 raise Exception(f"Unknown vendor {self._vendor}")
 
+    def _get_next_delete_edge(self):
+        if not self._delete_edge_ids:
+            raise ValueError("No edge IDs available to delete")
+        edge_id = self._delete_edge_ids[self._delete_edge_idx]
+        self._delete_edge_idx = (self._delete_edge_idx + 1) % len(self._delete_edge_ids)
+        return edge_id
+
     def benchmark__vector__delete_edge(self):
         match self._vendor:
             case GraphVendors.MEMGRAPH:
                 return (
                     "MATCH ()-[e:Edge {id: $id}]->() DELETE e;",
-                    {"id": self._get_random_edge()},
+                    {"id": self._get_next_delete_edge()},
                 )
             case _:
                 raise Exception(f"Unknown vendor {self._vendor}")

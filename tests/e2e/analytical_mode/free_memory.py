@@ -17,12 +17,11 @@ import pytest
 
 def check_storage_info(cursor, expected_values):
     cursor.execute("SHOW STORAGE INFO ON CURRENT DATABASE")
-    config = cursor.fetchall()
+    config = {conf[0]: conf[1] for conf in cursor.fetchall()}
 
-    for conf in config:
-        conf_name = conf[0]
-        if conf_name in expected_values:
-            assert expected_values[conf_name] == conf[1]
+    for conf_name, expected_value in expected_values.items():
+        assert conf_name in config, f"Missing expected storage info field: {conf_name}"
+        assert expected_value == config[conf_name]
 
 
 def test_analytical_mode_objects_are_actually_deleted_when_asked(connect):

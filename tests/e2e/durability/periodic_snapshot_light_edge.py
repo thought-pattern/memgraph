@@ -62,13 +62,13 @@ def memgraph_instances(test_name, mode="IN_MEMORY_TRANSACTIONAL"):
 
 def test_sec_flag_light_edge(test_name):
     interactive_mg_runner.start(memgraph_instances(test_name), "sec_flag")
-    base.main_test(base.snapshots_path(FILE, test_name))
+    base.main_test(base.snapshots_path(FILE, test_name), expected_initial_interval="1")
     interactive_mg_runner.kill_all(keep_directories=False)
 
 
 def test_interval_flag_light_edge(test_name):
     interactive_mg_runner.start(memgraph_instances(test_name), "interval_flag")
-    base.main_test(base.snapshots_path(FILE, test_name))
+    base.main_test(base.snapshots_path(FILE, test_name), expected_initial_interval="1")
     interactive_mg_runner.kill_all(keep_directories=False)
 
 

@@ -120,7 +120,10 @@ def batch_vertices(ctx: mgp.ProcCtx) -> mgp.Record(vertex_id=int, init_called=bo
     if batching_vertices.get_to_return() == 0:
         return []
     batching_vertices.increment_returned(1)
-    return mgp.Record(vertex=batching_vertices._vertices[batching_vertices._i].id, init_called=batching_vertices.get())
+    batching_vertices._i += 1
+    return mgp.Record(
+        vertex_id=batching_vertices._vertices[batching_vertices._i - 1].id, init_called=batching_vertices.get()
+    )
 
 
 def cleanup_batching_vertices():

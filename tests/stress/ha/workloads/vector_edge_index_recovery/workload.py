@@ -255,39 +255,115 @@ def get_edge_count_from_instance(instance_name: str, db_name: str, edge_type: st
     return rows[0]["cnt"] if rows else 0
 
 
-def verify_counts_match() -> bool:
-    print("\nComparing edge counts between MAIN and REPLICA...")
+def capture_pre_restart_baseline() -> tuple[dict[tuple[str, str], int], dict[tuple[str, str], tuple[int, list[float]]]]:
+    """Capture pre-restart edge counts and deterministic sample vectors on MAIN."""
+    print("\nCapturing pre-restart baseline from MAIN...")
+    baseline_counts: dict[tuple[str, str], int] = {}
+    baseline_samples: dict[tuple[str, str], tuple[int, list[float]]] = {}
+
+    for db_name in DATABASES:
+        alpha_count = get_edge_count_from_instance(MAIN, db_name, VECTOR_EDGE_INDICES[0]["edge_type"])
+        if alpha_count == 0:
+            # Ensure at least one edge exists so recovery and vector search are non-vacuous.
+            execute_query(
+                COORDINATOR,
+                _CREATE_EDGE_QUERY,
+                params={
+                    "id": -1,
+                    "embedding_alpha": generate_vector(VECTOR_DIMENSIONS),
+                    "embedding_beta": generate_vector(VECTOR_DIMENSIONS),
+                    "embedding_gamma": generate_vector(VECTOR_DIMENSIONS),
+                },
+                protocol=Protocol.BOLT_ROUTING,
+                query_type=QueryType.WRITE,
+                apply_retry_mechanism=True,
+                database=db_name,
+            )
+
+        for idx in VECTOR_EDGE_INDICES:
+            edge_type = idx["edge_type"]
+            prop = idx["property"]
+            count = get_edge_count_from_instance(MAIN, db_name, edge_type)
+            if count <= 0:
+                raise RuntimeError(f"Baseline edge count for {db_name}/{edge_type} is {count}")
+            baseline_counts[(db_name, edge_type)] = count
+
+            rows = execute_and_fetch(
+                MAIN,
+                f"MATCH ()-[r:{edge_type}]->() WHERE r.{prop} IS NOT NULL "
+                f"RETURN r.id AS edge_id, r.{prop} AS embedding LIMIT 1",
+                protocol=Protocol.BOLT,
+                database=db_name,
+            )
+            if not rows:
+                raise RuntimeError(f"Failed to sample baseline edge for {db_name}/{edge_type}")
+            baseline_samples[(db_name, idx["name"])] = (rows[0]["edge_id"], rows[0]["embedding"])
+            print(f"  [{db_name}/{edge_type}] baseline={count} edges, sample edge_id={rows[0]['edge_id']}")
+
+    return baseline_counts, baseline_samples
+
+
+def verify_counts_match(baseline_counts: dict[tuple[str, str], int]) -> bool:
+    print("\nComparing recovered edge counts on MAIN and REPLICA against pre-restart baseline...")
     all_ok = True
     for db_name in DATABASES:
         for idx in VECTOR_EDGE_INDICES:
             edge_type = idx["edge_type"]
+            expected = baseline_counts[(db_name, edge_type)]
             count_main = get_edge_count_from_instance(MAIN, db_name, edge_type)
             count_replica = get_edge_count_from_instance(REPLICA, db_name, edge_type)
-            if count_main != count_replica:
-                print(f"  ERROR [{db_name}/{edge_type}]: {MAIN}={count_main}, {REPLICA}={count_replica}")
+            if count_main != expected or count_replica != expected:
+                print(
+                    f"  ERROR [{db_name}/{edge_type}]: expected={expected}, "
+                    f"{MAIN}={count_main}, {REPLICA}={count_replica}"
+                )
                 all_ok = False
             else:
-                print(f"  OK [{db_name}/{edge_type}]: both have {count_main} edges")
+                print(f"  OK [{db_name}/{edge_type}]: both match baseline ({expected} edges)")
     return all_ok
 
 
-def get_vector_index_names(db_name: str) -> set[str]:
-    rows = execute_and_fetch(COORDINATOR, "SHOW VECTOR INDEX INFO;", protocol=Protocol.BOLT_ROUTING, database=db_name)
+def get_vector_index_names(instance_name: str, db_name: str) -> set[str]:
+    rows = execute_and_fetch(instance_name, "SHOW VECTOR INDEX INFO;", protocol=Protocol.BOLT, database=db_name)
     return {row.get("index_name") or row.get("name") for row in rows}
 
 
-def verify_vector_edge_indices() -> bool:
-    print("\nVerifying vector edge indices in all databases...")
+def verify_vector_edge_indices(baseline_samples: dict[tuple[str, str], tuple[int, list[float]]]) -> bool:
+    print("\nVerifying vector edge indices and lookups on MAIN and REPLICA in all databases...")
     expected = {idx["name"] for idx in VECTOR_EDGE_INDICES}
     all_ok = True
-    for db_name in DATABASES:
-        existing = get_vector_index_names(db_name)
-        missing = expected - existing
-        if missing:
-            print(f"  ERROR [{db_name}]: missing indices {missing}")
-            all_ok = False
-        else:
-            print(f"  OK [{db_name}]: {existing}")
+    for instance_name in (MAIN, REPLICA):
+        for db_name in DATABASES:
+            existing = get_vector_index_names(instance_name, db_name)
+            missing = expected - existing
+            if missing:
+                print(f"  ERROR [{instance_name}/{db_name}]: missing indices {missing}")
+                all_ok = False
+                continue
+
+            for idx in VECTOR_EDGE_INDICES:
+                idx_name = idx["name"]
+                sample_edge_id, sample_embedding = baseline_samples[(db_name, idx_name)]
+                rows = execute_and_fetch(
+                    instance_name,
+                    f"CALL vector_search.search_edges('{idx_name}', 10, $query_vector) "
+                    "YIELD edge, distance RETURN edge.id AS edge_id, distance",
+                    params={"query_vector": sample_embedding},
+                    protocol=Protocol.BOLT,
+                    database=db_name,
+                )
+                returned_ids = {row["edge_id"] for row in rows}
+                if sample_edge_id not in returned_ids:
+                    print(
+                        f"  ERROR [{instance_name}/{db_name}/{idx_name}]: "
+                        f"sample edge_id={sample_edge_id} not found in top-10 search results ({returned_ids})"
+                    )
+                    all_ok = False
+                else:
+                    print(
+                        f"  OK [{instance_name}/{db_name}/{idx_name}]: "
+                        f"index present and search returned sample edge_id={sample_edge_id}"
+                    )
     return all_ok
 
 
@@ -337,6 +413,8 @@ def main():
     with monitor:
         run_worker_iterations()
 
+    baseline_counts, baseline_samples = capture_pre_restart_baseline()
+
     # Phase 3: Restart all instances
     print("\n" + "=" * 60)
     print("PHASE 3: Restart all instances")
@@ -356,8 +434,8 @@ def main():
     print("PHASE 4: Verify recovery")
     print("=" * 60)
 
-    indices_ok = verify_vector_edge_indices()
-    counts_ok = verify_counts_match()
+    indices_ok = verify_vector_edge_indices(baseline_samples)
+    counts_ok = verify_counts_match(baseline_counts)
 
     print("\nFinal replica status:")
     monitor.show_replicas()

@@ -89,6 +89,16 @@ def get_visible_gpus():
             return []
 
 
+def parse_cuda_device(device_str: str, available_gpus: list) -> int:
+    parts = device_str.split(":")
+    if len(parts) != 2 or parts[0] != "cuda" or not (parts[1].isascii() and parts[1].isdigit()):
+        raise ValueError(f"Invalid CUDA device format '{device_str}'. Expected format: 'cuda:X' where X is a number")
+    gpu_index = int(parts[1])
+    if gpu_index not in available_gpus:
+        raise ValueError(f"GPU {gpu_index} not available. Available GPUs: {available_gpus}")
+    return gpu_index
+
+
 def select_device(device: mgp.Any):  # noqa: C901
     """
     Determine and validate which CUDA device(s) can be used for the given target.
@@ -138,15 +148,7 @@ def select_device(device: mgp.Any):  # noqa: C901
             return available_gpus
 
         if device.startswith("cuda:"):
-            try:
-                gpu_index = int(device.split(":")[1])
-                if gpu_index < 0:
-                    raise ValueError(f"GPU index must be non-negative, got {gpu_index}")
-                if gpu_index not in available_gpus:
-                    raise ValueError(f"GPU {gpu_index} not available. Available GPUs: {available_gpus}")
-                return [gpu_index]
-            except (ValueError, IndexError) as e:
-                raise ValueError(f"Invalid CUDA device format '{device}'. Expected format: 'cuda:X' where X is a number") from e
+            return [parse_cuda_device(device, available_gpus)]
         else:
             raise ValueError(f"Invalid device string '{device}'. Expected 'cpu' or 'cuda:X'")
 
@@ -173,17 +175,7 @@ def select_device(device: mgp.Any):  # noqa: C901
                     continue
 
                 if device_str.startswith("cuda:"):
-                    try:
-                        gpu_index = int(device_str.split(":")[1])
-                        if gpu_index < 0:
-                            raise ValueError(f"GPU index must be non-negative, got {gpu_index}")
-                        if gpu_index not in available_gpus:
-                            raise ValueError(f"GPU {gpu_index} not available. Available GPUs: {available_gpus}")
-                        gpu_indices.append(gpu_index)
-                    except (ValueError, IndexError) as e:
-                        raise ValueError(
-                            f"Invalid CUDA device format '{device_str}'. Expected format: 'cuda:X' where X is a number"
-                        ) from e
+                    gpu_indices.append(parse_cuda_device(device_str, available_gpus))
                 else:
                     raise ValueError(f"Invalid device string '{device_str}'. Expected 'cpu' or 'cuda:X'")
 

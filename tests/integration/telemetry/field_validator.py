@@ -323,7 +323,9 @@ def _verify_event_counters_fields(event_counters: dict) -> bool:
     assert not unexpected, f"Unexpected event counters: {sorted(unexpected)}"
 
     for key, value in event_counters.items():
-        assert isinstance(value, int), f"Event counter value must be int, got {type(value)} for key '{key}'"
+        assert (
+            isinstance(value, int) and not isinstance(value, bool)
+        ), f"Event counter value must be int, got {type(value)} for key '{key}'"
 
     return True
 
@@ -574,6 +576,11 @@ def verify_measurement_fields(item: dict) -> bool:
             item[field], expected_type
         ), f"Invalid type for '{field}': expected {expected_type}, got {type(item[field])}"
 
+    event = item["event"]
+    assert event == "shutdown" or (
+        isinstance(event, int) and not isinstance(event, bool) and event >= 0
+    ), f"Invalid measurement event: expected 'shutdown' or non-negative int, got {event!r}"
+
     for field, expected_type in data_fields:
         assert field in item["data"], f"Missing '{field}' field in item {item}"
         assert isinstance(
@@ -597,24 +604,20 @@ def verify_measurement_fields(item: dict) -> bool:
         _verify_exception_fields(item["data"]["exception"])
 
     # Verify query fields specifically
-    if "query" in item["data"] and item["data"]["query"]:
-        _verify_query_fields(item["data"]["query"])
+    _verify_query_fields(item["data"]["query"])
 
     # Verify query_module_counters fields specifically
     if "query_module_counters" in item["data"] and item["data"]["query_module_counters"]:
         _verify_query_module_counters_fields(item["data"]["query_module_counters"])
 
     # Verify replication fields specifically
-    if "replication" in item["data"] and item["data"]["replication"]:
-        _verify_replication_fields(item["data"]["replication"])
+    _verify_replication_fields(item["data"]["replication"])
 
     # Verify resources fields specifically
-    if "resources" in item["data"] and item["data"]["resources"]:
-        _verify_resources_fields(item["data"]["resources"])
+    _verify_resources_fields(item["data"]["resources"])
 
     # Verify storage fields specifically
-    if "storage" in item["data"] and item["data"]["storage"]:
-        _verify_storage_fields(item["data"]["storage"])
+    _verify_storage_fields(item["data"]["storage"])
 
     return True
 
@@ -623,7 +626,10 @@ def verify_telemetry_item(item: dict) -> bool:
     """
     Verify the telemetry item
     """
-    if item["event"] == "startup":
+    assert "event" in item, f"Missing 'event' field in item {item}"
+    event = item["event"]
+    if event == "startup":
         return verify_execution_fields(item)
-    else:
+    if event == "shutdown" or (isinstance(event, int) and not isinstance(event, bool) and event >= 0):
         return verify_measurement_fields(item)
+    raise AssertionError(f"Invalid telemetry event: expected 'startup', 'shutdown', or non-negative int, got {event!r}")

@@ -69,7 +69,7 @@ class PulsarClientCppConan(ConanFile):
             self.requires("gtest/1.12.1")
 
     def validate(self):
-        check_min_cppstd(self, "11")
+        check_min_cppstd(self, "20")
         check_max_cppstd(self, "26")
 
     def layout(self):

@@ -119,7 +119,7 @@ def select(cursor, key, expected):
 
 
 def select_all(cursor, expected):
-    cursor.execute("MATCH (kv: Kv {}) RETURN kv")
+    cursor.execute("MATCH (kv: Kv {}) RETURN kv ORDER BY kv.key")
     actual = [r[0].properties["value"] for r in cursor.fetchall()]
     if actual != expected:
         print(f"expected values {expected}, but instead it had values {actual}")
@@ -462,7 +462,7 @@ def g_single_dependencies(c1, c2, *_):
     cursor_1 = c1.cursor()
     cursor_2 = c2.cursor()
 
-    cursor_1.execute("MATCH (kv: Kv {}) WHERE kv.value % 5 = 0 RETURN kv")
+    cursor_1.execute("MATCH (kv: Kv {}) WHERE kv.value % 5 = 0 RETURN kv ORDER BY kv.key")
     found = [r[0].properties["value"] for r in cursor_1.fetchall()]
     if found != [10, 20]:
         return False, "X g_single_dependencies test failed"
@@ -552,12 +552,12 @@ def g2_item(c1, c2, *_):
     cursor_1 = c1.cursor()
     cursor_2 = c2.cursor()
 
-    cursor_1.execute("MATCH (kv: Kv {}) WHERE kv.key = 1 OR kv.key = 2 RETURN kv")
+    cursor_1.execute("MATCH (kv: Kv {}) WHERE kv.key = 1 OR kv.key = 2 RETURN kv ORDER BY kv.key")
     found = [r[0].properties["value"] for r in cursor_1.fetchall()]
     if found != [10, 20]:
         return False, "X g2_item test failed"
 
-    cursor_2.execute("MATCH (kv: Kv {}) WHERE kv.key = 1 OR kv.key = 2 RETURN kv")
+    cursor_2.execute("MATCH (kv: Kv {}) WHERE kv.key = 1 OR kv.key = 2 RETURN kv ORDER BY kv.key")
     found = [r[0].properties["value"] for r in cursor_2.fetchall()]
     if found != [10, 20]:
         return False, "X g2_item test failed"
@@ -692,7 +692,7 @@ def three_txns_phenomenon(phen_func):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-s", "--host", default="127.0.0.1")
-    parser.add_argument("-p", "--port", default=7687)
+    parser.add_argument("-p", "--port", type=int, default=7687)
     args = parser.parse_args()
 
     info_conn = mgclient.connect(host=args.host, port=args.port)

@@ -45,17 +45,21 @@ def _is_instance(value, type_):
 
 # Pattern for matching std::unique_ptr<T, Deleter> and std::shared_ptr<T>
 _SMART_PTR_TYPE_PATTERN = \
-        re.compile('^std::(unique|shared)_ptr<(?P<pointee_type>[\w:]*)')
+        re.compile(r'^std::(unique|shared)_ptr<(?P<pointee_type>[\w:]*)')
 
 
-def _is_smart_ptr(maybe_smart_ptr, type_name=None):
-    type_ = maybe_smart_ptr.type.unqualified()
-    if type_.name is None:
+def _is_smart_ptr_type(type_, type_name=None):
+    unqualified = type_.strip_typedefs().unqualified() if hasattr(type_, 'strip_typedefs') else type_.unqualified()
+    if unqualified.name is None:
         return False
-    match = _SMART_PTR_TYPE_PATTERN.match(type_.name)
+    match = _SMART_PTR_TYPE_PATTERN.match(unqualified.name)
     if match is None or type_name is None:
         return bool(match)
     return type_name == match.group('pointee_type')
+
+
+def _is_smart_ptr(maybe_smart_ptr, type_name=None):
+    return _is_smart_ptr_type(maybe_smart_ptr.type, type_name)
 
 
 def _smart_ptr_pointee(smart_ptr):
@@ -75,12 +79,69 @@ def _smart_ptr_pointee(smart_ptr):
             return smart_ptr['_M_head_impl']
 
 
+def _deref_smart_ptr(smart_ptr):
+    '''Dereference a smart pointer to a LogicalOperator, or return None if null.'''
+    pointee = _smart_ptr_pointee(smart_ptr)
+    if pointee is None or int(pointee) == 0:
+        return None
+    op = pointee.dereference()
+    return op.cast(op.dynamic_type)
+
+
 def _get_operator_input(operator):
     '''Returns the input operator of given operator, if it has any.'''
     if not _has_field(operator, 'input_'):
         return None
-    input_op = _smart_ptr_pointee(operator['input_']).dereference()
-    return input_op.cast(input_op.dynamic_type)
+    return _deref_smart_ptr(operator['input_'])
+
+
+def _get_operator_inputs(operator):
+    '''Returns (field_name, child_operator) pairs for all non-null child operators.'''
+    inputs = []
+    seen_fields = set()
+    for field in _fields(operator):
+        if not field.name or field.name in seen_fields:
+            continue
+        seen_fields.add(field.name)
+        if not hasattr(field, 'bitpos'):
+            continue
+        if field.type is not None and not _is_smart_ptr_type(field.type, 'memgraph::query::plan::LogicalOperator'):
+            continue
+        field_val = operator[field.name]
+        if not _is_smart_ptr(field_val, 'memgraph::query::plan::LogicalOperator'):
+            continue
+        child_op = _deref_smart_ptr(field_val)
+        if child_op is not None:
+            inputs.append((field.name, child_op))
+    return inputs
+
+
+def _format_operator_tree(root_op):
+    '''Format the logical operator tree into lines, including binary and multi-branch operators.'''
+    lines = []
+
+    def visit(op, indent, label, ancestors):
+        prefix = '  ' * indent
+        addr = int(op.address) if op.address is not None else None
+        node_desc = '%s <%s>' % (op.type.name, op.address)
+        if label:
+            header = '%s* [%s] %s' % (prefix, label, node_desc)
+        else:
+            header = '%s* %s' % (prefix, node_desc)
+        if addr is not None and addr in ancestors:
+            lines.append('%s (cycle)' % header)
+            return
+        lines.append(header)
+        next_ancestors = ancestors | ({addr} if addr is not None else set())
+        children = _get_operator_inputs(op)
+        if len(children) == 1 and children[0][0] == 'input_':
+            visit(children[0][1], indent, None, next_ancestors)
+        else:
+            for field_name, child_op in children:
+                visit(child_op, indent + 1, field_name, next_ancestors)
+
+    visit(root_op, 0, None, set())
+    return lines
 
 
 class PrintOperatorTree(gdb.Command):
@@ -96,19 +157,20 @@ class PrintOperatorTree(gdb.Command):
         except gdb.error as e:
             raise gdb.GdbError(*e.args)
         logical_operator_type = _logical_operator_type()
+        if operator.type.code == gdb.TYPE_CODE_PTR and int(operator) == 0:
+            raise gdb.GdbError("Cannot print operator tree for null pointer")
         if operator.type.code in (gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_REF):
             operator = operator.referenced_value()
         if _is_smart_ptr(operator, 'memgraph::query::plan::LogicalOperator'):
-            operator = _smart_ptr_pointee(operator).dereference()
+            pointee = _smart_ptr_pointee(operator)
+            if pointee is None or int(pointee) == 0:
+                raise gdb.GdbError("Cannot print operator tree for empty smart pointer")
+            operator = pointee.dereference()
         if not _is_instance(operator, logical_operator_type):
             raise gdb.GdbError("Expected a '%s', but got '%s'" %
                                (logical_operator_type, operator.type))
-        next_op = operator.cast(operator.dynamic_type)
-        tree = []
-        while next_op is not None:
-            tree.append('* %s <%s>' % (next_op.type.name, next_op.address))
-            next_op = _get_operator_input(next_op)
-        print('\n'.join(tree))
+        root_op = operator.cast(operator.dynamic_type)
+        print('\n'.join(_format_operator_tree(root_op)))
 
 
 PrintOperatorTree()

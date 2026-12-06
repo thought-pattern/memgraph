@@ -15,6 +15,7 @@ import sys
 
 from common import execute_and_fetch_all, get_logs_path
 import interactive_mg_runner
+import mgclient
 from mg_utils import mg_sleep_and_assert_collection
 import pytest
 
@@ -207,10 +208,19 @@ def test_text_index_replication(connection, test_name):
 
     # 6/
     expected_result = []
-    replica_1_info = get_show_index_info(get_replica_cursor("replica_1"))
-    assert replica_1_info == expected_result
-    replica_2_info = get_show_index_info(get_replica_cursor("replica_2"))
-    assert replica_2_info == expected_result
+    for replica_name in ("replica_1", "replica_2"):
+        replica_info = get_show_index_info(get_replica_cursor(replica_name))
+        assert replica_info == expected_result
+        with pytest.raises(mgclient.DatabaseError, match="doesn't exist"):
+            execute_and_fetch_all(
+                get_replica_cursor(replica_name),
+                "CALL text_search.search('test_node_index', 'data.name:test1') YIELD node RETURN node.name AS name;",
+            )
+        with pytest.raises(mgclient.DatabaseError, match="doesn't exist"):
+            execute_and_fetch_all(
+                get_replica_cursor(replica_name),
+                "CALL text_search.search_edges('test_edge_index', 'data.title:relation') YIELD edge RETURN edge.title AS title;",
+            )
 
 
 if __name__ == "__main__":

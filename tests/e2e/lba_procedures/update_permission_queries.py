@@ -16,7 +16,7 @@ from mgclient import DatabaseError
 import pytest
 
 update_property_query = "MATCH (n:update_label) SET n.prop = 2 RETURN n.prop;"
-update_properties_query = "MATCH (n:update_label) SET n = {prop: 2, prop2: 3} RETURN n.prop;"
+update_properties_query = "MATCH (n:update_label) SET n = {prop: 4, prop2: 3} RETURN properties(n);"
 remove_property_query = "MATCH (n:update_label) REMOVE n.prop RETURN n.prop;"
 
 
@@ -43,16 +43,18 @@ def test_can_update_node_when_given_update_grant():
     remove_property_actual = execute_and_fetch_all(test_cursor, remove_property_query)
 
     assert update_property_actual[0][0] == 2
-    assert update_properties_actual[0][0] == 2
+    assert update_properties_actual[0][0] == {"prop": 4, "prop2": 3}
     assert remove_property_actual[0][0] is None
 
 
 def test_can_not_update_node_when_given_deny():
     admin_cursor = connect(username="admin", password="test").cursor()
     reset_update_permissions(admin_cursor)
-    execute_and_fetch_all(admin_cursor, "GRANT READ ON NODES CONTAINING LABELS :update_label TO user;")
+    execute_and_fetch_all(admin_cursor, "GRANT READ, UPDATE ON NODES CONTAINING LABELS :update_label TO user;")
+    execute_and_fetch_all(admin_cursor, "DENY UPDATE ON NODES CONTAINING LABELS :update_label TO user;")
 
     test_cursor = connect(username="user", password="test").cursor()
+    assert len(execute_and_fetch_all(test_cursor, "MATCH (n:update_label) RETURN n;")) == 1
 
     with pytest.raises(DatabaseError):
         execute_and_fetch_all(test_cursor, update_property_query)
@@ -109,7 +111,7 @@ def test_can_update_node_when_given_update_globally():
     remove_property_actual = execute_and_fetch_all(test_cursor, remove_property_query)
 
     assert update_property_actual[0][0] == 2
-    assert update_properties_actual[0][0] == 2
+    assert update_properties_actual[0][0] == {"prop": 4, "prop2": 3}
     assert remove_property_actual[0][0] is None
 
 
@@ -124,7 +126,7 @@ def test_can_update_node_when_given_create_delete_globally():
     remove_property_actual = execute_and_fetch_all(test_cursor, remove_property_query)
 
     assert update_property_actual[0][0] == 2
-    assert update_properties_actual[0][0] == 2
+    assert update_properties_actual[0][0] == {"prop": 4, "prop2": 3}
     assert remove_property_actual[0][0] is None
 
 
@@ -142,7 +144,7 @@ def test_can_update_node_when_given_create_delete():
     remove_property_actual = execute_and_fetch_all(test_cursor, remove_property_query)
 
     assert update_property_actual[0][0] == 2
-    assert update_properties_actual[0][0] == 2
+    assert update_properties_actual[0][0] == {"prop": 4, "prop2": 3}
     assert remove_property_actual[0][0] is None
 
 

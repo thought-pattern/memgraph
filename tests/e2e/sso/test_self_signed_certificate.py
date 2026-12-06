@@ -144,93 +144,73 @@ def https_server():
     server.stop()
 
 
-def test_oidc_custom_without_ca_cert_fails(https_server):
+def test_oidc_custom_without_ca_cert_fails(https_server, monkeypatch):
     """Test that custom OIDC fails when connecting to self-signed cert without CA"""
-    original_value = os.environ.pop("MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS", None)
+    monkeypatch.delenv("MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS", raising=False)
 
-    try:
-        # Create a dummy token (validation will fail at JWKS fetch, which is what we want)
-        dummy_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LWlkIn0.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.dummy"
+    # Create a dummy token (validation will fail at JWKS fetch, which is what we want)
+    dummy_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LWlkIn0.eyJzdWIiOiJ0ZXN0LXVzZXIifQ.dummy"
 
-        config = {
-            "public_key_endpoint": "https://localhost:8443/keys",
-            "access_token_audience": "test-audience",
-            "id_token_audience": "test-audience",
-            "cert": True,  # Use default verification (will fail with self-signed cert)
-        }
+    config = {
+        "public_key_endpoint": "https://localhost:8443/keys",
+        "access_token_audience": "test-audience",
+        "id_token_audience": "test-audience",
+        "cert": True,  # Use default verification (will fail with self-signed cert)
+    }
 
-        result = validate_jwt_token(dummy_token, "oidc-custom", config, "access")
+    result = validate_jwt_token(dummy_token, "oidc-custom", config, "access")
 
-        # Should fail with SSL error
-        assert result["valid"] is False
-        assert "Failed to fetch JWKS" in result["errors"]
-        # The error should mention SSL/certificate issues
-        assert any(keyword in result["errors"].lower() for keyword in ["ssl", "certificate", "verify"])
-
-    finally:
-        # Restore original value
-        if original_value is not None:
-            os.environ["MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS"] = original_value
+    # Should fail with SSL error
+    assert result["valid"] is False
+    assert "Failed to fetch JWKS" in result["errors"]
+    # The error should mention SSL/certificate issues
+    assert any(keyword in result["errors"].lower() for keyword in ["ssl", "certificate", "verify"])
 
 
-def test_oidc_custom_with_ca_cert_succeeds(https_server):
+def test_oidc_custom_with_ca_cert_succeeds(https_server, monkeypatch):
     """Test that custom OIDC succeeds when MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS is set"""
     cert_path = https_server
-    original_value = os.environ.get("MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS")
+    monkeypatch.setenv("MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS", cert_path)
 
-    try:
-        os.environ["MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS"] = cert_path
+    # Create a dummy token with proper structure
+    # Note: This will still fail validation because our mock key is fake,
+    # but it should successfully FETCH the JWKS, which is what we're testing
+    dummy_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LWlkIn0.eyJzdWIiOiJ0ZXN0LXVzZXIiLCJleHAiOjk5OTk5OTk5OTl9.dummy"
 
-        # Create a dummy token with proper structure
-        # Note: This will still fail validation because our mock key is fake,
-        # but it should successfully FETCH the JWKS, which is what we're testing
-        dummy_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LWlkIn0.eyJzdWIiOiJ0ZXN0LXVzZXIiLCJleHAiOjk5OTk5OTk5OTl9.dummy"
+    config = {
+        "public_key_endpoint": "https://localhost:8443/keys",
+        "access_token_audience": "test-audience",
+        "id_token_audience": "test-audience",
+        "cert": cert_path,  # Use custom CA cert
+    }
 
-        config = {
-            "public_key_endpoint": "https://localhost:8443/keys",
-            "access_token_audience": "test-audience",
-            "id_token_audience": "test-audience",
-            "cert": cert_path,  # Use custom CA cert
-        }
+    result = validate_jwt_token(dummy_token, "oidc-custom", config, "access")
 
-        result = validate_jwt_token(dummy_token, "oidc-custom", config, "access")
-
-        # The JWKS fetch should succeed (no SSL error)
-        assert not result["valid"]
-        assert not any(keyword in result["errors"].lower() for keyword in ["ssl", "certificate", "verify"])
-
-    finally:
-        # Restore original value
-        if original_value is not None:
-            os.environ["MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS"] = original_value
+    # The JWKS fetch should succeed (no SSL error)
+    assert not result["valid"]
+    assert not any(keyword in result["errors"].lower() for keyword in ["ssl", "certificate", "verify"])
 
 
-def test_oidc_custom_with_verification_disabled(https_server):
+def test_oidc_custom_with_verification_disabled(https_server, monkeypatch):
     """Test that custom OIDC succeeds with cert=False (disables SSL verification)"""
-    original_value = os.environ.pop("MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS")
+    monkeypatch.delenv("MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS", raising=False)
 
-    try:
-        # Create a dummy token
-        dummy_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LWlkIn0.eyJzdWIiOiJ0ZXN0LXVzZXIiLCJleHAiOjk5OTk5OTk5OTl9.dummy"
+    # Create a dummy token
+    dummy_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6InRlc3Qta2V5LWlkIn0.eyJzdWIiOiJ0ZXN0LXVzZXIiLCJleHAiOjk5OTk5OTk5OTl9.dummy"
 
-        config = {
-            "public_key_endpoint": "https://localhost:8443/keys",
-            "access_token_audience": "test-audience",
-            "id_token_audience": "test-audience",
-            "cert": False,  # Disable SSL verification entirely (insecure, for testing only)
-        }
+    config = {
+        "public_key_endpoint": "https://localhost:8443/keys",
+        "access_token_audience": "test-audience",
+        "id_token_audience": "test-audience",
+        "cert": False,  # Disable SSL verification entirely (insecure, for testing only)
+    }
 
-        result = validate_jwt_token(dummy_token, "oidc-custom", config, "access")
+    result = validate_jwt_token(dummy_token, "oidc-custom", config, "access")
 
-        # The JWKS fetch should succeed (no SSL error) because verification is disabled
-        # but the JWT validation should fail because the token is invalid
-        assert not result["valid"]
-        assert not any(keyword in result["errors"].lower() for keyword in ["ssl", "certificate", "verify"])
-
-    finally:
-        # Restore original value
-        if original_value is not None:
-            os.environ["MEMGRAPH_SSO_CUSTOM_OIDC_EXTRA_CA_CERTS"] = original_value
+    # The JWKS fetch should succeed (no SSL error) because verification is disabled
+    # but the JWT validation should fail because the token is invalid
+    assert not result["valid"]
+    assert not any(keyword in result["errors"].lower() for keyword in ["ssl", "certificate", "verify"])
 
 
 if __name__ == "__main__":

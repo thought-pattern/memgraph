@@ -137,6 +137,7 @@ class ParallelAlgorithm(Algorithm, ABC):
             ]
 
             started_processes = []
+            failed_processes = []
             try:
                 for process in processes:
                     try:
@@ -145,10 +146,14 @@ class ParallelAlgorithm(Algorithm, ABC):
                         raise RuntimeError("Failed to start every graph-coloring worker") from err
                     started_processes.append(process)
                 self.wait_for_workers(started_processes, abort_check)
+                failed_processes = [
+                    process.pid for process in started_processes if process.exitcode not in (None, 0)
+                ]
             finally:
                 self.stop_workers(started_processes, running_flag)
 
-            failed_processes = [process.pid for process in started_processes if process.exitcode != 0]
+            if not failed_processes:
+                failed_processes = [process.pid for process in started_processes if process.exitcode != 0]
             if failed_processes:
                 raise RuntimeError(f"Graph-coloring workers failed: {failed_processes}")
 
@@ -171,24 +176,32 @@ class ParallelAlgorithm(Algorithm, ABC):
         return solved
 
     def wait_for_workers(self, workers: list, abort_check) -> bool:
-        """Waits until every worker has exited, polling the host abort check between waits so that a host
-        cancellation raises here instead of blocking on an unbounded join."""
+        """Waits until every worker has exited or any worker fails, polling the host abort check between waits so
+        that a host cancellation raises here and a failed worker lets cleanup stop the remaining peers."""
         running = [worker for worker in workers if worker.is_alive()]
         while running:
             abort_check()
+            if any(worker.exitcode not in (None, 0) for worker in workers):
+                return False
             mp_connection_wait(
                 [worker.sentinel for worker in running],
                 timeout=WORKER_ABORT_POLL_SECONDS,
             )
             running = [worker for worker in running if worker.is_alive()]
+            if any(worker.exitcode not in (None, 0) for worker in workers):
+                return False
         return False
 
-    def stop_workers(self, workers: list, running_flag) -> bool:
+    def stop_workers(self, workers: list, running_flag=None) -> bool:
         """Stops and reaps every started worker. A worker still running at this point belongs to an abandoned run
-        (host abort, interrupted wait or startup failure): the shared flag asks it to stop and it is terminated rather
-        than awaited. Exited workers are only joined."""
-        with running_flag.get_lock():
-            running_flag.value = 0
+        (host abort, interrupted wait, worker failure or startup failure): forced cleanup clears the shared flag
+        without acquiring any worker-owned lock, terminates live workers directly, and joins every started worker."""
+        if running_flag is not None:
+            get_obj = getattr(running_flag, "get_obj", None)
+            if callable(get_obj):
+                get_obj().value = 0
+            elif not callable(getattr(running_flag, "get_lock", None)):
+                running_flag.value = 0
         for worker in workers:
             if worker.is_alive():
                 worker.terminate()

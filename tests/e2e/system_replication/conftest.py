@@ -10,24 +10,39 @@
 # licenses/APL.txt.
 
 from common import connect, execute_and_fetch_all
+import mgclient
 import pytest
 
 
 @pytest.fixture(scope="function")
 def connection():
-    connection_holder = None
-    role_holder = None
+    all_connections = []
+    main_connections = {}
 
     def inner_connection(port, role, username="", password=""):
-        nonlocal connection_holder, role_holder
-        connection_holder = connect(host="localhost", port=port, username=username, password=password)
-        role_holder = role
-        return connection_holder
+        conn = connect(host="localhost", port=port, username=username, password=password)
+        all_connections.append(conn)
+        if role == "main":
+            main_connections[port] = conn
+        else:
+            main_connections.pop(port, None)
+        return conn
 
-    yield inner_connection
-
-    # Only main instance can be cleaned up because replicas do NOT accept
-    # writes.
-    if role_holder == "main":
-        cursor = connection_holder.cursor()
-        execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n;")
+    try:
+        yield inner_connection
+    finally:
+        try:
+            # Only main instances can be cleaned up because replicas do NOT accept
+            # writes.
+            for conn in main_connections.values():
+                try:
+                    cursor = conn.cursor()
+                    execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n;")
+                except (mgclient.OperationalError, mgclient.InterfaceError):
+                    pass
+        finally:
+            for conn in all_connections:
+                try:
+                    conn.close()
+                except Exception:
+                    pass

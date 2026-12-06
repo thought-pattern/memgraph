@@ -100,12 +100,29 @@ class Pokec(Workload):
         return query, params
 
     def benchmark__arango__unwind_range_vertex_write(self):
-        return (
-            "UNWIND range(1, 100) as x CREATE (:L1:L2:L3:L4:L5:L6:L7 {p1: true, p2: 42, "
-            'p3: "Here is some text that is not extremely short", '
-            'p4:"Short text", p5: 234.434, p6: 11.11, p7: false})',
-            {},
-        )
+        match self._vendor:
+            case GraphVendors.POSTGRESQL:
+                query = """
+                    INSERT INTO users_temp (
+                        id, p1, p2, p3, p4, p5, p6, p7
+                    )
+                    SELECT
+                        x, true, 42, 'Here is some text that is not extremely short',
+                        'Short text', 234.434, 11.11, false
+                    FROM generate_series(1, 100) AS x
+                """
+                params = {}
+            case GraphVendors.MEMGRAPH | GraphVendors.NEO4J | GraphVendors.FALKORDB:
+                query = (
+                    "UNWIND range(1, 100) as x CREATE (:L1:L2:L3:L4:L5:L6:L7 {p1: true, p2: 42, "
+                    'p3: "Here is some text that is not extremely short", '
+                    'p4:"Short text", p5: 234.434, p6: 11.11, p7: false})'
+                )
+                params = {}
+            case _:
+                raise Exception(f"Unknown vendor {self._vendor}")
+
+        return query, params
 
     def benchmark__arango__single_vertex_write(self):
         vertex_id = random.randint(1, self._num_vertices * 10)

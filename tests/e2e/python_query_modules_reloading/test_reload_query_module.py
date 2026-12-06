@@ -52,9 +52,16 @@ def compute(ctx: mgp.ProcCtx, a: mgp.Number, b: mgp.Number) -> mgp.Record(result
     return mgp.Record(result=a + b)
 """
 
-WRITE_PROC = """@mgp.write_proc
-def compute(ctx: mgp.ProcCtx, a: mgp.Number, b: mgp.Number) -> mgp.Record(result=mgp.Number):
-    return mgp.Record(result=a + b)
+READ_MODE_PROC = """@mgp.read_proc
+def compute(ctx: mgp.ProcCtx, a: mgp.Number, b: mgp.Number) -> mgp.Record(result=mgp.Number, mutable=bool):
+    return mgp.Record(result=a + b, mutable=ctx.graph.is_mutable())
+"""
+
+WRITE_MODE_PROC = """@mgp.write_proc
+def compute(ctx: mgp.ProcCtx, a: mgp.Number, b: mgp.Number) -> mgp.Record(result=mgp.Number, mutable=bool):
+    v = ctx.graph.create_vertex()
+    v.add_label("ReloadWriteMarker")
+    return mgp.Record(result=a + b, mutable=ctx.graph.is_mutable())
 """
 
 
@@ -134,7 +141,7 @@ def test_mg_load_reload_submodule_root_utils(switch):
     finally:
         # Revert to the original state for the consistency
         postprocess_functions(FUNC3_PATH, FUNC4_PATH)
-    execute_and_fetch_all(cursor, "CALL mg.load('new_test_module');")
+        execute_and_fetch_all(cursor, "CALL mg.load('new_test_module');")
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -163,7 +170,7 @@ def test_mg_load_all_reload_submodule_root_utils(switch):
     finally:
         # Revert to the original state for the consistency
         postprocess_functions(FUNC3_PATH, FUNC4_PATH)
-    execute_and_fetch_all(cursor, "CALL mg.load_all();")
+        execute_and_fetch_all(cursor, "CALL mg.load_all();")
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -192,7 +199,7 @@ def test_mg_load_reload_submodule(switch):
     finally:
         # Revert to the original state for the consistency
         postprocess_functions(FUNC1_PATH, FUNC2_PATH)
-    execute_and_fetch_all(cursor, "CALL mg.load('test_module');")
+        execute_and_fetch_all(cursor, "CALL mg.load('test_module');")
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -221,7 +228,7 @@ def test_mg_load_all_reload_submodule(switch):
     finally:
         # Revert to the original state for the consistency
         postprocess_functions(FUNC1_PATH, FUNC2_PATH)
-    execute_and_fetch_all(cursor, "CALL mg.load_all();")
+        execute_and_fetch_all(cursor, "CALL mg.load_all();")
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -357,30 +364,50 @@ def test_mg_load_reload_procedure_yield_star_reexpands():
 
 def test_mg_load_reload_procedure_read_to_write_self_heals():
     cursor = connect().cursor()
-    write_proc_module(BASELINE_PROC)
+    write_proc_module(READ_MODE_PROC)
     execute_and_fetch_all(cursor, "CALL mg.load('reload_proc_module');")
-    q = "CALL reload_proc_module.compute(2, 3) YIELD result RETURN result;"
+    q = "CALL reload_proc_module.compute(2, 3) YIELD result, mutable RETURN result, mutable;"
+    is_write_q = "CALL mg.procedures() YIELD name, is_write WHERE name = 'reload_proc_module.compute' RETURN is_write;"
     try:
-        assert execute_and_fetch_all(cursor, q)[0][0] == 5
-        write_proc_module(WRITE_PROC)
+        execute_and_fetch_all(cursor, "MATCH (n:ReloadWriteMarker) DETACH DELETE n;")
+        row = execute_and_fetch_all(cursor, q)[0]
+        assert row == (5, False)
+        assert execute_and_fetch_all(cursor, is_write_q)[0][0] is False
+        assert execute_and_fetch_all(cursor, "MATCH (n:ReloadWriteMarker) RETURN count(n);")[0][0] == 0
+
+        write_proc_module(WRITE_MODE_PROC)
         execute_and_fetch_all(cursor, "CALL mg.load('reload_proc_module');")
-        assert execute_and_fetch_all(cursor, q)[0][0] == 5
+        row = execute_and_fetch_all(cursor, q)[0]
+        assert row == (5, True)
+        assert execute_and_fetch_all(cursor, is_write_q)[0][0] is True
+        assert execute_and_fetch_all(cursor, "MATCH (n:ReloadWriteMarker) RETURN count(n);")[0][0] == 1
     finally:
+        execute_and_fetch_all(cursor, "MATCH (n:ReloadWriteMarker) DETACH DELETE n;")
         write_proc_module(BASELINE_PROC)
         execute_and_fetch_all(cursor, "CALL mg.load('reload_proc_module');")
 
 
 def test_mg_load_reload_procedure_write_to_read_self_heals():
     cursor = connect().cursor()
-    write_proc_module(WRITE_PROC)
+    write_proc_module(WRITE_MODE_PROC)
     execute_and_fetch_all(cursor, "CALL mg.load('reload_proc_module');")
-    q = "CALL reload_proc_module.compute(2, 3) YIELD result RETURN result;"
+    q = "CALL reload_proc_module.compute(2, 3) YIELD result, mutable RETURN result, mutable;"
+    is_write_q = "CALL mg.procedures() YIELD name, is_write WHERE name = 'reload_proc_module.compute' RETURN is_write;"
     try:
-        assert execute_and_fetch_all(cursor, q)[0][0] == 5
-        write_proc_module(BASELINE_PROC)
+        execute_and_fetch_all(cursor, "MATCH (n:ReloadWriteMarker) DETACH DELETE n;")
+        row = execute_and_fetch_all(cursor, q)[0]
+        assert row == (5, True)
+        assert execute_and_fetch_all(cursor, is_write_q)[0][0] is True
+        assert execute_and_fetch_all(cursor, "MATCH (n:ReloadWriteMarker) RETURN count(n);")[0][0] == 1
+
+        write_proc_module(READ_MODE_PROC)
         execute_and_fetch_all(cursor, "CALL mg.load('reload_proc_module');")
-        assert execute_and_fetch_all(cursor, q)[0][0] == 5
+        row = execute_and_fetch_all(cursor, q)[0]
+        assert row == (5, False)
+        assert execute_and_fetch_all(cursor, is_write_q)[0][0] is False
+        assert execute_and_fetch_all(cursor, "MATCH (n:ReloadWriteMarker) RETURN count(n);")[0][0] == 1
     finally:
+        execute_and_fetch_all(cursor, "MATCH (n:ReloadWriteMarker) DETACH DELETE n;")
         write_proc_module(BASELINE_PROC)
         execute_and_fetch_all(cursor, "CALL mg.load('reload_proc_module');")
 

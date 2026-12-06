@@ -301,6 +301,7 @@ def test_durability_text_index_recovery_from_snapshot_only(test_name):
             "args": [
                 "--log-level=TRACE",
                 "--data-recovery-on-startup=true",
+                "--storage-wal-enabled=false",
                 "--query-modules-directory",
                 interactive_mg_runner.MEMGRAPH_QUERY_MODULES_DIR,
             ],
@@ -365,10 +366,28 @@ def test_durability_text_index_recovery_from_snapshot_only(test_name):
     assert len(search_results) == 1
     assert search_results[0][0] == "Link Two"
 
+    execute_and_fetch_all(cursor, "CREATE SNAPSHOT;")
+
     interactive_mg_runner.kill(MEMGRAPH_INSTANCE_DESCRIPTION, "main")
 
-    if os.path.exists(text_indices_path):
-        shutil.rmtree(text_indices_path)
+    snapshots_path = os.path.join(data_directory, "snapshots")
+    snapshot_files = (
+        [f for f in os.listdir(snapshots_path) if os.path.isfile(os.path.join(snapshots_path, f))]
+        if os.path.isdir(snapshots_path)
+        else []
+    )
+    assert len(snapshot_files) >= 1, f"Expected snapshot file in {snapshots_path}"
+
+    wal_path = os.path.join(data_directory, "wal")
+    wal_files = (
+        [f for f in os.listdir(wal_path) if os.path.isfile(os.path.join(wal_path, f))]
+        if os.path.isdir(wal_path)
+        else []
+    )
+    assert wal_files == [], f"Expected no WAL files for snapshot-only recovery, found {wal_files}"
+
+    assert os.path.exists(text_indices_path), "text_indices folder should exist before deletion"
+    shutil.rmtree(text_indices_path)
     assert not os.path.exists(text_indices_path), "text_indices folder should be deleted"
 
     interactive_mg_runner.start(MEMGRAPH_INSTANCE_DESCRIPTION, "main")

@@ -42,8 +42,20 @@ class GraphQLServer:
             },
         )
 
-        self.__wait_process_to_init(BOLT_PORT)
-        self.__wait_process_to_init(SERVER_PORT)
+        try:
+            self.__wait_process_to_init(BOLT_PORT)
+            self.__wait_process_to_init(SERVER_PORT)
+        except BaseException:
+            if self.graphql_lib.poll() is None:
+                self.graphql_lib.terminate()
+                try:
+                    self.graphql_lib.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self.graphql_lib.kill()
+                    self.graphql_lib.wait()
+            else:
+                self.graphql_lib.wait()
+            raise
         atexit.register(self.__shut_down)
         print(f"GraphQLServer started")
 

@@ -233,8 +233,8 @@ jobs:
   # This gathers every run's ctest results into one per-test failure count, so a
   # flake rate is visible without opening any job log.
   FlakeSummary:
-    needs: [Community, Coverage, Debug, Release]
-    if: always()
+    needs: [DiffSetup, Community, Coverage, Debug, Release]
+    if: ${{ always() && needs.DiffSetup.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
       - name: Set up repository
@@ -242,14 +242,29 @@ jobs:
         with:
           ref: ${{ github.sha }}
       - name: Download ctest results from every run
-        continue-on-error: true
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7.0.0
         with:
           pattern: ctest_results_*
           path: ctest-results
       - name: Summarise failures across the runs
+        env:
+          RUN_COMMUNITY_CORE: ${{ needs.DiffSetup.outputs.run_community_core }}
+          RUN_COVERAGE_CORE: ${{ needs.DiffSetup.outputs.run_coverage_core }}
+          RUN_DEBUG_CORE: ${{ needs.DiffSetup.outputs.run_debug_core }}
+          RUN_RELEASE_CORE: ${{ needs.DiffSetup.outputs.run_release_core }}
+          RUNS_JSON: ${{ needs.DiffSetup.outputs.runs }}
         run: |
           # Without pipefail the step takes tee's status, so the summariser
           # could fail and still leave the step green.
           set -euo pipefail
-          python3 tools/ci/summarize_ctest_results.py ctest-results | tee -a "$GITHUB_STEP_SUMMARY"
+          expected_args=()
+          [[ "${RUN_COMMUNITY_CORE}" == "true" ]] && expected_args+=(--expected-build Community)
+          [[ "${RUN_COVERAGE_CORE}" == "true" ]] && expected_args+=(--expected-build Coverage)
+          [[ "${RUN_DEBUG_CORE}" == "true" ]] && expected_args+=(--expected-build Debug)
+          [[ "${RUN_RELEASE_CORE}" == "true" ]] && expected_args+=(--expected-build Release)
+          if [[ ${#expected_args[@]} -eq 0 ]]; then
+            echo "No ctest builds were enabled for this run." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          expected_repeats="$(python3 -c 'import json, os; print(len(json.loads(os.environ["RUNS_JSON"])))')"
+          python3 tools/ci/summarize_ctest_results.py --expected-repeats "$expected_repeats" "${expected_args[@]}" ctest-results | tee -a "$GITHUB_STEP_SUMMARY"

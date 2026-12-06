@@ -55,21 +55,16 @@ def test_show_triggers_output_format(connect):
 
     # Expected columns: "trigger name", "statement", "privilege context", "event type", "phase", "owner"
     expected_columns = ["trigger name", "statement", "privilege context", "event type", "phase", "owner"]
+    actual_columns = [column.name for column in cursor.description]
+    assert actual_columns == expected_columns
 
     # Convert results to dictionary for easier access
     triggers = {}
     for row in result:
-        # Each row should be a tuple with 6 elements
-        assert len(row) == 6
-        trigger_name = row[0]
-        triggers[trigger_name] = {
-            "trigger name": row[0],
-            "statement": row[1],
-            "privilege context": row[2],
-            "event type": row[3],
-            "phase": row[4],
-            "owner": row[5],
-        }
+        # Each row should be a tuple with 6 elements matching expected_columns
+        assert len(row) == len(expected_columns)
+        row_dict = dict(zip(actual_columns, row))
+        triggers[row_dict["trigger name"]] = row_dict
 
     assert "trigger_invoker" in triggers
     invoker = triggers["trigger_invoker"]

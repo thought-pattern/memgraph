@@ -95,7 +95,8 @@ class Graph:
         return nx.is_frozen(self.nx)
 
     def make_immutable(self):
-        self.nx = nx.freeze(self.nx)
+        if not nx.is_frozen(self.nx):
+            self.nx = nx.restricted_view(self.nx, (), ())
 
     def _new_vertex_id(self):
         return self.highest_vertex_id + 1
@@ -127,6 +128,7 @@ class Graph:
 
     def delete_vertex(self, vertex_id: int):
         _ = self.highest_vertex_id
+        _ = self.highest_edge_id
         self.nx.remove_node(vertex_id)
 
     def delete_edge(self, from_vertex_id: int, to_vertex_id: int, edge_id: int):

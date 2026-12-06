@@ -14,6 +14,7 @@ E2E durability test: tenant profiles survive restart.
 """
 
 import os
+import re
 import sys
 
 import interactive_mg_runner
@@ -58,6 +59,15 @@ def execute(cursor, query):
     return cursor.fetchall()
 
 
+def parse_size_bytes(size_str):
+    if not size_str or size_str == "unlimited":
+        return 0
+    match = re.match(r"^(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)$", size_str.strip())
+    assert match, f"Unrecognized size string: {size_str!r}"
+    units = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
+    return int(float(match.group(1)) * units[match.group(2)])
+
+
 @pytest.fixture(autouse=True)
 def cleanup():
     interactive_mg_runner.kill_all(keep_directories=False)
@@ -80,7 +90,7 @@ def test_tenant_profile_survives_restart():
 
     rows = execute(cursor, "SHOW STORAGE INFO ON DATABASE memgraph")
     info = {r[0]: r[1] for r in rows}
-    assert "300" in info["tenant_memory_limit"]
+    assert parse_size_bytes(info["tenant_memory_limit"]) == 300 * 1024 * 1024
 
     conn.close()
 
@@ -99,7 +109,7 @@ def test_tenant_profile_survives_restart():
     # Limit should still be applied
     rows = execute(cursor, "SHOW STORAGE INFO ON DATABASE memgraph")
     info = {r[0]: r[1] for r in rows}
-    assert "300" in info["tenant_memory_limit"]
+    assert parse_size_bytes(info["tenant_memory_limit"]) == 300 * 1024 * 1024
 
     # Cleanup
     execute(cursor, "REMOVE TENANT PROFILE FROM DATABASE memgraph")

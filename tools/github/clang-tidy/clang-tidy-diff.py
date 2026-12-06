@@ -130,6 +130,16 @@ def merge_replacement_files(tmpdir, mergefile):
         open(mergefile, "w").close()
 
 
+def non_negative_int(value):
+    try:
+        parsed = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("invalid int value: %r" % (value,))
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be a non-negative integer, got %d" % parsed)
+    return parsed
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Run clang-tidy against changed files, and " "output diagnostics only for modified " "lines."
@@ -148,7 +158,9 @@ def main():
         default=r".*\.(cpp|cc|c\+\+|cxx|c|cl|h|hpp|m|mm|inc)",
         help="custom pattern selecting file paths to check " "(case insensitive, overridden by -regex)",
     )
-    parser.add_argument("-j", type=int, default=1, help="number of tidy instances to be run in parallel.")
+    parser.add_argument(
+        "-j", type=non_negative_int, default=1, help="number of tidy instances to be run in parallel."
+    )
     parser.add_argument("-timeout", type=int, default=None, help="timeout per each file in seconds.")
     parser.add_argument("-fix", action="store_true", default=False, help="apply suggested fixes")
     parser.add_argument("-checks", help="checks filter, when not specified, use clang-tidy " "default", default="")

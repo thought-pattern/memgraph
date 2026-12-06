@@ -138,12 +138,22 @@ class TestParallelProfileMatrix:
         clear_database(memgraph)
         memgraph.execute_query(f"UNWIND range(1, {n_elements}) AS i CREATE (:Node {{id: i, val: i % 10}})")
 
-        for op_type in ["count(n)", "n.val", "n.id ORDER BY n.id"]:
+        for op_type, expect_parallel in [
+            ("count(n)", True),
+            ("n.val", False),
+            ("n.id ORDER BY n.id", True),
+        ]:
             query = pq(f"MATCH (n:Node) RETURN {op_type}")
             profile = memgraph.fetch_all(f"PROFILE {query}")
 
-            # Verify scan hits
-            scan_op = "ScanChunk" if any("ScanChunk" in r["OPERATOR"] for r in profile) else "ScanAll"
+            # Verify scan operator and hits
+            if expect_parallel:
+                assert any("ScanChunk" in r["OPERATOR"] for r in profile), (
+                    f"Expected parallel ScanChunk operator in profile for {query}: {profile}"
+                )
+                scan_op = "ScanChunk"
+            else:
+                scan_op = "ScanAll"
             hits = 0
             for r in profile:
                 if scan_op in r["OPERATOR"]:
@@ -179,20 +189,21 @@ class TestParallelIndexSkip:
         yield
         clear_database(memgraph)
 
-    def _scan_hits(self, query):
-        """The rows the scan operator handed upwards, whichever scan the plan chose."""
+    def _scan_hits(self, query, expect_parallel: bool = False):
+        """The rows the expected scan operator handed upwards."""
         profile = self.memgraph.fetch_all(f"PROFILE {query}")
+        expected_op = "ScanChunk" if expect_parallel else "ScanAllByLabelProperties"
         for record in profile:
             operator = record.get("OPERATOR", "")
-            if "ScanChunk" in operator or "ScanAllByLabelProperties" in operator:
+            if expected_op in operator:
                 return record.get("ACTUAL HITS", 0)
-        raise AssertionError(f"no scan operator in profile for {query}")
+        raise AssertionError(f"expected {expected_op} operator in profile for {query}: {profile}")
 
     def test_a_contains_scan_skips_the_same_rows_however_it_is_planned(self):
         match = "MATCH (n:Skip) WHERE n.s CONTAINS 'val-7' RETURN count(n) AS c"
 
-        serial_hits = self._scan_hits(match)
-        parallel_hits = self._scan_hits(pq(match))
+        serial_hits = self._scan_hits(match, expect_parallel=False)
+        parallel_hits = self._scan_hits(pq(match), expect_parallel=True)
 
         # Non-vacuous: the predicate has to be leaving most of the column behind in the serial
         # plan, or the two numbers would agree for want of anything to skip.
@@ -349,29 +360,60 @@ class TestParallelProfileWarmup:
 # =============================================================================
 
 
-def run_query_in_process(uri: str, query: str, result_queue: multiprocessing.Queue, duration_hint: float = 5.0):
+def run_query_in_process(
+    uri: str,
+    query: str,
+    result_queue: multiprocessing.Queue,
+    duration_hint: float = 5.0,
+    stop_event=None,
+    ready_event=None,
+):
     """
     Execute a query in a separate process.
-    For long-running simulation, we run multiple iterations.
+    When stop_event is provided, repeats execution until stop_event is set so
+    background load provably overlaps foreground execution.
     """
+    driver = None
     try:
         driver = GraphDatabase.driver(uri)
+        iterations = 0
+        last_count = 0
         with driver.session() as session:
-            # Run the query
-            result = session.run(query)
-            records = list(result)
-            result_queue.put(("success", len(records)))
-        driver.close()
+            while True:
+                result = session.run(query)
+                records = list(result)
+                last_count = len(records)
+                iterations += 1
+                if ready_event is not None and not ready_event.is_set():
+                    ready_event.set()
+                if stop_event is None or stop_event.is_set():
+                    break
+        result_queue.put(("success", last_count, iterations))
     except Exception as e:
         result_queue.put(("error", type(e).__name__, str(e)))
+    finally:
+        if ready_event is not None and not ready_event.is_set():
+            ready_event.set()
+        if driver is not None:
+            driver.close()
 
 
-def start_query_process(uri: str, query: str) -> tuple:
+def start_query_process(uri: str, query: str, continuous: bool = False) -> tuple:
     """
     Start a query in a separate process.
-    Returns (process, result_queue).
+    Returns (process, result_queue) when continuous is False, or
+    (process, result_queue, stop_event, ready_event) when continuous is True.
     """
     result_queue = multiprocessing.Queue()
+    if continuous:
+        stop_event = multiprocessing.Event()
+        ready_event = multiprocessing.Event()
+        process = multiprocessing.Process(
+            target=run_query_in_process, args=(uri, query, result_queue, 5.0, stop_event, ready_event)
+        )
+        process.start()
+        return process, result_queue, stop_event, ready_event
+
     process = multiprocessing.Process(target=run_query_in_process, args=(uri, query, result_queue))
     process.start()
     return process, result_queue
@@ -439,6 +481,43 @@ class TestParallelProfileConcurrent:
                         return int(part)
         return None
 
+    def _wait_for_workers_active(self, workers, timeout: float = 15.0):
+        """Wait until every background worker has executed at least one query and remains active."""
+        for proc, queue, _stop_event, ready_event in workers:
+            assert ready_event.wait(timeout=timeout), "Background query worker did not start within timeout"
+            if not queue.empty():
+                outcome = queue.get_nowait()
+                pytest.fail(f"Background query worker exited early: {outcome}")
+            assert proc.is_alive(), "Background query worker is not alive before profiling started"
+
+    def _stop_and_verify_workers(self, workers, timeout: float = 15.0):
+        """Verify workers remained active across profiling, stop them, and assert all succeeded."""
+        for proc, queue, _stop_event, _ready_event in workers:
+            if not proc.is_alive():
+                outcome = queue.get(timeout=1.0) if not queue.empty() else None
+                pytest.fail(f"Background query worker exited before profiling finished: {outcome}")
+
+        for _proc, _queue, stop_event, _ready_event in workers:
+            stop_event.set()
+
+        for proc, queue, _stop_event, _ready_event in workers:
+            proc.join(timeout=timeout)
+            assert not proc.is_alive(), "Background query worker did not stop cleanly"
+            outcome = queue.get(timeout=5.0)
+            assert outcome[0] == "success", f"Background query worker failed: {outcome}"
+            assert outcome[2] >= 1, f"Background query worker did not execute any queries: {outcome}"
+
+    def _cleanup_workers(self, workers):
+        """Ensure all background workers are stopped even on test failure."""
+        for _proc, _queue, stop_event, _ready_event in workers:
+            stop_event.set()
+        for proc, _queue, _stop_event, _ready_event in workers:
+            if proc.is_alive():
+                proc.join(timeout=2.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=2.0)
+
     def test_profile_with_concurrent_queries(self):
         """
         Test profiling when multiple parallel queries run concurrently.
@@ -450,32 +529,29 @@ class TestParallelProfileConcurrent:
         concurrent_query = pq("MATCH (n:ConcurrentNode) WHERE n.value > 50 RETURN count(n)")
 
         # Start multiple concurrent processes
-        processes = []
-        for _ in range(2):
-            proc, queue = start_query_process(self.uri, concurrent_query)
-            processes.append((proc, queue))
+        workers = []
+        try:
+            for _ in range(2):
+                workers.append(start_query_process(self.uri, concurrent_query, continuous=True))
 
-        # Give concurrent queries time to start
-        time.sleep(0.1)
+            self._wait_for_workers_active(workers)
 
-        # Run our profiled query while others are running
-        profile_query = pq("MATCH (n:ConcurrentNode) RETURN n.group, count(n) AS cnt")
-        profile = self._get_profile_plan(profile_query)
+            # Run our profiled query while others are running
+            profile_query = pq("MATCH (n:ConcurrentNode) RETURN n.group, count(n) AS cnt")
+            profile = self._get_profile_plan(profile_query)
 
-        # Wait for concurrent queries to finish
-        for proc, queue in processes:
-            proc.join(timeout=10)
-            if proc.is_alive():
-                proc.terminate()
+            self._stop_and_verify_workers(workers)
+        finally:
+            self._cleanup_workers(workers)
 
         # Verify profiling still works - we should get valid stats
         # even when workers are busy
         assert profile is not None, "Profile should return results"
         assert len(profile) > 0, "Profile should have operator rows"
 
-        # Check that we have a scan operator (parallel uses ScanChunk/ScanParallel)
-        has_scan = any("Scan" in str(row) for row in profile)
-        assert has_scan, f"Profile should include a Scan operator. Profile: {profile}"
+        # Check that we have a parallel scan operator
+        has_scan = any("ScanChunk" in str(row) for row in profile)
+        assert has_scan, f"Profile should include a parallel ScanChunk operator. Profile: {profile}"
 
     def test_profile_under_load_consistency(self):
         """
@@ -497,23 +573,22 @@ class TestParallelProfileConcurrent:
 
         # Start background load
         load_query = pq("MATCH (n:LoadNode) RETURN n.id, n.data ORDER BY n.id")
-        load_processes = []
-        for _ in range(3):
-            proc, queue = start_query_process(self.uri, load_query)
-            load_processes.append((proc, queue))
+        workers = []
+        try:
+            for _ in range(3):
+                workers.append(start_query_process(self.uri, load_query, continuous=True))
 
-        # Run profiled query multiple times under load
-        profiles = []
-        for _ in range(3):
-            profile = self._get_profile_plan(profile_query)
-            profiles.append(profile)
-            time.sleep(0.05)  # Small delay between runs
+            self._wait_for_workers_active(workers)
 
-        # Clean up background processes
-        for proc, queue in load_processes:
-            proc.join(timeout=5)
-            if proc.is_alive():
-                proc.terminate()
+            # Run profiled query multiple times under load
+            profiles = []
+            for _ in range(3):
+                profile = self._get_profile_plan(profile_query)
+                profiles.append(profile)
+
+            self._stop_and_verify_workers(workers)
+        finally:
+            self._cleanup_workers(workers)
 
         # All profiles should be valid
         for i, profile in enumerate(profiles):
@@ -531,20 +606,20 @@ class TestParallelProfileConcurrent:
 
         # Start some background load
         load_query = pq("MATCH (n:ConcurrentNode) RETURN n ORDER BY n.id LIMIT 500")
-        load_proc, load_queue = start_query_process(self.uri, load_query)
+        workers = []
+        try:
+            workers.append(start_query_process(self.uri, load_query, continuous=True))
+            self._wait_for_workers_active(workers)
 
-        time.sleep(0.05)  # Let load query start
+            # Get serial profile
+            serial_profile = self._get_profile_plan(base_query)
 
-        # Get serial profile
-        serial_profile = self._get_profile_plan(base_query)
+            # Get parallel profile
+            parallel_profile = self._get_profile_plan(pq(base_query))
 
-        # Get parallel profile
-        parallel_profile = self._get_profile_plan(pq(base_query))
-
-        # Clean up
-        load_proc.join(timeout=5)
-        if load_proc.is_alive():
-            load_proc.terminate()
+            self._stop_and_verify_workers(workers)
+        finally:
+            self._cleanup_workers(workers)
 
         # Both should have valid profiles
         assert serial_profile is not None
@@ -556,6 +631,9 @@ class TestParallelProfileConcurrent:
 
         assert serial_has_agg, "Serial profile should have Aggregate"
         assert parallel_has_agg, "Parallel profile should have Aggregate"
+        assert any("ScanChunk" in str(row) for row in parallel_profile), (
+            f"Parallel profile should include ScanChunk: {parallel_profile}"
+        )
 
     def test_profile_heavy_concurrent_load(self):
         """
@@ -576,22 +654,20 @@ class TestParallelProfileConcurrent:
         heavy_query = pq("MATCH (n:HeavyNode) RETURN n.id, n.value ORDER BY n.value DESC LIMIT 1000")
 
         # Start multiple heavy queries
-        heavy_processes = []
-        for _ in range(4):  # Start 4 heavy queries
-            proc, queue = start_query_process(self.uri, heavy_query)
-            heavy_processes.append((proc, queue))
+        workers = []
+        try:
+            for _ in range(4):  # Start 4 heavy queries
+                workers.append(start_query_process(self.uri, heavy_query, continuous=True))
 
-        time.sleep(0.1)  # Let queries start and occupy workers
+            self._wait_for_workers_active(workers)
 
-        # Run profiled query - workers should be mostly occupied
-        profile_query = pq("MATCH (n:ConcurrentNode) RETURN sum(n.value)")
-        profile = self._get_profile_plan(profile_query)
+            # Run profiled query - workers should be mostly occupied
+            profile_query = pq("MATCH (n:ConcurrentNode) RETURN sum(n.value)")
+            profile = self._get_profile_plan(profile_query)
 
-        # Clean up
-        for proc, queue in heavy_processes:
-            proc.join(timeout=10)
-            if proc.is_alive():
-                proc.terminate()
+            self._stop_and_verify_workers(workers)
+        finally:
+            self._cleanup_workers(workers)
 
         # Profile should still work
         assert profile is not None, "Profile should work under heavy load"
@@ -613,26 +689,26 @@ class TestParallelProfileConcurrent:
         worker availability.
         """
         results = []
-        processes = []
+        workers = []
 
         # Stagger start of background queries
         bg_query = pq("MATCH (n:ConcurrentNode) RETURN n ORDER BY n.id")
 
-        for delay in [0, 0.02, 0.04]:
-            time.sleep(delay)
-            proc, queue = start_query_process(self.uri, bg_query)
-            processes.append((proc, queue))
+        try:
+            for delay in [0, 0.02, 0.04]:
+                time.sleep(delay)
+                worker = start_query_process(self.uri, bg_query, continuous=True)
+                workers.append(worker)
+                self._wait_for_workers_active([worker])
 
-            # Profile while this background query is starting
-            profile_query = pq("MATCH (n:ConcurrentNode) WHERE n.group = 3 RETURN count(n)")
-            profile = self._get_profile_plan(profile_query)
-            results.append(profile)
+                # Profile while background queries are active
+                profile_query = pq("MATCH (n:ConcurrentNode) WHERE n.group = 3 RETURN count(n)")
+                profile = self._get_profile_plan(profile_query)
+                results.append(profile)
 
-        # Clean up
-        for proc, queue in processes:
-            proc.join(timeout=5)
-            if proc.is_alive():
-                proc.terminate()
+            self._stop_and_verify_workers(workers)
+        finally:
+            self._cleanup_workers(workers)
 
         # All profiles should be valid
         for i, profile in enumerate(results):

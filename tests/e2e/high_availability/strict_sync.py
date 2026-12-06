@@ -188,6 +188,10 @@ def get_mixed_setup_queries():
     ]
 
 
+def get_node_ids(cursor):
+    return [row[0] for row in execute_and_fetch_all(cursor, "MATCH (n:Node) RETURN n.id ORDER BY n.id")]
+
+
 def test_uc_replication(test_name):
     inner_instances_description = setup_cluster(test_name, get_default_setup_queries())
     instance3_cursor = connect(host="localhost", port=7689).cursor()
@@ -221,7 +225,12 @@ def test_uc_replication(test_name):
     # Wait until the query passes
     run_until_success(instance3_cursor, create_query)
 
-    # Everything should be normal here, validation should pass normally on instance_2
+    # Verify the expected IDs on the main and both replicas after recovery
+    expected_ids = list(range(1, 10001))
+    instance1_cursor = connect(host="localhost", port=7687).cursor()
+    for cursor in (instance3_cursor, instance2_cursor, instance1_cursor):
+        mg_sleep_and_assert(10000, partial(get_vertex_count, cursor))
+        mg_sleep_and_assert(expected_ids, partial(get_node_ids, cursor))
 
 
 # The test tests that STRICT_SYNC replicas cannot be used together with SYNC replicas

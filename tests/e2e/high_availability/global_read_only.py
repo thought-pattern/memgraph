@@ -168,6 +168,14 @@ def write_rejected_with_read_only_message(cursor):
         return str(e).startswith(WRITE_FORBIDDEN_PREFIX)
 
 
+def write_rejected_with_read_only_message_never_accepted(cursor):
+    try:
+        execute_and_fetch_all(cursor, "CREATE (n:Node {name: 'node'})")
+    except Exception as e:
+        return str(e).startswith(WRITE_FORBIDDEN_PREFIX)
+    raise AssertionError("Promoted main accepted a write while global_read_only is enabled")
+
+
 def write_accepted(cursor):
     try:
         execute_and_fetch_all(cursor, "CREATE (n:Node {name: 'node'})")
@@ -333,7 +341,7 @@ def test_global_read_only_honored_across_failover():
     # The newly promoted main comes up read-only: writes are rejected with the neutral read-only message (a replica
     # would reject with a different message, so this also confirms instance_1 is the main).
     new_main_cursor = connect(host="localhost", port=7688).cursor()
-    mg_sleep_and_assert(True, partial(write_rejected_with_read_only_message, new_main_cursor))
+    mg_sleep_and_assert(True, partial(write_rejected_with_read_only_message_never_accepted, new_main_cursor))
 
     # Clearing read-only mode re-enables writes on the promoted main within a reconciliation cycle. instance_3 (the
     # promoted main's SYNC replica) is still down, but that only produces a notification, so the write succeeds

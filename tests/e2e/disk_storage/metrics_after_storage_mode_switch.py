@@ -21,6 +21,8 @@ METRICS_URL = "http://localhost:9091/metrics"
 def test_metrics_endpoint_alive_after_storage_mode_switch(connect):
     cursor = connect.cursor()
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
+    storage_info = dict(execute_and_fetch_all(cursor, "SHOW STORAGE INFO ON CURRENT DATABASE"))
+    assert storage_info["storage_mode"] == "ON_DISK_TRANSACTIONAL"
 
     response = requests.get(METRICS_URL, timeout=5)
     assert response.status_code == 200

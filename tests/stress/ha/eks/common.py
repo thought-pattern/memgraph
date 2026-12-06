@@ -4,11 +4,11 @@ Common utilities for EKS HA stress tests.
 Thin wrapper around ha_common — resolves instance hosts at runtime by querying
 kubectl for external LoadBalancer IPs. All EKS instances expose bolt on port 7687.
 """
-from functools import lru_cache
 import os
 import re
 import subprocess
 import sys
+import threading
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
@@ -70,12 +70,34 @@ def _resolve_lb_ip(service_name: str) -> str:
     return hostname
 
 
-@lru_cache(maxsize=None)
+_endpoint_cache: dict[str, tuple[str, int]] = {}
+_endpoint_cache_lock = threading.Lock()
+
+
+def _invalidate_instance_cache(instance_name: str | None = None) -> None:
+    with _endpoint_cache_lock:
+        if instance_name is None or instance_name not in _INSTANCE_TO_SERVICE:
+            _endpoint_cache.clear()
+        else:
+            _endpoint_cache.pop(instance_name, None)
+    if instance_name is None or instance_name not in _INSTANCE_TO_SERVICE:
+        ha_common.evict_drivers()
+    else:
+        ha_common.evict_drivers(instance_name)
+
+
 def _resolve_instance(instance_name: str) -> tuple[str, int]:
     svc = _INSTANCE_TO_SERVICE.get(instance_name)
     if svc is None:
         raise ValueError(f"Unknown instance: {instance_name}. Valid: {list(_INSTANCE_TO_SERVICE.keys())}")
-    return (_resolve_lb_ip(svc), BOLT_PORT)
+    with _endpoint_cache_lock:
+        cached = _endpoint_cache.get(instance_name)
+    if cached is not None:
+        return cached
+    endpoint = (_resolve_lb_ip(svc), BOLT_PORT)
+    with _endpoint_cache_lock:
+        _endpoint_cache[instance_name] = endpoint
+    return endpoint
 
 
 ha_common.configure(_resolve_instance, instance_names=list(_INSTANCE_TO_SERVICE.keys()))
@@ -94,6 +116,7 @@ def restart_instance(instance_name: str) -> None:
     )
     if result.returncode != 0:
         raise Exception(f"Failed to restart {instance_name}: {result.stderr}")
+    _invalidate_instance_cache(instance_name)
     print(f"Instance {instance_name} restart triggered")
 
 
@@ -107,5 +130,5 @@ def restart_all() -> None:
     )
     if result.returncode != 0:
         raise Exception(f"Failed to restart all pods: {result.stderr}")
-    _resolve_instance.cache_clear()
+    _invalidate_instance_cache()
     print("All Memgraph instances restarted")

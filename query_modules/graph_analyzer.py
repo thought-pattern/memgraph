@@ -169,9 +169,9 @@ def _avg_degree(g: nx.MultiDiGraph) -> Tuple[str, float]:
     return "Average degree", avg_degree
 
 
-def _sorted_nodes_degree(g: nx.MultiDiGraph) -> Tuple[str, List[int]]:
+def _sorted_nodes_degree(g: nx.MultiDiGraph) -> Tuple[str, List[Tuple[int, int]]]:
     """Returns list of sorted nodes degree. [(node_id, degree), ...]"""
-    nodes_degree = [(n, g.degree(n)) for n in g.nodes()]
+    nodes_degree = [(n.id if isinstance(n, mgp.Vertex) else n, g.degree(n)) for n in g.nodes()]
     nodes_degree.sort(key=lambda x: x[1], reverse=True)
     return "Sorted nodes degree", nodes_degree
 

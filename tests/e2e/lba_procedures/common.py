@@ -33,8 +33,9 @@ def create_multi_db(cursor):
     execute_and_fetch_all(cursor, "USE DATABASE memgraph;")
     try:
         execute_and_fetch_all(cursor, "DROP DATABASE clean;")
-    except:
-        pass
+    except mgclient.DatabaseError as e:
+        if "does not exist" not in str(e):
+            raise
     execute_and_fetch_all(cursor, "CREATE DATABASE clean;")
 
 
@@ -51,6 +52,8 @@ def reset_permissions(admin_cursor: mgclient.Cursor, create_index: bool = False)
     )
 
     if create_index:
+        execute_and_fetch_all(admin_cursor, "CREATE (n:read_label:read_label_1 {prop: 5});")
+        execute_and_fetch_all(admin_cursor, "CREATE (n:read_label:read_label_2 {prop: 5});")
         execute_and_fetch_all(admin_cursor, "CREATE INDEX ON :read_label;")
         execute_and_fetch_all(admin_cursor, "CREATE INDEX ON :read_label(prop);")
 

@@ -344,17 +344,19 @@ def _index_churner_worker(
     local_ops: int = 0
 
     # Additional tolerated error substrings specific to index DDL races.
-    _INDEX_EXTRA_TOLERATIONS = (
-        "index",  # "index already exists", "index does not exist", etc.
-        "already",  # duplicate-index guard
+    _CREATE_INDEX_TOLERATIONS = (
+        "already exists",  # duplicate-index guard
+    )
+    _DROP_INDEX_TOLERATIONS = (
         "does not exist",  # drop on already-absent index
+        "doesn't exist",  # drop on already-absent index (Memgraph wording)
     )
 
-    def _is_index_tolerated(exc: Exception) -> bool:
-        msg = str(exc).lower()
+    def _is_index_tolerated(exc: Exception, tolerations: tuple[str, ...]) -> bool:
         if is_transient(exc):
             return True
-        return any(t in msg for t in _INDEX_EXTRA_TOLERATIONS)
+        msg = str(exc).lower()
+        return any(t in msg for t in tolerations)
 
     try:
         while not stop_flag[0]:
@@ -371,12 +373,12 @@ def _index_churner_worker(
                         index_ops_counter[0] += 1
                         local_ops += 1
             except (ClientError, TransientError) as exc:
-                if not _is_index_tolerated(exc):
+                if not _is_index_tolerated(exc, _CREATE_INDEX_TOLERATIONS):
                     error_collector.record(f"index_churner:create:{tenant}", exc)
             except ServiceUnavailable:
                 raise
             except Exception as exc:
-                if not _is_index_tolerated(exc):
+                if not _is_index_tolerated(exc, _CREATE_INDEX_TOLERATIONS):
                     error_collector.record(f"index_churner:create:{tenant}", exc)
 
             # Step 2: DROP INDEX ON :ChurnProbe(churn_prop)  (only attempt if we created it)
@@ -386,12 +388,12 @@ def _index_churner_worker(
                         run_query(sess, f"USE DATABASE {tenant}")
                         run_query(sess, "DROP INDEX ON :ChurnProbe(churn_prop)")
                 except (ClientError, TransientError) as exc:
-                    if not _is_index_tolerated(exc):
+                    if not _is_index_tolerated(exc, _DROP_INDEX_TOLERATIONS):
                         error_collector.record(f"index_churner:drop:{tenant}", exc)
                 except ServiceUnavailable:
                     raise
                 except Exception as exc:
-                    if not _is_index_tolerated(exc):
+                    if not _is_index_tolerated(exc, _DROP_INDEX_TOLERATIONS):
                         error_collector.record(f"index_churner:drop:{tenant}", exc)
 
             time.sleep(random.uniform(_CHURNER_SLEEP_MIN, _CHURNER_SLEEP_MAX))
@@ -431,9 +433,12 @@ def _parse_index_info(rows: list[dict]) -> tuple[bool, bool]:
     for row in rows:
         label = row.get("label") or row.get("Label") or ""
         property_val = row.get("property") or row.get("Property") or row.get("properties") or ""
-        # property_val may be a list (Memgraph returns ["key"] for composite indexes);
-        # normalise to a simple string for single-property indexes.
-        if isinstance(property_val, list):
+        # property_val may be a list (Memgraph returns ["key"] for single-property or
+        # ["k1", "k2"] for composite indexes). Ignore multi-property composite indexes
+        # so they are not misclassified as a label-only index.
+        if isinstance(property_val, (list, tuple)):
+            if len(property_val) > 1:
+                continue
             property_val = property_val[0] if len(property_val) == 1 else ""
 
         if str(label) != "Data":
@@ -449,6 +454,13 @@ def _parse_index_info(rows: list[dict]) -> tuple[bool, bool]:
             has_label_prop = True
 
     return has_label, has_label_prop
+
+
+def _plan_uses_label_property_index(plan_steps: list[str], label: str, prop: str) -> bool:
+    """Return True iff an EXPLAIN plan scans the :label(prop) property index."""
+    return any(
+        "ScanAllByLabelProperties" in step and f":{label}" in step and f"{{{prop}}}" in step for step in plan_steps
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -690,12 +702,16 @@ def main() -> None:
                         mismatches.append((tname, "index_persistence", detail))
                         print(f"  FAIL {tname}: {detail}", flush=True)
 
-                    # (iii) Index-backed sentinel query.
-                    sentinel_rows = run_query(
-                        sess,
-                        "MATCH (n:Data) WHERE n.key = $k RETURN count(n) AS cnt",
-                        k=_SENTINEL_KEY,
-                    )
+                    # (iii) Index-backed sentinel query (verify plan uses :Data(key) index).
+                    sentinel_query = "MATCH (n:Data) WHERE n.key = $k RETURN count(n) AS cnt"
+                    plan_rows = run_query(sess, f"EXPLAIN {sentinel_query}", k=_SENTINEL_KEY)
+                    plan_steps = [str(r.get("QUERY PLAN", "")) for r in plan_rows]
+                    if not _plan_uses_label_property_index(plan_steps, "Data", "key"):
+                        detail = f"sentinel query did not use :Data(key) index; plan={plan_steps}"
+                        mismatches.append((tname, "sentinel_plan", detail))
+                        print(f"  FAIL {tname}: {detail}", flush=True)
+
+                    sentinel_rows = run_query(sess, sentinel_query, k=_SENTINEL_KEY)
                     actual_sentinel = int(sentinel_rows[0]["cnt"]) if sentinel_rows else 0
                     exp_sentinel = expected_sentinel[tname]
                     if actual_sentinel == exp_sentinel:

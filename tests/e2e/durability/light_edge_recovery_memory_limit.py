@@ -77,6 +77,8 @@ def test_light_edge_recovery_survives_memory_limit(test_name):
     execute_and_fetch_all(cursor, "CREATE SNAPSHOT")
     interactive_mg_runner.kill_all()
 
+    broken_limits = []
+    verified_broken_health = []
     for limit_mb in MEMORY_LIMITS_MB:
         limited = instance(
             test_name,
@@ -90,11 +92,39 @@ def test_light_edge_recovery_survives_memory_limit(test_name):
         try:
             execute_and_fetch_all(connect(host="localhost", port=7687).cursor(), "RETURN 1")
         except mgclient.DatabaseError as e:
+            err = str(e)
             assert any(
-                msg in str(e) for msg in ("Memory limit exceeded", "Database is in the broken state")
+                msg in err for msg in ("Memory limit exceeded", "Database is in the broken state")
             ), f"limit {limit_mb} MiB: unexpected error: {e}"
+            if "Database is in the broken state" in err:
+                broken_limits.append(limit_mb)
+                try:
+                    info = {
+                        row[0]: row[1]
+                        for row in execute_and_fetch_all(
+                            connect(host="localhost", port=7687).cursor(),
+                            "SHOW STORAGE INFO ON CURRENT DATABASE",
+                        )
+                    }
+                except mgclient.DatabaseError as info_err:
+                    assert "Memory limit exceeded" in str(info_err), (
+                        f"limit {limit_mb} MiB: unexpected error checking storage info: {info_err}"
+                    )
+                else:
+                    assert info["health"] == "broken", (
+                        f"limit {limit_mb} MiB: expected health='broken', got {info.get('health')!r}"
+                    )
+                    verified_broken_health.append(limit_mb)
         assert interactive_mg_runner.MEMGRAPH_INSTANCES["main"].is_running(), f"limit {limit_mb} MiB"
         interactive_mg_runner.kill_all()
+
+    assert broken_limits, (
+        f"Expected at least one limited run in {MEMORY_LIMITS_MB} MiB to hit failed recovery "
+        "and enter the broken database state"
+    )
+    assert verified_broken_health, (
+        f"Expected SHOW STORAGE INFO to report health='broken' for at least one failed run in {broken_limits}"
+    )
 
     interactive_mg_runner.start(instance(test_name, ["--data-recovery-on-startup=true"]), "main")
     cursor = connect(host="localhost", port=7687).cursor()

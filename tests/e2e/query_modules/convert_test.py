@@ -17,56 +17,76 @@ import mgclient
 import pytest
 
 
+def assert_exact_equal(actual, expected):
+    assert type(actual) is type(expected), (
+        f"Type mismatch: got {type(actual).__name__} ({actual!r}), "
+        f"expected {type(expected).__name__} ({expected!r})"
+    )
+    if isinstance(expected, dict):
+        assert actual.keys() == expected.keys()
+        for key in expected:
+            assert_exact_equal(actual[key], expected[key])
+    elif isinstance(expected, list):
+        assert len(actual) == len(expected)
+        for actual_item, expected_item in zip(actual, expected):
+            assert_exact_equal(actual_item, expected_item)
+    else:
+        assert actual == expected
+
+
 def test_convert_list1():
     cursor = connect().cursor()
     result = execute_and_fetch_all(cursor, "RETURN convert.str2object('[2, 4, 8, [2]]') AS result;")[0][0]
-    assert (result) == [2, 4, 8, [2]]
+    assert_exact_equal(result, [2, 4, 8, [2]])
 
 
 def test_convert_map():
     cursor = connect().cursor()
     query = """RETURN convert.str2object('{"test": "true", "test2": true, "test3": 1, "test4": 1.5, "test5": null, "test6": {"test7": true, "test8": 1, "test9": 1.5, "test10": null}, "test11": ["string", 1, 1.5, null, {"test12": "string", "test13": 1, "test14": 1.5, "test15": null}]}');"""
     result = execute_and_fetch_all(cursor, query)[0][0]
-    assert result == {
-        "test": "true",
-        "test11": ["string", 1, 1.5, None, {"test12": "string", "test13": 1, "test14": 1.5, "test15": None}],
-        "test2": True,
-        "test3": 1,
-        "test4": 1.5,
-        "test5": None,
-        "test6": {"test10": None, "test7": True, "test8": 1, "test9": 1.5},
-    }
+    assert_exact_equal(
+        result,
+        {
+            "test": "true",
+            "test11": ["string", 1, 1.5, None, {"test12": "string", "test13": 1, "test14": 1.5, "test15": None}],
+            "test2": True,
+            "test3": 1,
+            "test4": 1.5,
+            "test5": None,
+            "test6": {"test10": None, "test7": True, "test8": 1, "test9": 1.5},
+        },
+    )
 
 
 def test_convert_null():
     cursor = connect().cursor()
     result = execute_and_fetch_all(cursor, 'RETURN convert.str2object("null");')[0][0]
-    assert result == None
+    assert_exact_equal(result, None)
 
 
 def test_convert_int():
     cursor = connect().cursor()
     result = execute_and_fetch_all(cursor, 'RETURN convert.str2object("1");')[0][0]
-    assert result == 1
+    assert_exact_equal(result, 1)
 
 
 def test_convert_double():
     cursor = connect().cursor()
     result = execute_and_fetch_all(cursor, 'RETURN convert.str2object("1.5");')[0][0]
-    assert result == 1.5
+    assert_exact_equal(result, 1.5)
 
 
 def test_convert_bool():
     cursor = connect().cursor()
     result = execute_and_fetch_all(cursor, 'RETURN convert.str2object("true");')[0][0]
-    assert result == True
+    assert_exact_equal(result, True)
 
 
 def test_convert_string():
     cursor = connect().cursor()
     query = r"""RETURN convert.str2object("\"Cool string\"");"""
     result = execute_and_fetch_all(cursor, query)[0][0]
-    assert result == "Cool string"
+    assert_exact_equal(result, "Cool string")
 
 
 def test_convert_invalid():
@@ -86,7 +106,7 @@ def test_from_json_map_nested():
     cursor = connect().cursor()
     query = """RETURN convert.from_json_map('{"a": 1, "b": [1, 2, {"c": true}], "d": null, "e": 1.5}') AS result;"""
     result = execute_and_fetch_all(cursor, query)[0][0]
-    assert result == {"a": 1, "b": [1, 2, {"c": True}], "d": None, "e": 1.5}
+    assert_exact_equal(result, {"a": 1, "b": [1, 2, {"c": True}], "d": None, "e": 1.5})
 
 
 def test_from_json_map_null():
@@ -293,13 +313,13 @@ def test_to_json_scalars():
 def test_to_json_list():
     cursor = connect().cursor()
     result = execute_and_fetch_all(cursor, "RETURN convert.to_json([1, 'a', true, null, [2]]) AS r;")[0][0]
-    assert json.loads(result) == [1, "a", True, None, [2]]
+    assert_exact_equal(json.loads(result), [1, "a", True, None, [2]])
 
 
 def test_to_json_map():
     cursor = connect().cursor()
     result = execute_and_fetch_all(cursor, "RETURN convert.to_json({a: 1, b: 'x', c: [1, 2], d: null}) AS r;")[0][0]
-    assert json.loads(result) == {"a": 1, "b": "x", "c": [1, 2], "d": None}
+    assert_exact_equal(json.loads(result), {"a": 1, "b": "x", "c": [1, 2], "d": None})
 
 
 def test_to_json_empty_map_and_list():

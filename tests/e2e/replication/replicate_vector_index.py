@@ -326,17 +326,15 @@ def test_vector_index_replication_two_indices(connection, test_name):
     replica_1_cursor = get_replica_cursor(connection, "replica_1")
     replica_2_cursor = get_replica_cursor(connection, "replica_2")
 
-    index_info_1 = get_show_index_info(replica_1_cursor)
-    index_info_1 = sorted(index_info_1, key=lambda x: x[2])
-    assert len(index_info_1) == 2
-    assert index_info_1[0][3] == 2
-    assert index_info_1[1][3] == 2
+    expected_result = [
+        ("label+property_vector", ":L1", "prop1", 2),
+        ("label+property_vector", ":L2", "prop2", 2),
+    ]
+    index_info_1 = sorted(get_show_index_info(replica_1_cursor), key=lambda x: x[2])
+    assert index_info_1 == expected_result
 
-    index_info_2 = get_show_index_info(replica_2_cursor)
-    index_info_2 = sorted(index_info_2, key=lambda x: x[2])
-    assert len(index_info_2) == 2
-    assert index_info_2[0][3] == 2
-    assert index_info_2[1][3] == 2
+    index_info_2 = sorted(get_show_index_info(replica_2_cursor), key=lambda x: x[2])
+    assert index_info_2 == expected_result
 
     node_l1 = execute_and_fetch_all(replica_1_cursor, "MATCH (n:L1) RETURN n LIMIT 1;")
     assert "prop1" in node_l1[0][0].properties

@@ -111,10 +111,15 @@ def show_database_func(cursor):
     return func
 
 
-def try_and_count(cursor, query):
+REPLICA_FORBIDDEN_ERROR = "Query forbidden on the replica!"
+
+
+def try_and_count(cursor, query, expected_error=None):
     try:
         execute_and_fetch_all(cursor, query)
-    except:
+    except mgclient.DatabaseError as e:
+        if expected_error is not None and expected_error not in str(e):
+            raise
         return 1
     return 0
 
@@ -154,27 +159,29 @@ def show_resource_usage_func(cursor, user):
     return func
 
 
-def only_main_queries(cursor):
+def only_main_queries(cursor, expected_error=None):
     n_exceptions = 0
 
-    n_exceptions += try_and_count(cursor, f"CREATE USER user_name")
-    n_exceptions += try_and_count(cursor, f"SET PASSWORD FOR user_name TO 'new_password'")
-    n_exceptions += try_and_count(cursor, f"DROP USER user_name")
-    n_exceptions += try_and_count(cursor, f"CREATE ROLE role_name")
-    n_exceptions += try_and_count(cursor, f"DROP ROLE role_name")
-    n_exceptions += try_and_count(cursor, f"CREATE USER user_name")
-    n_exceptions += try_and_count(cursor, f"CREATE ROLE role_name")
-    n_exceptions += try_and_count(cursor, f"SET ROLE FOR user_name TO role_name")
-    n_exceptions += try_and_count(cursor, f"CLEAR ROLE FOR user_name")
-    n_exceptions += try_and_count(cursor, f"GRANT AUTH TO role_name")
-    n_exceptions += try_and_count(cursor, f"DENY AUTH, INDEX TO user_name")
-    n_exceptions += try_and_count(cursor, f"REVOKE AUTH FROM role_name")
-    n_exceptions += try_and_count(cursor, f"GRANT READ ON NODES CONTAINING LABELS :l TO role_name;")
-    n_exceptions += try_and_count(cursor, f"REVOKE * ON EDGES OF TYPE :e FROM user_name")
-    n_exceptions += try_and_count(cursor, f"GRANT DATABASE memgraph TO user_name;")
-    n_exceptions += try_and_count(cursor, f"SET MAIN DATABASE memgraph FOR user_name")
-    n_exceptions += try_and_count(cursor, f"DENY DATABASE memgraph FROM user_name;")
-    n_exceptions += try_and_count(cursor, f"REVOKE DATABASE memgraph FROM user_name;")
+    n_exceptions += try_and_count(cursor, f"CREATE USER user_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"SET PASSWORD FOR user_name TO 'new_password'", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"DROP USER user_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"CREATE ROLE role_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"DROP ROLE role_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"CREATE USER user_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"CREATE ROLE role_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"SET ROLE FOR user_name TO role_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"CLEAR ROLE FOR user_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"GRANT AUTH TO role_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"DENY AUTH, INDEX TO user_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"REVOKE AUTH FROM role_name", expected_error=expected_error)
+    n_exceptions += try_and_count(
+        cursor, f"GRANT READ ON NODES CONTAINING LABELS :l TO role_name;", expected_error=expected_error
+    )
+    n_exceptions += try_and_count(cursor, f"REVOKE * ON EDGES OF TYPE :e FROM user_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"GRANT DATABASE memgraph TO user_name;", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"SET MAIN DATABASE memgraph FOR user_name", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"DENY DATABASE memgraph FROM user_name;", expected_error=expected_error)
+    n_exceptions += try_and_count(cursor, f"REVOKE DATABASE memgraph FROM user_name;", expected_error=expected_error)
 
     return n_exceptions
 
@@ -182,12 +189,12 @@ def only_main_queries(cursor):
 def main_and_repl_queries(cursor):
     n_exceptions = 0
 
-    try_and_count(cursor, f"SHOW USERS")
-    try_and_count(cursor, f"SHOW ROLES")
-    try_and_count(cursor, f"SHOW USERS FOR ROLE role_name")
-    try_and_count(cursor, f"SHOW ROLE FOR user_name")
-    try_and_count(cursor, f"SHOW PRIVILEGES FOR role_name ON MAIN")
-    try_and_count(cursor, f"SHOW DATABASE PRIVILEGES FOR user_name")
+    n_exceptions += try_and_count(cursor, f"SHOW USERS")
+    n_exceptions += try_and_count(cursor, f"SHOW ROLES")
+    n_exceptions += try_and_count(cursor, f"SHOW USERS FOR ROLE role_name")
+    n_exceptions += try_and_count(cursor, f"SHOW ROLE FOR user_name")
+    n_exceptions += try_and_count(cursor, f"SHOW PRIVILEGES FOR role_name ON MAIN")
+    n_exceptions += try_and_count(cursor, f"SHOW DATABASE PRIVILEGES FOR user_name")
 
     return n_exceptions
 
@@ -245,8 +252,10 @@ def test_auth_queries_on_replica(connection, test_name):
 
     # 1/
     assert only_main_queries(cursor_main) == 0
-    assert only_main_queries(cursor_replica_1) == 18
-    assert only_main_queries(cursor_replica_2) == 18
+    assert only_main_queries(cursor_replica_1, expected_error=REPLICA_FORBIDDEN_ERROR) == 18
+    assert only_main_queries(cursor_replica_2, expected_error=REPLICA_FORBIDDEN_ERROR) == 18
+    mg_sleep_and_assert({("user_name",)}, show_users_func(cursor_replica_2))
+    mg_sleep_and_assert({("role_name",)}, show_roles_func(cursor_replica_2))
     assert main_and_repl_queries(cursor_main) == 0
     assert main_and_repl_queries(cursor_replica_1) == 0
     assert main_and_repl_queries(cursor_replica_2) == 0
@@ -379,6 +388,7 @@ def test_env_users_recovery(connection, test_name):
     interactive_mg_runner.start(MEMGRAPH_INSTANCES_DESCRIPTION_MANUAL, "replica_1")
     interactive_mg_runner.start(MEMGRAPH_INSTANCES_DESCRIPTION_MANUAL, "replica_2")
     # Setup user
+    saved_env = {key: os.environ.get(key) for key in ("MEMGRAPH_USER", "MEMGRAPH_PASSWORD")}
     try:
         os.environ["MEMGRAPH_USER"] = "user1"
         os.environ["MEMGRAPH_PASSWORD"] = "password"
@@ -386,8 +396,11 @@ def test_env_users_recovery(connection, test_name):
         interactive_mg_runner.start(MEMGRAPH_INSTANCES_DESCRIPTION_MANUAL, "main")
     finally:
         # Cleanup
-        del os.environ["MEMGRAPH_USER"]
-        del os.environ["MEMGRAPH_PASSWORD"]
+        for key, value in saved_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
     # 1/
     expected_data = {("user1",)}
@@ -1502,6 +1515,11 @@ def test_transactional_auth_replication(connection, test_name):
     execute_and_fetch_all(cursor_main, "CREATE ROLE reader")
     execute_and_fetch_all(cursor_main, "GRANT MATCH TO reader")
     execute_and_fetch_all(cursor_main, "SET ROLE FOR bob TO reader")
+    # Uncommitted operations must not become visible on either replica before COMMIT.
+    assert show_users_func(cursor_replica1)() == set()
+    assert show_users_func(cursor_replica2)() == set()
+    assert show_roles_func(cursor_replica1)() == set()
+    assert show_roles_func(cursor_replica2)() == set()
     commit()
     check({("alice",), ("bob",)})
     check_matches_main(partial(show_role_for_user_func, username="bob"))
@@ -1510,6 +1528,8 @@ def test_transactional_auth_replication(connection, test_name):
     # An aborted one replicates nothing, not even the statements that ran before the abort.
     execute_and_fetch_all(cursor_main, "BEGIN")
     execute_and_fetch_all(cursor_main, "CREATE USER carol")
+    assert show_users_func(cursor_replica1)() == {("alice",), ("bob",)}
+    assert show_users_func(cursor_replica2)() == {("alice",), ("bob",)}
     execute_and_fetch_all(cursor_main, "ROLLBACK")
     check({("alice",), ("bob",)})
 
@@ -1522,13 +1542,21 @@ def test_transactional_auth_replication(connection, test_name):
     # Dropping a name and recreating it in one transaction sends both operations, and a replica that applied them
     # in the wrong order would end up without the user. The main collapses the pair to a single write, so only the
     # replicas can show that the order survived.
-    execute_and_fetch_all(cursor_main, "CREATE USER dave")
+    execute_and_fetch_all(cursor_main, "CREATE USER dave IDENTIFIED BY 'old_pass'")
+    execute_and_fetch_all(cursor_main, "SET ROLE FOR dave TO reader")
     check({("alice",), ("dave",)})
+    check_matches_main(partial(show_role_for_user_func, username="dave"))
     execute_and_fetch_all(cursor_main, "BEGIN")
     execute_and_fetch_all(cursor_main, "DROP USER dave")
-    execute_and_fetch_all(cursor_main, "CREATE USER dave")
+    execute_and_fetch_all(cursor_main, "CREATE USER dave IDENTIFIED BY 'new_pass'")
     commit()
     check({("alice",), ("dave",)})
+    assert show_role_for_user_func(cursor_main, "dave")() == set()
+    check_matches_main(partial(show_role_for_user_func, username="dave"))
+    for replica_port in (BOLT_PORTS["replica_1"], BOLT_PORTS["replica_2"]):
+        with pytest.raises(mgclient.DatabaseError):
+            connect(host="localhost", port=replica_port, username="dave", password="old_pass")
+        connect(host="localhost", port=replica_port, username="dave", password="new_pass").close()
 
     # And the other way round: created then dropped leaves nothing behind.
     execute_and_fetch_all(cursor_main, "BEGIN")

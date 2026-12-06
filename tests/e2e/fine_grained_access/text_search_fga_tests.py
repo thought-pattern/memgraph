@@ -9,6 +9,7 @@
 # by the Apache License, Version 2.0, included in the file
 # licenses/APL.txt.
 
+import json
 import sys
 
 import common
@@ -65,6 +66,8 @@ def test_admin_aggregate_works():
         '\'{"c":{"value_count":{"field":"data.title"}}}\') YIELD aggregation RETURN aggregation;',
     )
     assert len(res) == 1
+    agg = json.loads(res[0][0])
+    assert agg["c"]["value"] == 1
 
 
 # =============================================================================
@@ -329,6 +332,8 @@ def test_aggregate_allowed_with_property_grant_on_specified_index():
         '\'{"c":{"value_count":{"field":"data.title"}}}\') YIELD aggregation RETURN aggregation;',
     )
     assert len(res) == 1
+    agg = json.loads(res[0][0])
+    assert agg["c"]["value"] == 1
 
 
 if __name__ == "__main__":

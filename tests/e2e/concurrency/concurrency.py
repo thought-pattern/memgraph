@@ -72,7 +72,7 @@ def test_concurrency_if_no_delta_on_same_edge_property_update(first_connection, 
     test_has_error = False
     try:
         m1c.execute("MATCH (n)-[r]->(m) SET r.prop = 1")
-        m2c.execute("MATCH (n)-[r]->(m) SET n.prop = 1")
+        m2c.execute("MATCH (n)-[r]->(m) SET r.prop = 1")
         first_connection.commit()
         second_connection.commit()
     except Exception as e:

@@ -456,7 +456,7 @@ class MemgraphInstanceRunner:
         if not restart and self.is_running():
             return
 
-        self.stop()
+        self.stop(keep_directories=True)
 
         if args is not None:
             self.args = copy.deepcopy(args)
@@ -546,24 +546,22 @@ class MemgraphInstanceRunner:
         """
         Sends SIGTERM signal to `self.proc_mg` and if `keep_directories=False`, deletes its data_directory.
         """
-        if not self.is_running():
-            return
+        if self.is_running():
+            signal_time = datetime.now()
+            self.proc_mg.terminate()
 
-        signal_time = datetime.now()
-        self.proc_mg.terminate()
+            for _ in range(150):
+                if not self.is_running():
+                    break
+                time.sleep(0.1)
 
-        for _ in range(150):
-            if not self.is_running():
-                break
-            time.sleep(0.1)
+            is_running = self.is_running()
+            if is_running:
+                self._print_diagnostics()
 
-        is_running = self.is_running()
-        if is_running:
-            self._print_diagnostics()
-
-        assert (
-            is_running is False
-        ), f"Stopped instance at {self.host}:{self.bolt_port} still running. Signal sent at: {signal_time}. Now is: {datetime.now()}"
+            assert (
+                is_running is False
+            ), f"Stopped instance at {self.host}:{self.bolt_port} still running. Signal sent at: {signal_time}. Now is: {datetime.now()}"
 
         if not keep_directories:
             self.safe_delete_data_directory()
@@ -572,30 +570,29 @@ class MemgraphInstanceRunner:
         """
         Sends SIGKILL to `self.proc_mg` and if `keep_directories=False`, deletes its data_directory.
         """
-        if not self.is_running():
-            return
+        if self.is_running():
+            self.proc_mg.kill()
+            code = self.proc_mg.wait()
 
-        self.proc_mg.kill()
-        code = self.proc_mg.wait()
+            assert code == -9, "The killed Memgraph process exited with non-nine!"
 
-        assert code == -9, "The killed Memgraph process exited with non-nine!"
+            for _ in range(150):
+                if not self.is_running():
+                    break
+                time.sleep(0.1)
 
-        for _ in range(150):
-            if not self.is_running():
-                break
-            time.sleep(0.1)
-
-        assert self.is_running() is False, "Killed instance still running."
+            assert self.is_running() is False, "Killed instance still running."
 
         if not keep_directories:
             self.safe_delete_data_directory()
 
     def safe_delete_data_directory(self):
         """
-        Deletes `self.data_directory` and asserts there were no exceptions thrown during deletion.
+        Deletes `self.data_directory` if present and propagates any deletion failure.
         """
-        try:
-            shutil.rmtree(self.data_directory)
-        except Exception as e:
-            print(e)
-            pass
+        if not self.data_directory or not os.path.lexists(self.data_directory):
+            return
+        shutil.rmtree(self.data_directory)
+        assert not os.path.lexists(self.data_directory), (
+            f"Data directory still exists after removal: {self.data_directory}"
+        )

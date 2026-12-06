@@ -1,6 +1,7 @@
 import sys
 
 from common import connect, execute_and_fetch_all
+import mgclient
 import pytest
 
 
@@ -65,7 +66,7 @@ def test_batched_void_procedure_load_fails(connection):
     # the stream as exhausted for batched procs, so a void batch would return rows forever
     # without ever pulling from its input.
     cursor = connection.cursor()
-    with pytest.raises(Exception):
+    with pytest.raises(mgclient.DatabaseError, match=r"void procedures cannot be batched.*batch_void"):
         execute_and_fetch_all(cursor, "CALL mg.load('invalid_batch_void');")
 
 

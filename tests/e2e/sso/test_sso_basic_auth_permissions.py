@@ -46,24 +46,25 @@ def wrapper(request):
     """
     test_name = request.function.__name__
     instances = get_instances(test_name)
-    interactive_mg_runner.start_all(instances)
+    try:
+        interactive_mg_runner.start_all(instances)
 
-    with GraphDatabase.driver(MG_URI, auth=("", "")) as client:
-        with client.session() as session:
-            session.run("CREATE ROLE admin;").consume()
-            session.run("GRANT ALL PRIVILEGES TO admin;").consume()
+        with GraphDatabase.driver(MG_URI, auth=("", "")) as client:
+            with client.session() as session:
+                session.run("CREATE ROLE admin;").consume()
+                session.run("GRANT ALL PRIVILEGES TO admin;").consume()
 
-            session.run(f"CREATE USER {BASIC_AUTH_USERNAME} IDENTIFIED BY '{BASIC_AUTH_PASSWORD}';").consume()
-            session.run(f"SET ROLE FOR {BASIC_AUTH_USERNAME} TO {BASIC_AUTH_ROLE};").consume()
+                session.run(f"CREATE USER {BASIC_AUTH_USERNAME} IDENTIFIED BY '{BASIC_AUTH_PASSWORD}';").consume()
+                session.run(f"SET ROLE FOR {BASIC_AUTH_USERNAME} TO {BASIC_AUTH_ROLE};").consume()
 
-    interactive_mg_runner.stop(instances, INSTANCE_NAME)
+        interactive_mg_runner.stop(instances, INSTANCE_NAME)
 
-    instances[INSTANCE_NAME]["args"].append(f"--auth-module-mappings=saml-entra-id:{AUTH_MODULE_PATH}")
-    interactive_mg_runner.start_all(instances)
+        instances[INSTANCE_NAME]["args"].append(f"--auth-module-mappings=saml-entra-id:{AUTH_MODULE_PATH}")
+        interactive_mg_runner.start_all(instances)
 
-    yield None
-
-    interactive_mg_runner.stop(instances, INSTANCE_NAME, keep_directories=False)
+        yield None
+    finally:
+        interactive_mg_runner.stop(instances, INSTANCE_NAME, keep_directories=False)
 
 
 def test_basic_auth_user_has_correct_permissions():

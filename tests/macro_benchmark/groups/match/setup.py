@@ -73,7 +73,7 @@ def main():
     # create vertices
     for vertex_index in range(VERTEX_COUNT):
         print("CREATE %s" % vertex(vertex_index))
-        if (vertex_index != 0 and vertex_index % BATCH_SIZE == 0) or \
+        if ((vertex_index + 1) % BATCH_SIZE == 0) or \
                 vertex_index + 1 == VERTEX_COUNT:
             print(";")
     print("MATCH (n) RETURN assert(count(n) = %d);" % VERTEX_COUNT)

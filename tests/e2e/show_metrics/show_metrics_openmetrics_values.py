@@ -226,28 +226,38 @@ def parse_openmetrics(body):
 
 
 def get_per_db_family_names(body):
-    """Extract the set of per-database family base names from OpenMetrics text."""
-    raw_names = set()
+    """Extract per-database family base names grouped by database label."""
+    raw_by_db = {}
     for line in body.splitlines():
         m = _METRIC_RE.match(line)
         if not m:
             continue
         name, labels_str = m.group(1), m.group(2)
-        if "database=" not in labels_str:
-            continue
         if not name.startswith("memgraph_"):
             continue
-        raw_names.add(name[len("memgraph_") :])
-    # Identify histogram base names from _bucket entries, then collapse
-    histogram_bases = {n.removesuffix("_bucket") for n in raw_names if n.endswith("_bucket")}
-    families = set()
-    for n in raw_names:
-        base = _HISTOGRAM_SUFFIX_RE.sub("", n)
-        if base in histogram_bases:
-            families.add(base)
-        else:
-            families.add(n)
-    return families
+        db = None
+        for label in labels_str.split(","):
+            label = label.strip()
+            if label.startswith("database="):
+                db = label.split("=", 1)[1].strip('"')
+                break
+        if db is None:
+            continue
+        raw_by_db.setdefault(db, set()).add(name[len("memgraph_") :])
+
+    families_by_db = {}
+    for db, raw_names in raw_by_db.items():
+        # Identify histogram base names from _bucket entries, then collapse
+        histogram_bases = {n.removesuffix("_bucket") for n in raw_names if n.endswith("_bucket")}
+        families = set()
+        for n in raw_names:
+            base = _HISTOGRAM_SUFFIX_RE.sub("", n)
+            if base in histogram_bases:
+                families.add(base)
+            else:
+                families.add(n)
+        families_by_db[db] = families
+    return families_by_db
 
 
 def om_get(metrics, name, db=None):
@@ -256,11 +266,14 @@ def om_get(metrics, name, db=None):
 
 def test_openmetrics_no_unexpected_per_db_families(populated_databases):
     body = scrape_openmetrics()
-    actual = get_per_db_family_names(body)
-    unexpected = actual - EXPECTED_OPENMETRICS_PER_DB_FAMILIES
-    assert not unexpected, f"Unexpected per-db OpenMetrics families: {unexpected}"
-    missing = EXPECTED_OPENMETRICS_PER_DB_FAMILIES - actual
-    assert not missing, f"Missing per-db OpenMetrics families: {missing}"
+    families_by_db = get_per_db_family_names(body)
+    for db in ("memgraph", "db2"):
+        assert db in families_by_db, f"Missing per-db OpenMetrics families for database {db!r}"
+    for db, actual in families_by_db.items():
+        unexpected = actual - EXPECTED_OPENMETRICS_PER_DB_FAMILIES
+        assert not unexpected, f"Unexpected per-db OpenMetrics families for {db!r}: {unexpected}"
+        missing = EXPECTED_OPENMETRICS_PER_DB_FAMILIES - actual
+        assert not missing, f"Missing per-db OpenMetrics families for {db!r}: {missing}"
 
 
 def test_openmetrics_per_db_vertex_and_edge_counts(populated_databases):

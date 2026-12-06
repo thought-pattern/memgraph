@@ -53,21 +53,27 @@ def run_with_limit(query, limit_kb):
     cursor = connect(host="localhost", port=BOLT_PORT).cursor()
     try:
         execute_and_fetch_all(cursor, query.format(limit_kb))
+        return False
     except mgclient.DatabaseError as e:
         assert "Memory limit exceeded" in str(e), f"limit {limit_kb} KB: unexpected error: {e}"
+        return True
 
 
 @pytest.mark.parametrize("query", [INT_LIST_QUERY, STRING_LIST_QUERY], ids=["int_list", "string_list"])
 def test_inlist_cache_survives_query_memory_limit(query):
+    refusals = 0
     for limit_kb in LIMITS_KB:
-        run_with_limit(query, limit_kb)
+        if run_with_limit(query, limit_kb):
+            refusals += 1
 
+    assert refusals > 0, "Expected at least one memory-limit refusal during the limit sweep"
     cursor = connect(host="localhost", port=BOLT_PORT).cursor()
     assert execute_and_fetch_all(cursor, "RETURN 1") == [(1,)]
 
 
 @pytest.mark.parametrize("query", [INT_LIST_QUERY, STRING_LIST_QUERY], ids=["int_list", "string_list"])
 def test_inlist_cache_survives_query_memory_limit_in_explicit_transaction(query):
+    refusals = 0
     for limit_kb in LIMITS_KB:
         connection = mgclient.connect(host="localhost", port=BOLT_PORT)
         connection.autocommit = False
@@ -77,8 +83,10 @@ def test_inlist_cache_survives_query_memory_limit_in_explicit_transaction(query)
             connection.commit()
         except mgclient.DatabaseError as e:
             assert "Memory limit exceeded" in str(e), f"limit {limit_kb} KB: unexpected error: {e}"
+            refusals += 1
             connection.rollback()
 
+    assert refusals > 0, "Expected at least one memory-limit refusal during the explicit-transaction sweep"
     cursor = connect(host="localhost", port=BOLT_PORT).cursor()
     assert execute_and_fetch_all(cursor, "RETURN 1") == [(1,)]
 

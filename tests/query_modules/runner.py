@@ -290,13 +290,26 @@ def _test_online(test_dir: Path, db: Memgraph):
     checkpoint_input_cyphers = checkpoint_input[TestConstants.ONLINE_TEST_E2E_INPUT_QUERIES]
     cleanup_cyphers = checkpoint_input.get(TestConstants.ONLINE_TEST_E2E_CLEANUP, None)
 
+    if (
+        not isinstance(checkpoint_input_cyphers, list)
+        or not isinstance(checkpoint_test_dicts, list)
+        or len(checkpoint_input_cyphers) != len(checkpoint_test_dicts)
+    ):
+        pytest.fail(
+            f"Online test {test_dir} has mismatched checkpoints: "
+            f"{len(checkpoint_input_cyphers) if isinstance(checkpoint_input_cyphers, list) else type(checkpoint_input_cyphers).__name__} "
+            f"input batches vs "
+            f"{len(checkpoint_test_dicts) if isinstance(checkpoint_test_dicts, list) else type(checkpoint_test_dicts).__name__} "
+            "expected results."
+        )
+
     # Run optional setup queries
     if setup_cyphers:
         _execute_cyphers(setup_cyphers.splitlines(), db)
 
     try:
         # Execute cypher queries and compare them with results
-        for input_cyphers_raw, test_dict in zip(checkpoint_input_cyphers, checkpoint_test_dicts):
+        for input_cyphers_raw, test_dict in zip(checkpoint_input_cyphers, checkpoint_test_dicts, strict=True):
             input_cyphers = input_cyphers_raw.splitlines()
             _execute_cyphers(input_cyphers, db)
             _run_test(test_dict, db)

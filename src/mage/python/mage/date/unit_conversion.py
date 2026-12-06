@@ -18,16 +18,35 @@ def to_timedelta(time: int, unit: str) -> datetime.timedelta:
         raise TypeError(f"The unit {unit} is not correct.")
 
 
+MICROSECONDS_PER_MILLISECOND = 1_000
+MICROSECONDS_PER_SECOND = 1_000_000
+MICROSECONDS_PER_MINUTE = 60_000_000
+MICROSECONDS_PER_HOUR = 3_600_000_000
+MICROSECONDS_PER_DAY = 86_400_000_000
+SECONDS_PER_DAY = 86_400
+
+
+def truncate_quotient(dividend: int, divisor: int) -> int:
+    """Divides two integers with truncation toward zero and no floating-point intermediate."""
+    magnitude = abs(dividend) // divisor
+    return -magnitude if dividend < 0 else magnitude
+
+
 def to_int(duration: datetime.timedelta, unit: str) -> int:
     if unit in Units.MILLISECOND:
-        return duration / datetime.timedelta(milliseconds=1)
+        divisor = MICROSECONDS_PER_MILLISECOND
     elif unit in Units.SECOND:
-        return duration.total_seconds()
+        divisor = MICROSECONDS_PER_SECOND
     elif unit in Units.MINUTE:
-        return duration / datetime.timedelta(minutes=1)
+        divisor = MICROSECONDS_PER_MINUTE
     elif unit in Units.HOUR:
-        return duration / datetime.timedelta(hours=1)
+        divisor = MICROSECONDS_PER_HOUR
     elif unit in Units.DAY:
-        return duration / datetime.timedelta(days=1)
+        divisor = MICROSECONDS_PER_DAY
     else:
         raise TypeError(f"The unit {unit} is not correct.")
+
+    total_microseconds = (
+        (duration.days * SECONDS_PER_DAY + duration.seconds) * MICROSECONDS_PER_SECOND + duration.microseconds
+    )
+    return truncate_quotient(total_microseconds, divisor)

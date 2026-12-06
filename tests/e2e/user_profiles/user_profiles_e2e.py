@@ -290,125 +290,171 @@ def test_error_handling_and_edge_cases():
 def test_concurrent_profile_operations():
     """Test concurrent profile operations for thread safety."""
 
+    num_threads = 5
+    profiles_per_thread = 10
+    initial_profiles = {f"concurrent_profile_{i}_0" for i in range(3)}
+
     def create_profiles(thread_id, num_profiles):
         """Create multiple profiles concurrently."""
+        created = []
         with GraphDatabase.driver("bolt://localhost:7687", auth=("", "")) as driver:
             with driver.session() as session:
                 for i in range(num_profiles):
                     profile_name = f"concurrent_profile_{thread_id}_{i}"
                     try:
                         session.run(f"CREATE PROFILE {profile_name};").consume()
-                    except Exception:
-                        pass  # Expected for duplicate names
+                        created.append(profile_name)
+                    except Exception as exc:
+                        if profile_name in initial_profiles and "already exists" in str(exc).lower():
+                            continue
+                        raise
+        return created
 
     def update_profiles(thread_id, num_updates):
         """Update profiles concurrently."""
+        updated_count = 0
         with GraphDatabase.driver("bolt://localhost:7687", auth=("", "")) as driver:
             with driver.session() as session:
                 for i in range(num_updates):
                     profile_name = f"concurrent_profile_{thread_id % 3}_{i % 5}"
                     try:
                         session.run(f"UPDATE PROFILE {profile_name} LIMIT sessions {i + 1};").consume()
-                    except Exception:
-                        pass  # Expected for non-existent profiles
+                        updated_count += 1
+                    except Exception as exc:
+                        if profile_name not in initial_profiles and "does not exist" in str(exc).lower():
+                            continue
+                        raise
+        return updated_count
+
+    expected_profiles = {
+        f"concurrent_profile_{thread_id}_{i}"
+        for thread_id in range(num_threads)
+        for i in range(profiles_per_thread)
+    }
 
     # Create some initial profiles
     with GraphDatabase.driver("bolt://localhost:7687", auth=("", "")) as driver:
-        with driver.session() as session:
-            for i in range(3):
-                session.run(f"CREATE PROFILE concurrent_profile_{i}_0;").consume()
+        try:
+            with driver.session() as session:
+                for profile_name in sorted(initial_profiles):
+                    session.run(f"CREATE PROFILE {profile_name};").consume()
 
-        # Run concurrent operations
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-            # Submit profile creation tasks
-            create_futures = [executor.submit(create_profiles, i, 10) for i in range(5)]
+            # Run concurrent operations
+            with concurrent.futures.ThreadPoolExecutor(max_workers=num_threads) as executor:
+                create_futures = [executor.submit(create_profiles, i, profiles_per_thread) for i in range(num_threads)]
+                update_futures = [executor.submit(update_profiles, i, 20) for i in range(num_threads)]
 
-            # Submit profile update tasks
-            update_futures = [executor.submit(update_profiles, i, 20) for i in range(5)]
+                created_profiles = []
+                for future in create_futures:
+                    created_profiles.extend(future.result())
+                total_updated = sum(future.result() for future in update_futures)
 
-            # Wait for all tasks to complete
-            concurrent.futures.wait(create_futures + update_futures)
+            assert len(created_profiles) == len(expected_profiles - initial_profiles)
+            assert total_updated > 0, "Expected concurrent profile updates to succeed"
 
-        # Verify some profiles were created
-        with driver.session() as session:
-            result = session.run("SHOW PROFILES;")
-            results = list(result)
-            assert len(results) >= 3  # At least the initial profiles should exist
-
-        # cleanup
-        with driver.session() as session:
-            try:
-                session.run("DROP PROFILE concurrent_profile_0_0;").consume()
-            except Exception:
-                pass
-            try:
-                session.run("DROP PROFILE concurrent_profile_0_0;").consume()
-            except Exception:
-                pass
-            try:
-                session.run("DROP PROFILE concurrent_profile_1_0;").consume()
-            except Exception:
-                pass
-            try:
-                session.run("DROP PROFILE concurrent_profile_2_0;").consume()
-            except Exception:
-                pass
+            # Verify all expected profiles exist
+            with driver.session() as session:
+                result = session.run("SHOW PROFILES;")
+                existing_profiles = {row["profile"] for row in result}
+                assert expected_profiles.issubset(existing_profiles)
+        finally:
+            # cleanup all created profiles
+            with driver.session() as session:
+                for profile_name in sorted(expected_profiles):
+                    try:
+                        session.run(f"DROP PROFILE {profile_name};").consume()
+                    except Exception:
+                        pass
 
 
 def test_resource_exhaustion_scenarios():
     """Test resource exhaustion and recovery scenarios."""
 
+    payload_query = f"UNWIND RANGE(1, 500) AS i CREATE (n:ExhaustionTest {{i: i, data: '{'x' * 200}'}});"
+
     with GraphDatabase.driver("bolt://localhost:7687", auth=("", "")) as driver:
-        with driver.session() as session:
-            # Create profile with strict limits
-            session.run("CREATE PROFILE strict_profile LIMIT sessions 1, transactions_memory 1KB;").consume()
-            session.run("CREATE USER test_user1;").consume()
-            session.run("SET PROFILE FOR test_user1 TO strict_profile;").consume()
-
-        # Connect as the user to test resource limits
-        user_driver = GraphDatabase.driver("bolt://localhost:7687", auth=("test_user1", ""))
-
-        # Test session limit exhaustion
-        # First session should work
+        user_driver1 = None
+        user_driver2 = None
         try:
-            with user_driver.session() as user_session:
-                user_session.run("MATCH (n) RETURN n LIMIT 1;").consume()
-        except Exception as e:
-            # This might fail due to session limits, which is expected
-            pass
+            with driver.session() as session:
+                # Create profile with strict limits
+                session.run("CREATE PROFILE strict_profile LIMIT sessions 1, transactions_memory 1KB;").consume()
+                session.run("CREATE USER test_user1;").consume()
+                session.run("GRANT MATCH, CREATE, DELETE TO test_user1;").consume()
+                session.run("SET PROFILE FOR test_user1 TO strict_profile;").consume()
 
-        # Test memory limit exhaustion
-        # Try to execute a query that might exceed memory limits
-        try:
-            with user_driver.session() as user_session:
-                user_session.run("MATCH (n) RETURN n;").consume()
-        except Exception as e:
-            # This might fail due to memory limits, which is expected
-            pass
+            # Test session limit exhaustion with two overlapping Bolt sessions
+            user_driver1 = GraphDatabase.driver("bolt://localhost:7687", auth=("test_user1", ""))
+            with user_driver1.session() as user_session1:
+                tx1 = user_session1.begin_transaction()
+                try:
+                    assert list(tx1.run("RETURN 1 AS ok;"))[0]["ok"] == 1
 
-        user_driver.close()
+                    # A second concurrent driver connection must be rejected by the 1-session limit
+                    user_driver2 = GraphDatabase.driver("bolt://localhost:7687", auth=("test_user1", ""))
+                    with pytest.raises(Exception) as session_exc:
+                        with user_driver2.session() as user_session2:
+                            user_session2.run("RETURN 1 AS ok;").consume()
+                    code = getattr(session_exc.value, "code", "") or ""
+                    assert (
+                        code == "Memgraph.ClientError.Statement.SessionLimitReached"
+                        or "sessionlimitreached" in str(session_exc.value).lower()
+                    ), f"Expected SessionLimitReached error, got code={code!r} err={session_exc.value}"
+                finally:
+                    tx1.rollback()
+                    if user_driver2 is not None:
+                        user_driver2.close()
+                        user_driver2 = None
 
-        # Test profile update during resource usage
-        with driver.session() as session:
-            session.run("UPDATE PROFILE strict_profile LIMIT sessions 5, transactions_memory 10KB;").consume()
+            # Test memory limit exhaustion: query exceeding 1KB must fail with user memory limit error
+            with pytest.raises(Exception) as mem_exc:
+                with user_driver1.session() as user_session:
+                    user_session.run(payload_query).consume()
+            assert (
+                "user memory limit exceeded" in str(mem_exc.value).lower()
+            ), f"Expected user memory limit exceeded error, got: {mem_exc.value}"
 
-            # Verify the profile was updated
-            result = session.run("SHOW PROFILE strict_profile;")
-            results = list(result)
-            limits = {row["limit"]: row["value"] for row in results}
-            assert limits["sessions"] == 5
-            assert limits["transactions_memory"] == "10KB"
+            # Test profile update and verify increased session limit allows overlapping sessions
+            with driver.session() as session:
+                session.run("UPDATE PROFILE strict_profile LIMIT sessions 5, transactions_memory 10KB;").consume()
 
-        # cleanup
-        with driver.session() as session:
-            try:
-                session.run("DROP PROFILE strict_profile;").consume()
-            except Exception:
-                pass
-            try:
-                session.run("DROP USER test_user1;").consume()
-            except Exception:
-                pass
+                # Verify the profile was updated
+                result = session.run("SHOW PROFILE strict_profile;")
+                results = list(result)
+                limits = {row["limit"]: row["value"] for row in results}
+                assert limits["sessions"] == 5
+                assert limits["transactions_memory"] == "10KB"
+
+            with user_driver1.session() as user_session1:
+                tx1 = user_session1.begin_transaction()
+                try:
+                    assert list(tx1.run("RETURN 1 AS ok;"))[0]["ok"] == 1
+                    user_driver2 = GraphDatabase.driver("bolt://localhost:7687", auth=("test_user1", ""))
+                    with user_driver2.session() as user_session2:
+                        assert list(user_session2.run("RETURN 2 AS ok;"))[0]["ok"] == 2
+                finally:
+                    tx1.rollback()
+                    if user_driver2 is not None:
+                        user_driver2.close()
+                        user_driver2 = None
+        finally:
+            if user_driver2 is not None:
+                user_driver2.close()
+            if user_driver1 is not None:
+                user_driver1.close()
+            with driver.session() as session:
+                try:
+                    session.run("MATCH (n:ExhaustionTest) DETACH DELETE n;").consume()
+                except Exception:
+                    pass
+                try:
+                    session.run("DROP PROFILE strict_profile;").consume()
+                except Exception:
+                    pass
+                try:
+                    session.run("DROP USER test_user1;").consume()
+                except Exception:
+                    pass
 
 
 def test_profile_lifecycle_with_active_users():

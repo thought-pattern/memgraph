@@ -1,12 +1,13 @@
 import argparse
 import re
+import sys
 
 # Compile regex patterns
 URL_PATTERN = re.compile(r"^(https?://[\w\-\.]+(?:/[\w\-\./?%&=]*)?)$")
 DOCKER_PATTERN = re.compile(
     r"^([a-z0-9]+(?:[._\-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._\-][a-z0-9]+)*)*):([A-Za-z0-9][A-Za-z0-9._\-]*)$"
 )
-VERSION_PATTERN = re.compile(r"^\d+\.\d+(?:\.\d+)?$")
+VERSION_PATTERN = re.compile(r"^v?\d+\.\d+(?:\.\d+)?$")
 
 
 def classify_string(s: str) -> str:
@@ -19,11 +20,12 @@ def classify_string(s: str) -> str:
 
     If no pattern matches, returns the original string unchanged.
     """
-    if URL_PATTERN.match(s):
+    stripped = s.strip()
+    if URL_PATTERN.match(stripped):
         return "url"
-    elif DOCKER_PATTERN.match(s):
+    elif DOCKER_PATTERN.match(stripped):
         return "docker"
-    elif VERSION_PATTERN.match(s):
+    elif VERSION_PATTERN.match(stripped):
         return "version"
     else:
         return s
@@ -33,8 +35,8 @@ def get_version_docker(version: str):
     """
     convert version number to docker image tag
     """
-
-    repo_tag = f"memgraph/memgraph:{version}"
+    normalized = version.strip().removeprefix("v")
+    repo_tag = f"memgraph/memgraph:{normalized}"
 
     return repo_tag
 
@@ -72,13 +74,17 @@ def main() -> None:
     args = parser.parse_args()
 
     # classify image
-    cls = classify_string(args.image)
+    raw = args.image.strip()
+    cls = classify_string(raw)
 
     if cls == "version":
-        out = get_version_docker(args.image)
+        out = get_version_docker(raw)
         cls = "docker"
+    elif cls in ("url", "docker"):
+        out = raw
     else:
-        out = args.image
+        print(f"Error: Unrecognized image specifier: {args.image}", file=sys.stderr)
+        sys.exit(1)
 
     print(f"{cls} {out}")
 

@@ -64,7 +64,8 @@ def start_licensed_by_settings(test_name, extra_args=()):
 
 
 def set_organization_name(cursor, organization_name):
-    execute_and_fetch_all(cursor, f"SET DATABASE SETTING 'organization.name' TO '{organization_name}';")
+    escaped = organization_name.replace("\\", "\\\\").replace("'", "\\'")
+    execute_and_fetch_all(cursor, f"SET DATABASE SETTING 'organization.name' TO '{escaped}';")
 
 
 def ttl_nodes(cursor):

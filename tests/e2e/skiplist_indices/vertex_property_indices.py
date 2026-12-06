@@ -121,6 +121,9 @@ def test_create_index_after_data(memgraph):
     memgraph.execute("CREATE GLOBAL INDEX ON :(val)")
     try:
         query = "MATCH (n) WHERE n.val = 10 RETURN n.val AS val"
+        plan = get_explain(memgraph, query)
+        assert any("ScanAllByVertexProperty" in step for step in plan)
+
         results = {x["val"] for x in memgraph.execute_and_fetch(query)}
         assert results == {10}
     finally:

@@ -237,19 +237,26 @@ def test_show_privileges_user_isolation_multi_database(memgraph):
         # Connect as bob and check his own privileges on db2
         bob_conn = Memgraph(username="bob", password="")
         print(list(bob_conn.execute_and_fetch("SHOW DATABASE;")))
-        bob_bob_privileges = list(bob_conn.execute_and_fetch("SHOW PRIVILEGES FOR bob ON CURRENT;"))
-        bob_bob_privileges = list(bob_conn.execute_and_fetch("SHOW PRIVILEGES FOR bob ON MAIN;"))
+        bob_current_privileges = list(bob_conn.execute_and_fetch("SHOW PRIVILEGES FOR bob ON CURRENT;"))
+        bob_main_privileges = list(bob_conn.execute_and_fetch("SHOW PRIVILEGES FOR bob ON MAIN;"))
         bob_bob_privileges = list(bob_conn.execute_and_fetch("SHOW PRIVILEGES FOR bob ON DATABASE db2;"))
         assert list(bob_conn.execute_and_fetch("SHOW PRIVILEGES FOR bob ON DATABASE db1;")) == []
 
-        # The results should be identical
-        assert len(alice_bob_privileges) == len(bob_bob_privileges), "Privilege count should be the same"
+        # The results should be identical across Alice's view and all of Bob's db2 selectors
+        assert (
+            len(alice_bob_privileges)
+            == len(bob_current_privileges)
+            == len(bob_main_privileges)
+            == len(bob_bob_privileges)
+        ), "Privilege count should be the same"
 
-        # Sort both results for comparison
+        # Sort results for comparison
         alice_sorted = sorted(alice_bob_privileges, key=lambda x: x.get("privilege", ""))
+        bob_current_sorted = sorted(bob_current_privileges, key=lambda x: x.get("privilege", ""))
+        bob_main_sorted = sorted(bob_main_privileges, key=lambda x: x.get("privilege", ""))
         bob_sorted = sorted(bob_bob_privileges, key=lambda x: x.get("privilege", ""))
 
-        assert alice_sorted == bob_sorted, "Privilege results should be identical"
+        assert alice_sorted == bob_current_sorted == bob_main_sorted == bob_sorted, "Privilege results should be identical"
 
         # Verify bob has MATCH privilege on db2
         privilege_names = [row.get("privilege", "") for row in bob_sorted]

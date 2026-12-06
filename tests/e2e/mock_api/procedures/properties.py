@@ -64,9 +64,9 @@ def compare_apis_on_vertex(ctx: mgp.ProcCtx) -> mgp.Record(results_dict=mgp.Map)
     )
 
     results["__getitem__"] = test_utils.all_equal(
-        {properties[name] for name in properties},
-        {mock_properties[name] for name in mock_properties},
-        {"Peter", "Yang", "PhD", 0},
+        {name: properties[name] for name in properties},
+        {name: mock_properties[name] for name in mock_properties},
+        {"name": "Peter", "surname": "Yang", "education": "PhD", "permanent_id": 0},
     )
 
     properties["YoE"] = 6
@@ -154,9 +154,9 @@ def compare_apis_on_edge(ctx: mgp.ProcCtx) -> mgp.Record(results_dict=mgp.Map):
     )
 
     results["__getitem__"] = test_utils.all_equal(
-        {target_edge_properties[name] for name in target_edge_properties},
-        {target_mock_edge_properties[name] for name in target_mock_edge_properties},
-        {"HIGH", "MEDIUM", 37},
+        {name: target_edge_properties[name] for name in target_edge_properties},
+        {name: target_mock_edge_properties[name] for name in target_mock_edge_properties},
+        {"importance": "HIGH", "priority": "MEDIUM", "permanent_id": 37},
     )
 
     target_edge_properties["priority"] = "LOW"

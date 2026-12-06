@@ -155,7 +155,7 @@ def parse_iso_temporal(temporal: str, format_name: str) -> datetime.datetime:
         return datetime.datetime.strptime(temporal, "%Y%m%d")
 
     if fmt == "iso_local_date":
-        if len(temporal) != FormatLength.DATE:
+        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", temporal):
             raise ValueError(f"Invalid iso_local_date: '{temporal}'")
         parsed_date = datetime.date.fromisoformat(temporal)
         return datetime.datetime(parsed_date.year, parsed_date.month, parsed_date.day)
@@ -166,7 +166,7 @@ def parse_iso_temporal(temporal: str, format_name: str) -> datetime.datetime:
         return datetime.datetime.strptime(temporal, "%Y-%m-%d%z")
 
     if fmt == "iso_date":
-        if len(temporal) == FormatLength.DATE:
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", temporal):
             parsed_date = datetime.date.fromisoformat(temporal)
             return datetime.datetime(parsed_date.year, parsed_date.month, parsed_date.day)
         if len(temporal) > FormatLength.DATE and temporal[FormatLength.DATE] in "+-Zz":

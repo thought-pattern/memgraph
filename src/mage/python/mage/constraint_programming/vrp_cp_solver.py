@@ -59,12 +59,15 @@ class VRPConstraintProgrammingSolver(VRPSolver):
             NoBacktrackingConstraint(self.internal_model, self.edge_chosen_vars),
         ]
 
-        self.initialize()
-        self.add_constraints()
-        self.add_objective()
-        self.add_options()
+        if self.location_node_ids:
+            self.initialize()
+            self.add_constraints()
+            self.add_objective()
+            self.add_options()
 
     def solve(self):
+        if not self.location_node_ids:
+            return False
         self.internal_model.solve()
         return False
 
@@ -228,6 +231,8 @@ class StartInSourceNodeConstraint(VRPConstraint):
         self.internal_source_id = source_id
 
     def apply_constraint(self):
+        if not self.internal_node_ids:
+            return False
         departure_vars = []
         for node_id in self.internal_node_ids:
             edge = (self.internal_source_id, node_id)
@@ -260,6 +265,8 @@ class EndInSinkNodeConstraint(VRPConstraint):
         self.internal_sink_id = sink_id
 
     def apply_constraint(self):
+        if not self.internal_node_ids:
+            return False
         return_vars = []
         for node_id in self.internal_node_ids:
             edge = (node_id, self.internal_sink_id)
@@ -290,6 +297,8 @@ class MaximumEdgesActivatedConstraint(VRPConstraint):
         self.internal_no_vehicles = no_vehicles
 
     def apply_constraint(self):
+        if not self.internal_node_ids:
+            return False
         self.internal_model.Equation(
             sum(self.internal_variables.values()) == len(self.internal_node_ids) + self.internal_no_vehicles
         )

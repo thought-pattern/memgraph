@@ -190,7 +190,7 @@ def execute_time_dependent_task(
             pos = position.value
             if pos >= size:
                 pos = 0
-                position.value = 1
+            position.value = (pos + 1) % size
 
         query, params = queries[pos]
         query_start_time = time.time()

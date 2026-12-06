@@ -15,6 +15,7 @@
 # edges require --storage-properties-on-edges=true. The flag is set explicitly.
 
 import os
+from pathlib import Path
 import sys
 
 from common import connect, execute_and_fetch_all, get_data_path, get_logs_path
@@ -58,7 +59,7 @@ def memgraph_instances(test_name):
                 "--data-recovery-on-startup=false",
                 "--storage-snapshot-interval-sec=1000",
                 "--storage-wal-enabled=true",
-                "--storage-snapshot-on-exit=true",
+                "--storage-snapshot-on-exit=false",
             ]
             + LIGHT_EDGE_FLAGS,
             "log_file": f"{get_logs_path(FILE, test_name)}/default.log",
@@ -80,12 +81,16 @@ def memgraph_instances(test_name):
     }
 
 
-def create_dataset(cursor):
+def create_snapshot_dataset(cursor):
     # A small connected graph with edge properties, self-loops and
     # multiple edges between the same pair (exercises the light-edge writer).
     execute_and_fetch_all(cursor, "CREATE (a:N {id: 0})-[:E {w: 10}]->(b:N {id: 1});")
     execute_and_fetch_all(cursor, "MATCH (a:N {id: 0}), (b:N {id: 1}) CREATE (a)-[:E {w: 11}]->(b);")
     execute_and_fetch_all(cursor, "MATCH (a:N {id: 0}) CREATE (a)-[:E {w: 99}]->(a);")  # self-loop
+
+
+def create_wal_dataset(cursor):
+    # Written after CREATE SNAPSHOT so restart must recover both snapshot and WAL.
     execute_and_fetch_all(cursor, "MATCH (b:N {id: 1}) CREATE (b)-[:E {w: 20}]->(:N {id: 2});")
 
 
@@ -99,17 +104,27 @@ def topology(cursor):
 
 
 def test_snapshot_wal_recovery_light_edge(test_name):
-    # 1) Write the dataset, snapshot on exit.
+    # 1) Write initial dataset, explicitly create and verify a snapshot, then write WAL changes.
     interactive_mg_runner.start(memgraph_instances(test_name), "default")
     connection = connect(host="localhost", port=7687)
     cursor = connection.cursor()
-    create_dataset(cursor)
+    create_snapshot_dataset(cursor)
+
+    snapshot_result = execute_and_fetch_all(cursor, "CREATE SNAPSHOT;")
+    assert len(snapshot_result) == 1 and len(snapshot_result[0]) == 1
+    snapshot_path = snapshot_result[0][0]
+    assert isinstance(snapshot_path, str) and snapshot_path
+    snapshot_file = Path(snapshot_path)
+    assert snapshot_file.exists() and snapshot_file.is_file(), f"Expected snapshot file at {snapshot_path}"
+
+    create_wal_dataset(cursor)
     before = topology(cursor)
     assert before[0] == [(0,), (1,), (2,)]
     assert before[1] == [(0, 0, 99), (0, 1, 10), (0, 1, 11), (1, 2, 20)]
     interactive_mg_runner.kill_all()
+    assert snapshot_file.exists() and snapshot_file.is_file(), f"Snapshot file missing before recovery: {snapshot_path}"
 
-    # 2) Recover on startup and assert identical topology.
+    # 2) Recover on startup from snapshot + WAL and assert identical topology.
     interactive_mg_runner.start(memgraph_instances(test_name), "recover_on_startup")
     connection = connect(host="localhost", port=7687)
     cursor = connection.cursor()

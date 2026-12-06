@@ -18,6 +18,8 @@ import pytest
 def test_allow_switching_from_memory_to_disk_when_database_is_empty(connect):
     cursor = connect.cursor()
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
+    storage_info = dict(execute_and_fetch_all(cursor, "SHOW STORAGE INFO ON CURRENT DATABASE"))
+    assert storage_info["storage_mode"] == "ON_DISK_TRANSACTIONAL"
 
 
 if __name__ == "__main__":

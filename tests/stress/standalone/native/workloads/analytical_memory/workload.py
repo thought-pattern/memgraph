@@ -21,7 +21,19 @@ ITERATIONS = 10
 TOTAL_NODES = 50_000_000
 TOTAL_EDGES = 25_000_000
 
-MONITOR_FIELDS = ["memory_res", "memory_tracked"]
+MONITOR_FIELDS = ["vertex_count", "edge_count", "memory_res", "memory_tracked"]
+
+
+def _verify_graph_counts(info: dict, expected_vertices: int, expected_edges: int, phase: str) -> None:
+    if "vertex_count" not in info or "edge_count" not in info:
+        raise RuntimeError(f"[{phase}] SHOW STORAGE INFO missing vertex_count/edge_count: {info}")
+    actual_vertices = int(info["vertex_count"])
+    actual_edges = int(info["edge_count"])
+    if actual_vertices != expected_vertices or actual_edges != expected_edges:
+        raise RuntimeError(
+            f"[{phase}] Graph population mismatch: got {actual_vertices:,} vertices and {actual_edges:,} edges, "
+            f"expected {expected_vertices:,} vertices and {expected_edges:,} edges"
+        )
 
 
 def main():
@@ -37,7 +49,11 @@ def main():
             session.run("STORAGE MODE IN_MEMORY_ANALYTICAL;").consume()
             print("Storage mode set to IN_MEMORY_ANALYTICAL")
 
+            print("Clearing any pre-existing graph data before baseline...")
+            session.run("DROP GRAPH;").consume()
+
             baseline = monitor.log_storage_info(label="BASELINE")
+            _verify_graph_counts(baseline, 0, 0, "BASELINE")
             memory_after_drop = []
 
             for i in range(1, ITERATIONS + 1):
@@ -72,7 +88,8 @@ def main():
                 print(f"  Created {TOTAL_EDGES:,} edges: {edge_elapsed:.1f}s")
                 create_elapsed = index_elapsed + node_elapsed + edge_elapsed
 
-                monitor.log_storage_info(label=f"ITER {i} AFTER CREATE")
+                after_create = monitor.log_storage_info(label=f"ITER {i} AFTER CREATE")
+                _verify_graph_counts(after_create, TOTAL_NODES, TOTAL_EDGES, f"ITER {i} AFTER CREATE")
 
                 # -- Drop graph --
                 drop_start = time.time()
@@ -83,6 +100,7 @@ def main():
                 time.sleep(1)
 
                 info = monitor.log_storage_info(label=f"ITER {i} AFTER DROP")
+                _verify_graph_counts(info, 0, 0, f"ITER {i} AFTER DROP")
                 memory_after_drop.append(info.get("memory_res", "?"))
 
                 print(f"  Timings: create={create_elapsed:.1f}s drop={drop_elapsed:.1f}s")

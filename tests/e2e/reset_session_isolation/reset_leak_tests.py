@@ -17,6 +17,7 @@ LOGON. RESET intentionally keeps all of that state — drivers send RESET inside
 (Java/.NET on pool release, Python/JS after any FAILURE) and must not disrupt the session's context.
 """
 
+import logging
 import os
 import sys
 import time
@@ -94,9 +95,41 @@ def _bolt_uri() -> str:
 
 
 def force_bolt_reset(session) -> None:
-    """Force a real wire-level Bolt RESET via an invalid query (driver auto-RESETs after FAILURE)."""
-    with pytest.raises(Exception):
-        session.run("THIS IS NOT VALID CYPHER SYNTAX !!!").consume()
+    """Force a real wire-level Bolt RESET via an invalid query and verify the server failure + RESET exchange."""
+    records = []
+
+    class _ResetWireRecorder(logging.Handler):
+        def emit(self, record):
+            records.append(record.getMessage())
+
+    io_logger = logging.getLogger("neo4j.io")
+    previous_level = io_logger.level
+    previous_propagate = io_logger.propagate
+    handler = _ResetWireRecorder()
+    io_logger.addHandler(handler)
+    io_logger.propagate = False
+    if previous_level == logging.NOTSET or previous_level > logging.DEBUG:
+        io_logger.setLevel(logging.DEBUG)
+    try:
+        with pytest.raises(ClientError, match="The underlying parsing error is") as exc_info:
+            session.run("THIS IS NOT VALID CYPHER SYNTAX !!!").consume()
+        assert exc_info.value.code.startswith(
+            "Memgraph.ClientError"
+        ), f"Expected Memgraph ClientError, got {exc_info.value.code!r}"
+    finally:
+        io_logger.removeHandler(handler)
+        io_logger.setLevel(previous_level)
+        io_logger.propagate = previous_propagate
+
+    reset_idx = next((i for i, msg in enumerate(records) if "C: RESET" in msg), None)
+    assert reset_idx is not None, f"Expected wire-level Bolt RESET after failure, observed: {records}"
+    port_tag = records[reset_idx].split("]", 1)[0] + "]"
+    assert any(
+        port_tag in msg and "S: FAILURE" in msg for msg in records[:reset_idx]
+    ), f"Expected S: FAILURE before C: RESET on {port_tag}, observed: {records}"
+    assert any(
+        port_tag in msg and "S: SUCCESS" in msg for msg in records[reset_idx + 1 :]
+    ), f"Expected S: SUCCESS after C: RESET on {port_tag}, observed: {records}"
 
 
 def _create_clean_database(db_name: str) -> None:
@@ -226,11 +259,17 @@ def test_reset_preserves_session_state(test_name):
     driver = GraphDatabase.driver(_bolt_uri(), auth=_ALICE, max_connection_pool_size=1, encrypted=False)
     try:
         with driver.session() as alice:
+            before_session_id = _own_session(alice, "alice")["session_id"]
             alice.run("USE DATABASE db_b").consume()
             alice.run("SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED").consume()
 
             force_bolt_reset(alice)
 
+            after_session_id = _own_session(alice, "alice")["session_id"]
+            assert after_session_id == before_session_id, (
+                f"Expected the same connection (session_id) after RESET; "
+                f"before={before_session_id!r} after={after_session_id!r}."
+            )
             current = alice.run("SHOW DATABASE").single()["Current"]
             assert current == "db_b", f"USE DATABASE db_b lost after RESET (got '{current}')"
             overrides = _isolation_overrides(alice)

@@ -110,22 +110,28 @@ class Workload(ABC):
         of the dataset should be executed
         """
         self.benchmark_context = benchmark_context
-        self._variant = variant
+        self._variant = self.DEFAULT_VARIANT if variant is None else variant
         self._vendor = benchmark_context.vendor_name
         self._file = None
         self._node_file = None
         self._edge_file = None
+        self._local_file = None
+        self._local_file_nodes = None
+        self._local_file_edges = None
+        self._url_file = None
+        self._url_file_nodes = None
+        self._url_file_edges = None
         self._file_index = None
         self._snapshot_file = None
-        self._url_snapshot = self.URL_SNAPSHOT_FILE.get(variant, None) if self.URL_SNAPSHOT_FILE else None
+        self._url_snapshot = self.URL_SNAPSHOT_FILE.get(self._variant, None) if self.URL_SNAPSHOT_FILE else None
 
         self.disk_workload: bool = disk_workload
 
         if self.NAME == "":
             raise ValueError("Give your workload a name, by setting self.NAME")
 
-        self._validate_variant_argument()
         self._validate_vendor_argument()
+        self._validate_variant_argument()
 
         self._set_local_files()
         self._set_url_files()
@@ -133,14 +139,17 @@ class Workload(ABC):
         self._set_local_index_file()
         self._set_url_index_file()
 
-        self._size = self.SIZES[variant]
+        self._size = self.SIZES[self._variant]
         if "vertices" in self._size or "edges" in self._size:
             self._num_vertices = self._size["vertices"]
             self._num_edges = self._size["edges"]
 
+    def _uses_split_disk_files(self) -> bool:
+        return self.disk_workload and self._vendor == GraphVendors.MEMGRAPH
+
     def _validate_variant_argument(self) -> None:
         if self._variant is None:
-            variant = self.DEFAULT_VARIANT
+            self._variant = self.DEFAULT_VARIANT
 
         if self._variant not in self.VARIANTS:
             raise ValueError("Invalid test variant!")
@@ -148,7 +157,7 @@ class Workload(ABC):
         if self._variant not in self.SIZES:
             raise ValueError("The variant doesn't have a defined dataset " "size!")
 
-        if not self.disk_workload:
+        if not self._uses_split_disk_files():
             if (self.LOCAL_FILE and self._variant not in self.LOCAL_FILE) and (
                 self.URL_FILE and self._variant not in self.URL_FILE
             ):
@@ -164,13 +173,16 @@ class Workload(ABC):
                 raise ValueError("The variant doesn't have a defined URL or LOCAL file path for edges!")
 
     def _validate_vendor_argument(self) -> None:
+        if self.disk_workload and self._vendor not in (GraphVendors.MEMGRAPH, GraphVendors.NEO4J):
+            raise ValueError(f"Vendor '{self._vendor}' is not supported for disk workloads!")
+
         if (self.LOCAL_INDEX_FILE and self._vendor not in self.LOCAL_INDEX_FILE) and (
             self.URL_INDEX_FILE and self._vendor not in self.URL_INDEX_FILE
         ):
             raise ValueError("Vendor does not have INDEX for dataset!")
 
     def _set_local_files(self) -> None:
-        if self.disk_workload and self._vendor != GraphVendors.NEO4J:
+        if self._uses_split_disk_files():
             if self.LOCAL_FILE_NODES is not None:
                 self._local_file_nodes = self.LOCAL_FILE_NODES.get(self._variant, None)
             else:
@@ -187,7 +199,7 @@ class Workload(ABC):
                 self._local_file = None
 
     def _set_url_files(self) -> None:
-        if self.disk_workload and self._vendor == GraphVendors.MEMGRAPH:
+        if self._uses_split_disk_files():
             if self.URL_FILE_NODES is not None:
                 self._url_file_nodes = self.URL_FILE_NODES.get(self._variant, None)
             else:
@@ -232,7 +244,7 @@ class Workload(ABC):
                 raise Exception(f"Unknown vendor name {self.benchmark_context.vendor_name} for dataset file extension!")
 
     def prepare(self, directory):
-        if self.disk_workload and self._vendor != GraphVendors.NEO4J:
+        if self._uses_split_disk_files():
             self._prepare_dataset_for_on_disk_workload(directory)
         else:
             self._prepare_dataset_for_in_memory_workload(directory)

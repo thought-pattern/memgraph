@@ -46,7 +46,7 @@ class PackageSetup:
         try:
             with open(self._gh_context_path, "r") as gh_context_file:
                 self._gh_context = json.load(gh_context_file)
-                if not self._get_event_name():
+                if not isinstance(self._gh_context, dict) or not self._get_event_name():
                     raise KeyError
 
         except FileNotFoundError:

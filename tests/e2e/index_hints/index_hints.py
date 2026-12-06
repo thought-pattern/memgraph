@@ -557,12 +557,15 @@ def test_nonexistent_label_property_index(memgraph):
 
     try:
         explain_no_hint = [
-            row["QUERY PLAN"] for row in memgraph.execute_and_fetch("EXPLAIN MATCH (n:Label1:Label2) RETURN n;")
+            row["QUERY PLAN"]
+            for row in memgraph.execute_and_fetch("EXPLAIN MATCH (n:Label) WHERE n.id2 = 3 AND n.id1 = 3 RETURN n;")
         ]
 
         explain_with_hint = [
             row["QUERY PLAN"]
-            for row in memgraph.execute_and_fetch("EXPLAIN USING INDEX :Label(id1) MATCH (n:Label1:Label2) RETURN n;")
+            for row in memgraph.execute_and_fetch(
+                "EXPLAIN USING INDEX :Label(id1) MATCH (n:Label) WHERE n.id2 = 3 AND n.id1 = 3 RETURN n;"
+            )
         ]
 
         assert explain_with_hint == explain_no_hint

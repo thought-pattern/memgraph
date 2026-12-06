@@ -28,17 +28,62 @@ def safe_extract_tar(tar_file: Path, output_dir: Path):
         logger.info(f"Successfully extracted {tar_file} to {output_dir}")
 
 
-def extract_docker_image(image: str, output_dir: Path, force: bool):
-    # If output directory already exists, handle according to the force flag
-    if output_dir.exists():
-        if force:
-            logger.warning(f"Destination directory {output_dir} already exists. Deleting it as --force is set.")
-            shutil.rmtree(output_dir)  # Delete the existing directory
-        else:
-            logger.warning(f"Destination directory {output_dir} already exists. Use --force to overwrite.")
-            return  # Exit early if not forcing
+def _remove_path(target: Path):
+    if target.is_symlink() or target.is_file():
+        target.unlink()
+    elif target.is_dir():
+        shutil.rmtree(target)
 
-    output_dir.mkdir(parents=True, exist_ok=False)
+
+def _normalize_member_relpath(member_name: str) -> Path:
+    cleaned = os.path.normpath(member_name.lstrip("/"))
+    rel = Path(cleaned)
+    if ".." in rel.parts:
+        raise ValueError(f"Refusing to process unsafe tar member path: {member_name!r}")
+    return rel
+
+
+def extract_layer_with_whiteouts(layer_path: Path, output_dir: Path):
+    """Extract a Docker/OCI layer applying opaque-directory and whiteout deletion markers."""
+    opaque_dirs = []
+    whiteout_targets = []
+    marker_paths = []
+
+    with tarfile.open(layer_path, mode="r:*") as tar:
+        for member in tar.getmembers():
+            rel = _normalize_member_relpath(member.name)
+            name = rel.name
+            if name == ".wh..wh..opq":
+                opaque_dirs.append(rel.parent)
+                marker_paths.append(rel)
+            elif name.startswith(".wh..wh."):
+                marker_paths.append(rel)
+            elif name.startswith(".wh."):
+                target_name = name[4:]
+                if target_name:
+                    whiteout_targets.append(rel.parent / target_name)
+                marker_paths.append(rel)
+
+    for rel_dir in opaque_dirs:
+        target_dir = output_dir if str(rel_dir) == "." else output_dir / rel_dir
+        if target_dir.is_dir() and not target_dir.is_symlink():
+            for child in list(target_dir.iterdir()):
+                _remove_path(child)
+
+    for rel_target in whiteout_targets:
+        _remove_path(output_dir / rel_target)
+
+    safe_extract_tar(layer_path, output_dir)
+
+    for rel_marker in marker_paths:
+        _remove_path(output_dir / rel_marker)
+
+
+def extract_docker_image(image: str, output_dir: Path, force: bool):
+    # If output directory already exists and not forcing, exit early before doing work
+    if output_dir.exists() and not force:
+        logger.warning(f"Destination directory {output_dir} already exists. Use --force to overwrite.")
+        return
 
     # Check if the image exists locally
     try:
@@ -65,6 +110,8 @@ def extract_docker_image(image: str, output_dir: Path, force: bool):
         with subprocess.Popen(save_cmd, stdout=subprocess.PIPE) as proc:
             with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
                 tar.extractall(path=tmp_dir)
+            if proc.wait() != 0:
+                raise RuntimeError(f"Failed to save Docker image: {image}")
 
         # Read manifest
         manifest_path = tmp_dir / "manifest.json"
@@ -76,12 +123,23 @@ def extract_docker_image(image: str, output_dir: Path, force: bool):
 
         layers = manifest[0]["Layers"]
 
-        # Extract each layer into output_dir
-        logger.info(f"Extracting layers to: {output_dir}")
-        for layer in layers:
-            layer_path = tmp_dir / layer
-            logger.debug(f"Extracting layer: {layer_path}")
-            safe_extract_tar(layer_path, output_dir)
+        output_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(tempfile.mkdtemp(prefix=f".{output_dir.name}.tmp_", dir=output_dir.parent))
+        try:
+            # Extract each layer into staging_dir so failures never leave a partial output_dir
+            logger.info(f"Extracting layers to: {output_dir}")
+            for layer in layers:
+                layer_path = tmp_dir / layer
+                logger.debug(f"Extracting layer: {layer_path}")
+                extract_layer_with_whiteouts(layer_path, staging_dir)
+
+            if output_dir.exists():
+                logger.warning(f"Destination directory {output_dir} already exists. Deleting it as --force is set.")
+                shutil.rmtree(output_dir)
+            os.rename(staging_dir, output_dir)
+        except BaseException:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
 
     logger.info(f"Image extracted successfully to: {output_dir}")
 

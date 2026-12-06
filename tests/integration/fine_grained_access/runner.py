@@ -31,10 +31,14 @@ METRICS_PORT = int(os.environ.get("MG_INTEGRATION_METRICS_PORT", 9091))
 PORT_ARGS = [f"--bolt-port={BOLT_PORT}", f"--monitoring-port={MONITORING_PORT}", f"--metrics-port={METRICS_PORT}"]
 
 
-def wait_for_server(port, delay=0.1):
+def wait_for_server(port, process=None, delay=0.1):
     cmd = ["nc", "-z", "-w", "1", "127.0.0.1", str(port)]
     while subprocess.call(cmd) != 0:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(f"Memgraph process exited prematurely with code {process.returncode}")
         time.sleep(0.01)
+    if process is not None and process.poll() is not None:
+        raise RuntimeError(f"Memgraph process exited prematurely with code {process.returncode}")
     time.sleep(delay)
 
 
@@ -83,20 +87,21 @@ def execute_test(memgraph_binary: str, tester_binary: str, filtering_binary: str
 
     # Start the memgraph binary
     memgraph = subprocess.Popen(list(map(str, memgraph_args)))
-    time.sleep(0.1)
-    assert memgraph.poll() is None, "Memgraph process died prematurely!"
-    wait_for_server(BOLT_PORT)
 
-    # Register cleanup function
+    # Register cleanup function immediately after launch
     @atexit.register
     def cleanup():
         if memgraph.poll() is None:
-            pid = memgraph.pid
+            memgraph.terminate()
             try:
-                os.kill(pid, SIGNAL_SIGTERM)
-            except os.OSError:
-                assert False
-            time.sleep(1)
+                memgraph.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                memgraph.kill()
+                memgraph.wait()
+
+    time.sleep(0.1)
+    assert memgraph.poll() is None, "Memgraph process died prematurely!"
+    wait_for_server(BOLT_PORT, memgraph)
 
     # Prepare all users
     def setup_user():

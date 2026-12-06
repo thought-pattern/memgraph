@@ -57,6 +57,14 @@ def replace_header(tmp_path, real_path, year):
     )
     if count != 1:
         return False
+    normalized_updated = updated_content.replace("\r\n", "\n")
+    bsl_header_complete = BSL_HEADER.substitute({"year": year})
+    mel_header_complete = MEL_HEADER.substitute({"year": year})
+    if not (
+        is_header_correct(normalized_updated, bsl_header_complete)
+        or is_header_correct(normalized_updated, mel_header_complete)
+    ):
+        return False
     with open(target_path, "w", encoding="utf-8", newline="") as f:
         f.write(updated_content)
     return True
@@ -72,7 +80,7 @@ def yellow(s):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("file", help="File to check.", nargs="?")
+    parser.add_argument("file", help="File to check.")
     parser.add_argument("real_file", help="Real path to the file.", nargs="?")
     parser.add_argument(
         "--amend-year",

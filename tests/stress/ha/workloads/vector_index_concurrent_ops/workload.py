@@ -340,12 +340,23 @@ def main():
     # Summarize results
     print("\n--- Stress Results ---")
     total_errors = 0
+    ops_by_type = {}
     for worker_type in _WORKER_DISPATCH:
         type_results = [r for r in results if r["type"] == worker_type]
         ops = sum(r["count"] for r in type_results)
         errs = sum(r["errors"] for r in type_results)
         total_errors += errs
+        ops_by_type[worker_type] = ops
         print(f"  {worker_type}: {ops:,} ops, {errs} errors")
+
+    missing_coverage = [
+        worker_type
+        for worker_type, (_, num_workers) in _WORKER_DISPATCH.items()
+        if num_workers > 0 and ops_by_type.get(worker_type, 0) == 0
+    ]
+    coverage_ok = not missing_coverage
+    if not coverage_ok:
+        print(f"  ERROR: No successful operations recorded for worker type(s): {missing_coverage}")
 
     # Phase 3: Verification
     print("\n" + "=" * 60)
@@ -360,7 +371,7 @@ def main():
     monitor.show_replicas()
 
     cluster_ok = monitor.verify_all_ready() and monitor.verify_instances_up()
-    if not idx_ok or not search_ok or not repl_ok or not cluster_ok:
+    if not coverage_ok or not idx_ok or not search_ok or not repl_ok or not cluster_ok:
         print("\nSTRESS TEST FAILED!")
         sys.exit(1)
 

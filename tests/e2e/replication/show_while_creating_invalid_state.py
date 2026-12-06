@@ -16,6 +16,7 @@ import sys
 from common import execute_and_fetch_all, get_data_path, get_logs_path
 import interactive_mg_runner
 from mg_utils import mg_sleep_and_assert, mg_sleep_and_assert_collection
+from neo4j import GraphDatabase
 import pytest
 
 interactive_mg_runner.SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -40,6 +41,20 @@ def cleanup_after_test():
 @pytest.fixture
 def test_name(request):
     return request.node.name
+
+
+def execute_expecting_sync_replication_notification(port: int, query: str, replica_name: str):
+    driver = GraphDatabase.driver(f"bolt://127.0.0.1:{port}", auth=None, encrypted=False)
+    try:
+        with driver.session() as session:
+            summary = session.run(query).consume()
+            notifications = [n for n in (summary.notifications or []) if n.get("code") == "SyncReplicationFailure"]
+            assert len(notifications) == 1, f"Expected one SyncReplicationFailure notification, got {notifications}"
+            notification = notifications[0]
+            assert notification["severity"] == "WARNING"
+            assert f"Failed to replicate to SYNC replica '{replica_name}'" in notification["title"]
+    finally:
+        driver.close()
 
 
 def get_instances_description(test_name: str):
@@ -178,7 +193,7 @@ def test_show_replicas(connection, test_name):
             {"memgraph": {"ts": 0, "behind": 0, "status": "ready"}},
         ),
     ]
-    assert all([x in actual_data for x in expected_data])
+    assert sorted(actual_data, key=lambda x: x[0]) == sorted(expected_data, key=lambda x: x[0])
 
     # 3/
     interactive_mg_runner.kill(instances, "replica_1")
@@ -661,7 +676,7 @@ def test_basic_recovery(recover_data_on_startup, connection, test_name):
 
     def check_roles():
         assert "main" == interactive_mg_runner.MEMGRAPH_INSTANCES["main"].query("SHOW REPLICATION ROLE;")[0][0]
-        for index in range(1, 4):
+        for index in range(1, 5):
             assert (
                 "replica"
                 == interactive_mg_runner.MEMGRAPH_INSTANCES[f"replica_{index}"].query("SHOW REPLICATION ROLE;")[0][0]
@@ -818,7 +833,9 @@ def test_basic_recovery(recover_data_on_startup, connection, test_name):
     # 12/
     # replica_1 is down. The write still commits on the main and on the reachable replicas; the SYNC replica
     # that could not be reached is reported through a notification instead of an error.
-    interactive_mg_runner.MEMGRAPH_INSTANCES["main"].query("CREATE (p1:Number {name:'Magic_again_again', value:44})")
+    execute_expecting_sync_replication_notification(
+        7687, "CREATE (p1:Number {name:'Magic_again_again', value:44})", "replica_1"
+    )
     expected_data = [
         (
             "replica_1",
@@ -1069,7 +1086,7 @@ def test_replication_role_recovery(connection, test_name):
     # 9/
     # The only SYNC replica is down, but the write still commits on the main; the unreachable replica is
     # reported through a notification instead of an error.
-    execute_and_fetch_all(cursor, "CREATE (n:First)")
+    execute_expecting_sync_replication_notification(7687, "CREATE (n:First)", "replica")
     assert len(execute_and_fetch_all(cursor, "MATCH (node) RETURN node;")) == 1
 
     # 10/
@@ -1185,7 +1202,7 @@ def test_basic_recovery_when_replica_is_kill_when_main_is_down(test_name):
 
     def check_roles():
         assert "main" == interactive_mg_runner.MEMGRAPH_INSTANCES["main"].query("SHOW REPLICATION ROLE;")[0][0]
-        for index in range(1, 2):
+        for index in range(1, 3):
             assert (
                 "replica"
                 == interactive_mg_runner.MEMGRAPH_INSTANCES[f"replica_{index}"].query("SHOW REPLICATION ROLE;")[0][0]
@@ -1269,32 +1286,19 @@ def test_async_replication_when_main_is_killed(test_name):
         actual_data = mg_sleep_and_assert_collection(expected_data, retrieve_data)
         assert all([x in actual_data for x in expected_data])
 
-        for index in range(5, 50):
+        kill_index = random.randint(5, 49)
+        main_killed = f"Main was killed at index={kill_index}"
+        for index in range(5, kill_index + 1):
             interactive_mg_runner.MEMGRAPH_INSTANCES["main"].query(f"CREATE (p:Number {{name:{index}}})")
-            if random.randint(0, 100) > 95:
-                main_killed = f"Main was killed at index={index}"
-                print(main_killed)
-                interactive_mg_runner.kill(CONFIGURATION, "main")
-                break
+        print(main_killed)
+        interactive_mg_runner.kill(CONFIGURATION, "main")
 
         # 3/
-        # short explaination:
-        # res_from_async_replica is an arithmetic sequence with:
-        # -first term 0
-        # -common difference 1
-        # So we check its properties. If properties are fullfilled, it means the ASYNC replicas received a correct subset of messages
-        # from main in the correct order.
-        # In other word: res_from_async_replica is as [0, 1, ..., n-1, n] where values are consecutive integers. $
-        # It should have the two properties:
-        # -list is sorted
-        # -the sum of all elements is equal to nOfTerms * (firstTerm + lastTerm) / 2
-
+        # Verify res_from_async_replica is an exact consecutive prefix [0, 1, ..., k] with no gaps or duplicates.
         QUERY_TO_CHECK = "MATCH (n) RETURN COLLECT(n.name);"
         res_from_async_replica = interactive_mg_runner.MEMGRAPH_INSTANCES["async_replica"].query(QUERY_TO_CHECK)[0][0]
-        assert res_from_async_replica == sorted(res_from_async_replica), main_killed
-        total_sum = sum(res_from_async_replica)
-        expected_sum = len(res_from_async_replica) * (res_from_async_replica[0] + res_from_async_replica[-1]) / 2
-        assert total_sum == expected_sum, main_killed
+        assert 1 <= len(res_from_async_replica) <= kill_index + 1, main_killed
+        assert res_from_async_replica == list(range(len(res_from_async_replica))), main_killed
 
 
 def test_sync_replication_when_main_is_killed(test_name):
@@ -1330,20 +1334,19 @@ def test_sync_replication_when_main_is_killed(test_name):
         )
 
         # 2/
-        QUERY_TO_CHECK = "MATCH (n) RETURN COUNT(n.name);"
-        last_result_from_main = interactive_mg_runner.MEMGRAPH_INSTANCES["main"].query(QUERY_TO_CHECK)[0][0]
-        for index in range(50):
+        QUERY_TO_CHECK = "MATCH (n) RETURN n ORDER BY n.name;"
+        kill_index = random.randint(0, 49)
+        main_killed = f"Main was killed at index={kill_index}"
+        for index in range(kill_index + 1):
             interactive_mg_runner.MEMGRAPH_INSTANCES["main"].query(f"CREATE (p:Number {{name:{index}}})")
-            last_result_from_main = interactive_mg_runner.MEMGRAPH_INSTANCES["main"].query(QUERY_TO_CHECK)[0][0]
-            if random.randint(0, 100) > 95:
-                main_killed = f"Main was killed at index={index}"
-                interactive_mg_runner.kill(CONFIGURATION, "main")
-                break
+        last_result_from_main = interactive_mg_runner.MEMGRAPH_INSTANCES["main"].query(QUERY_TO_CHECK)
+        interactive_mg_runner.kill(CONFIGURATION, "main")
 
         # 3/
         # The SYNC replica should have exactly the same data than main.
-        res_from_sync_replica = interactive_mg_runner.MEMGRAPH_INSTANCES["sync_replica"].query(QUERY_TO_CHECK)[0][0]
+        res_from_sync_replica = interactive_mg_runner.MEMGRAPH_INSTANCES["sync_replica"].query(QUERY_TO_CHECK)
         assert last_result_from_main == res_from_sync_replica, main_killed
+        assert [row[0].properties["name"] for row in res_from_sync_replica] == list(range(kill_index + 1)), main_killed
 
 
 def test_attempt_to_write_data_on_main_when_async_replica_is_down():
@@ -1662,7 +1665,7 @@ def test_attempt_to_create_indexes_on_main_when_async_replica_is_down(connection
         res_from_main, lambda: interactive_mg_runner.MEMGRAPH_INSTANCES["async_replica1"].query(QUERY_TO_CHECK)
     )
     mg_sleep_and_assert(
-        res_from_main, lambda: interactive_mg_runner.MEMGRAPH_INSTANCES["async_replica1"].query(QUERY_TO_CHECK)
+        res_from_main, lambda: interactive_mg_runner.MEMGRAPH_INSTANCES["async_replica2"].query(QUERY_TO_CHECK)
     )
 
     # 3/
@@ -2286,11 +2289,13 @@ def test_trigger_on_create_before_and_after_commit_with_offline_sync_replica(con
     execute_and_fetch_all(main_cursor, QUERY_CREATE_NODE)
 
     # 3/
-    QUERY_TO_CHECK = "MATCH (node) return node;"
+    QUERY_TO_CHECK = "MATCH (node) RETURN node ORDER BY node.name;"
+    expected_names = ["Node_created_by_trigger_after", "Node_created_by_trigger_before", "Not_Magic"]
     mg_sleep_and_assert(3, lambda: len(execute_and_fetch_all(main_cursor, QUERY_TO_CHECK)))
-
-    execute_and_fetch_all(sync_replica1_cursor, QUERY_TO_CHECK)
-    execute_and_fetch_all(sync_replica2_cursor, QUERY_TO_CHECK)
+    res_from_main = execute_and_fetch_all(main_cursor, QUERY_TO_CHECK)
+    assert [row[0].properties["name"] for row in res_from_main] == expected_names
+    mg_sleep_and_assert(res_from_main, lambda: execute_and_fetch_all(sync_replica1_cursor, QUERY_TO_CHECK))
+    mg_sleep_and_assert(res_from_main, lambda: execute_and_fetch_all(sync_replica2_cursor, QUERY_TO_CHECK))
 
     # 4/
     execute_and_fetch_all(main_cursor, "MATCH (n) DETACH DELETE n;")
@@ -2330,9 +2335,10 @@ def test_trigger_on_create_before_and_after_commit_with_offline_sync_replica(con
     assert all([x in actual_data for x in expected_data])
     res_from_main = execute_and_fetch_all(main_cursor, QUERY_TO_CHECK)
     assert len(res_from_main) == 3
+    assert [row[0].properties["name"] for row in res_from_main] == expected_names
     sync_replica1_cursor = connection(7688, "sync_replica1").cursor()
-    execute_and_fetch_all(sync_replica1_cursor, QUERY_TO_CHECK)
-    execute_and_fetch_all(sync_replica2_cursor, QUERY_TO_CHECK)
+    mg_sleep_and_assert(res_from_main, lambda: execute_and_fetch_all(sync_replica1_cursor, QUERY_TO_CHECK))
+    mg_sleep_and_assert(res_from_main, lambda: execute_and_fetch_all(sync_replica2_cursor, QUERY_TO_CHECK))
 
 
 def test_triggers_on_create_before_commit_with_offline_sync_replica(connection, test_name):

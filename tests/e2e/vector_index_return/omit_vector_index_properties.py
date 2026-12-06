@@ -26,10 +26,7 @@ def _connect():
 def _run(conn, query):
     cur = conn.cursor()
     cur.execute(query)
-    try:
-        return cur.fetchall()
-    except mgclient.DatabaseError:
-        return []
+    return cur.fetchall()
 
 
 def _set(conn, value):
@@ -60,6 +57,10 @@ def test_omit_vector_index_properties_on_return():
     assert "embedding" in node.properties
     assert node.properties["title"] == "a"
     dump_off = _dump(conn)
+    assert dump_off, "DUMP DATABASE returned no output"
+    assert ":Doc" in dump_off
+    assert "title" in dump_off
+    assert "embedding" in dump_off
 
     _set(conn, "true")
 

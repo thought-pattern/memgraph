@@ -65,12 +65,14 @@ def test_create_on_create(ba_commit, multi_db):
     execute_and_fetch_all(cursor, QUERY_CREATE_EDGE)
 
     created_edges = wait_for_results(cursor, "MATCH (n:CreatedEdge) RETURN n")
+    assert len(created_edges) == 1
+    assert created_edges[0][0].properties["count"] == 1
 
     # check that there is no cross contamination between databases
     if len(databases) == 2:  # multi db mode
         execute_and_fetch_all(cursor, "USE DATABASE memgraph")
-        created_edges = execute_and_fetch_all(cursor, "MATCH (n) RETURN n")
-        assert len(created_edges) == 0
+        default_db_nodes = execute_and_fetch_all(cursor, "MATCH (n) RETURN n")
+        assert len(default_db_nodes) == 0
 
 
 @pytest.mark.parametrize("multi_db", [False, True], indirect=True)

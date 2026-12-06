@@ -1,5 +1,6 @@
 """Utilities for train model."""
 
+from collections.abc import Iterator
 from importlib import import_module
 
 from torch import (
@@ -15,19 +16,20 @@ from torch import (
 from torch_geometric.data import HeteroData
 
 
-def build_seed_first_batches(data: HeteroData, observed_attribute: str, mask_tensor: torch_Tensor, batch_size: int, shuffle: bool) -> list:
-    """Fallback pure-PyTorch HeteroData mini-batcher placing each batch's seed nodes at rows 0..seed_count-1."""
+def build_seed_first_batches(
+    data: HeteroData, observed_attribute: str, mask_tensor: torch_Tensor, batch_size: int, shuffle: bool
+) -> Iterator[HeteroData]:
+    """Fallback pure-PyTorch HeteroData mini-batcher yielding one batch at a time with seed nodes at rows 0..seed_count-1."""
     seed_indices = mask_tensor.nonzero(as_tuple=False).view(-1)
     total_seeds = int(seed_indices.numel())
     if total_seeds == 0:
-        return []
+        return
     if shuffle and total_seeds > 1:
         order = torch_randperm(total_seeds, device=seed_indices.device)
         seed_indices = seed_indices[order]
 
     num_obs = int(data[observed_attribute].x.size(0))
     all_obs = torch_arange(num_obs, device=seed_indices.device)
-    batches = []
 
     for offset in range(0, total_seeds, batch_size):
         chunk = seed_indices[offset : offset + batch_size]
@@ -57,9 +59,7 @@ def build_seed_first_batches(data: HeteroData, observed_attribute: str, mask_ten
             dst_idx = inv_perm[ei[1]] if dst_type == observed_attribute else ei[1]
             batch[etype].edge_index = torch_cat([src_idx.unsqueeze(0), dst_idx.unsqueeze(0)], dim=0)
 
-        batches.append(batch)
-
-    return batches
+        yield batch
 
 
 def train_epoch(

@@ -44,6 +44,8 @@ def parse_args():
 
 def walk_ring(session, start_name, num_nodes):
     """Walk N hops from `start_name` and verify we close the ring."""
+    if num_nodes < 1:
+        return False, f"invalid ring size {num_nodes}"
     result = session.run(
         "MATCH (n:Node {name: $name}) RETURN id(n) AS id",
         name=start_name,
@@ -69,12 +71,16 @@ def walk_ring(session, start_name, num_nodes):
             return False, f"node {current} has out-degree {len(nxt)} (>1)"
         current = nxt[0]["id"]
 
+    if current in visited:
+        return False, f"visited twice at {current} (last hop)"
     nxt = session.run(
         "MATCH (a:Node)-[:FRIEND]->(b:Node) WHERE id(a) = $id RETURN id(b) AS id",
         id=current,
     ).data()
     if not nxt:
         return False, f"terminal node at {current} (last hop)"
+    if len(nxt) > 1:
+        return False, f"node {current} has out-degree {len(nxt)} (>1) (last hop)"
     if nxt[0]["id"] != start_id:
         return False, f"last hop went to {nxt[0]['id']}, expected start {start_id}"
     if len(visited) != num_nodes - 1:

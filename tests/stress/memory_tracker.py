@@ -191,20 +191,18 @@ def run_deleter(repetition_count: int, sleep_sec: float) -> None:
 
 def get_storage_data(session) -> Tuple[float, float]:
     def parse_data(allocated: str) -> float:
-        num = 0
-        if "KiB" in allocated or "MiB" in allocated or "GiB" in allocated or "TiB" in allocated:
-            num = float(allocated[:-3])
-        else:
-            num = float(allocated[-1])
-
-        if "KiB" in allocated:
-            return num / 1024
-        if "MiB" in allocated:
-            return num
-        if "GiB" in allocated:
-            return num * 1024
-        else:
-            return num * 1024 * 1024
+        text = allocated.strip()
+        if text.endswith("KiB"):
+            return float(text[:-3].strip()) / 1024.0
+        if text.endswith("MiB"):
+            return float(text[:-3].strip())
+        if text.endswith("GiB"):
+            return float(text[:-3].strip()) * 1024.0
+        if text.endswith("TiB"):
+            return float(text[:-3].strip()) * 1024.0 * 1024.0
+        if text.endswith("B"):
+            return float(text[:-1].strip()) / (1024.0 * 1024.0)
+        return float(text) / (1024.0 * 1024.0)
 
     def isolate_value(data: List[Dict[str, Any]], key: str) -> Optional[str]:
         for dict in data:
@@ -216,6 +214,8 @@ def get_storage_data(session) -> Tuple[float, float]:
         data = execute_till_success(session, f"SHOW STORAGE INFO")[0]
         res_data = isolate_value(data, "memory_res")
         memory_tracker_data = isolate_value(data, "memory_tracked")
+        if res_data is None or memory_tracker_data is None:
+            raise ValueError(f"Missing storage info fields: memory_tracked={memory_tracker_data!r}, memory_res={res_data!r}")
         log.info(
             f"Worker {Constants.MONITOR_CLEANUP_FUNCTION} logged memory: memory tracker {memory_tracker_data} vs res data {res_data}"
         )
@@ -223,8 +223,8 @@ def get_storage_data(session) -> Tuple[float, float]:
         return parse_data(memory_tracker_data), parse_data(res_data)
 
     except Exception as ex:
-        log.info(f"Get storage info failed with error", ex)
-        raise Exception(f"Worker {Constants.MONITOR_CLEANUP_FUNCTION} can't continue working")
+        log.info("Get storage info failed with error: %s", ex)
+        raise Exception(f"Worker {Constants.MONITOR_CLEANUP_FUNCTION} can't continue working") from ex
 
 
 def run_monitor_cleanup(repetition_count: int, sleep_sec: float) -> None:

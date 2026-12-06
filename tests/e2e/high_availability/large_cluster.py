@@ -23,7 +23,7 @@ from common import (
     show_instances,
 )
 import interactive_mg_runner
-from mg_utils import mg_sleep_and_assert
+from mg_utils import mg_sleep_and_assert, mg_sleep_and_assert_eval_function
 import pytest
 
 interactive_mg_runner.SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -191,14 +191,55 @@ def test_replication_works(test_name, setup_queries):
 
     # Test failover works
     interactive_mg_runner.kill(instances, "instance_1")
-    time.sleep(7)
-    instances = show_instances(leader)
-    found_main = False
-    for instance in instances:
-        if instance[-1] == "main" and instance[0] != "instance_1":
-            found_main = True
+
+    def promoted_mains(rows):
+        return [row for row in rows if row[0] != "instance_1" and row[2] == "" and row[4] == "up" and row[5] == "main"]
+
+    cluster_instances = mg_sleep_and_assert_eval_function(
+        lambda rows: len(promoted_mains(rows)) == 1, partial(show_instances, leader)
+    )
+    new_main_row = promoted_mains(cluster_instances)[0]
+    new_main_port = int(new_main_row[1].split(":")[1])
+
+    # Verify the promoted main serves reads of the pre-failover data
+    new_main_cursor = connect(host="localhost", port=new_main_port).cursor()
+    mg_sleep_and_assert(5000, partial(get_vertex_count, new_main_cursor))
+
+    # In an all-STRICT_SYNC cluster, all replicas must be up for 2PC commits to succeed, so bring
+    # instance_1 back as a replica before verifying post-failover writes and replication.
+    all_strict_sync = setup_queries is get_strict_sync_setup_queries
+    if all_strict_sync:
+        interactive_mg_runner.start(instances, "instance_1")
+        mg_sleep_and_assert_eval_function(
+            lambda rows: any(row[0] == "instance_1" and row[4] == "up" and row[5] == "replica" for row in rows),
+            partial(show_instances, leader),
+        )
+
+    # Verify the promoted main accepts writes and replicates them to every active data instance
+    write_deadline = time.time() + 20
+    while True:
+        try:
+            execute_and_fetch_all(new_main_cursor, "CREATE (:PostFailover {id: 1});")
             break
-    assert found_main, "New main not found"
+        except Exception as exc:
+            retryable = "Write queries currently forbidden on the main instance" in str(exc) or (
+                all_strict_sync and "Failed to replicate to STRICT_SYNC replica" in str(exc)
+            )
+            if not retryable or time.time() > write_deadline:
+                raise
+            time.sleep(0.2)
+
+    active_ports = (
+        range(INSTANCE_BOLT_PORT_START, INSTANCE_BOLT_PORT_START + NUM_INSTANCES)
+        if all_strict_sync
+        else range(INSTANCE_BOLT_PORT_START + 1, INSTANCE_BOLT_PORT_START + NUM_INSTANCES)
+    )
+    for port in active_ports:
+        cursor = connect(host="localhost", port=port).cursor()
+        mg_sleep_and_assert(5001, partial(get_vertex_count, cursor))
+        mg_sleep_and_assert(
+            [(1,)], partial(execute_and_fetch_all, cursor, "MATCH (n:PostFailover {id: 1}) RETURN count(n);")
+        )
 
 
 if __name__ == "__main__":

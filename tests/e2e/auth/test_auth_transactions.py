@@ -366,8 +366,8 @@ def test_show_transactions_masks_both_passwords_of_a_password_change(cursor, sta
     shown = str(execute(watcher, "SHOW TRANSACTIONS"))
     eve.close()
 
-    assert "SET PASSWORD" in shown
-    assert "'****'" in shown
+    assert "SET PASSWORD TO '****' REPLACE '****'" in shown
+    assert "newpw" not in shown
     assert "ter2" not in shown
 
 

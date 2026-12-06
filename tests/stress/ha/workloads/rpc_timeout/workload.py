@@ -79,6 +79,7 @@ HEAVY_WRITE_QUERY = (
 RPC_TIMEOUT_ERROR = "Main reached an RPC timeout"
 RPC_GENERIC_SYNC_ERROR = "Failed to replicate to SYNC replica"
 RPC_GENERIC_STRICT_SYNC_ERROR = "Failed to replicate to STRICT_SYNC replica"
+MAX_ATTEMPTS = 5
 
 
 def run_iptables(rule, description):
@@ -122,52 +123,76 @@ def main():
     print("RPC Timeout Stress Test")
     print("=" * 60)
 
+    rule_installed = False
     try:
-        # Start the heavy write query in a separate process (bypasses Python GIL,
-        # so iptables subprocess can run truly in parallel with the Bolt query).
-        error_queue = multiprocessing.Queue()
-        query_proc = multiprocessing.Process(target=_run_heavy_query, args=(error_queue, MAIN_BOLT_PORT))
-        query_proc.start()
+        max_sleep = 20
+        error_message = None
 
-        # Wait for the query to start executing and enter the replication phase
-        sleep_time = random.randint(1, 20)
-        print(f"Sleeping for {sleep_time}s")
-        time.sleep(sleep_time)
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            # Start the heavy write query in a separate process (bypasses Python GIL,
+            # so iptables subprocess can run truly in parallel with the Bolt query).
+            error_queue = multiprocessing.Queue()
+            query_proc = multiprocessing.Process(target=_run_heavy_query, args=(error_queue, MAIN_BOLT_PORT))
+            query_proc.start()
 
-        # Block outgoing communication from data_2's replication port
-        result = run_iptables(BLOCK_RULE, "BLOCK")
-        if result.returncode != 0:
-            print(f"FATAL: Failed to apply iptables block rule: {result.stderr}")
-            sys.exit(1)
+            # Wait for the query to start executing and enter the replication phase
+            sleep_time = random.randint(1, max_sleep) if max_sleep > 0 else 0
+            print(f"[Attempt {attempt}/{MAX_ATTEMPTS}] Sleeping for {sleep_time}s")
+            if sleep_time > 0:
+                query_proc.join(timeout=sleep_time)
+                if not query_proc.is_alive():
+                    print("Query finished before fault injection; retrying with shorter delay...")
+                    max_sleep = sleep_time // 2
+                    continue
 
-        # Verify the rule is in place
-        verify = subprocess.run(
-            [*_SUDO, _IPTABLES, "-L", "OUTPUT", "-n", "--line-numbers"], capture_output=True, text=True
-        )
-        print(f"[iptables] Current OUTPUT rules:\n{verify.stdout}")
+            # Block outgoing communication from data_2's replication port
+            result = run_iptables(BLOCK_RULE, "BLOCK")
+            if result.returncode != 0:
+                if query_proc.is_alive():
+                    query_proc.terminate()
+                    query_proc.join(timeout=10)
+                print(f"FATAL: Failed to apply iptables block rule: {result.stderr}")
+                sys.exit(1)
+            rule_installed = True
 
-        # Wait for the query to finish (should fail with RPC timeout)
-        # Budget: ~30s query execution + 30s RPC timeout + margin
-        query_proc.join(timeout=180)
-        if query_proc.is_alive():
-            print("FATAL: Query process did not finish within the expected time")
-            query_proc.terminate()
-            query_proc.join(timeout=10)
-            sys.exit(1)
+            # Verify the rule is in place
+            verify = subprocess.run(
+                [*_SUDO, _IPTABLES, "-L", "OUTPUT", "-n", "--line-numbers"], capture_output=True, text=True
+            )
+            print(f"[iptables] Current OUTPUT rules:\n{verify.stdout}")
 
-        # Unblock communication
-        run_iptables(UNBLOCK_RULE, "UNBLOCK")
+            # Wait for the query to finish (should fail with RPC timeout)
+            # Budget: ~30s query execution + 30s RPC timeout + margin
+            query_proc.join(timeout=180)
+            if query_proc.is_alive():
+                print("FATAL: Query process did not finish within the expected time")
+                query_proc.terminate()
+                query_proc.join(timeout=10)
+                sys.exit(1)
 
-        # Check the result
-        if error_queue.empty():
-            print("FATAL: Expected a result from the query process but got nothing")
-            sys.exit(1)
+            # Unblock communication
+            unblock_result = run_iptables(UNBLOCK_RULE, "UNBLOCK")
+            if unblock_result.returncode == 0:
+                rule_installed = False
 
-        error_message = error_queue.get(timeout=5)
+            # Check the result
+            if error_queue.empty():
+                print("FATAL: Expected a result from the query process but got nothing")
+                sys.exit(1)
+
+            error_message = error_queue.get(timeout=5)
+            if error_message is not None:
+                break
+
+            print("Replication managed to finish before network disruption; retrying with shorter delay...")
+            max_sleep = max_sleep // 2
+
         if error_message is None:
-            print("Replication managed to finish before network disruption")
-            print("RPC Timeout Stress Test PASSED")
-            sys.exit(0)
+            print(
+                f"FATAL: Write completed before network disruption on all {MAX_ATTEMPTS} attempts; "
+                "RPC timeout handling was never exercised"
+            )
+            sys.exit(1)
 
         # We currently check for both generic and specific timeout because the generic one will be thrown
         # if socket connect fails or sending data fails while timeout will occur if client waits for too
@@ -184,8 +209,9 @@ def main():
         print("RPC Timeout Stress Test PASSED!")
 
     finally:
-        # Always unblock, even on failure
-        unblock()
+        # Only unblock if this process installed the rule and has not removed it
+        if rule_installed:
+            unblock()
 
 
 if __name__ == "__main__":

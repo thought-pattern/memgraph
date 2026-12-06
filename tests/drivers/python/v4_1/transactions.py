@@ -40,10 +40,20 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=basic_auth("", ""),
             session.write_transaction(f, name, name2)
 
     # Wrong query.
+    with driver.session() as session:
+        session.run("MATCH (a:Person) WHERE a.name IN ['mirko', 'slavko'] DETACH DELETE a").consume()
     try:
         add_person(tx_error, "mirko", "slavko")
-    except ClientError:
-        pass
+    except ClientError as e:
+        msg = str(e).lower()
+        assert "parsing error" in msg or "syntax" in msg, f"Expected syntax error, got: {e}"
+    else:
+        raise AssertionError("Expected ClientError for invalid query!")
+    with driver.session() as session:
+        persisted = session.run(
+            "MATCH (a:Person) WHERE a.name IN ['mirko', 'slavko'] RETURN a.name"
+        ).values()
+        assert persisted == [], f"Rolled-back transaction persisted nodes: {persisted}"
     # Correct query.
     add_person(tx_good, "mirka", "slavka")
 

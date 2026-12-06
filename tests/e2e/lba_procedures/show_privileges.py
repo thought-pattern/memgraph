@@ -176,11 +176,18 @@ def test_show_privileges_multiple_labels_matching_any():
     )
 
     results = execute_and_fetch_all(auth_cursor, "SHOW PRIVILEGES FOR test_user;")
-    privilege_strings = [r[0] for r in results]
 
-    assert "READ ON NODES CONTAINING LABELS :Employee, :Person MATCHING ANY" in privilege_strings
-    assert "UPDATE(SET PROPERTY) ON EDGES OF TYPE :KNOWS" in privilege_strings
-    assert "UPDATE(SET PROPERTY) ON EDGES OF TYPE :MANAGES" in privilege_strings
+    assert (
+        "READ ON NODES CONTAINING LABELS :Employee, :Person MATCHING ANY",
+        "GRANT",
+        "LABEL PERMISSION GRANTED TO USER",
+    ) in results
+    assert ("UPDATE(SET PROPERTY) ON EDGES OF TYPE :KNOWS", "GRANT", "EDGE_TYPE PERMISSION GRANTED TO USER") in results
+    assert (
+        "UPDATE(SET PROPERTY) ON EDGES OF TYPE :MANAGES",
+        "GRANT",
+        "EDGE_TYPE PERMISSION GRANTED TO USER",
+    ) in results
 
     execute_and_fetch_all(auth_cursor, "DROP USER test_user;")
 
@@ -194,9 +201,12 @@ def test_show_privileges_multiple_labels_matching_exactly():
     )
 
     results = execute_and_fetch_all(auth_cursor, "SHOW PRIVILEGES FOR test_user2;")
-    privilege_strings = [r[0] for r in results]
 
-    assert "CREATE ON NODES CONTAINING LABELS :Admin, :SuperUser MATCHING EXACTLY" in privilege_strings
+    assert (
+        "CREATE ON NODES CONTAINING LABELS :Admin, :SuperUser MATCHING EXACTLY",
+        "GRANT",
+        "LABEL PERMISSION GRANTED TO USER",
+    ) in results
 
     execute_and_fetch_all(auth_cursor, "DROP USER test_user2;")
 

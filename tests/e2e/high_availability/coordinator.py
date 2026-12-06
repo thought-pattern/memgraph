@@ -132,12 +132,34 @@ def test_disable_snp_interval(test_name):
 
 def test_enable_show_license_info_queries(test_name):
     cursor = setup_test(test_name=test_name)
-    execute_and_fetch_all(cursor, "SHOW LICENSE INFO")
+    results = execute_and_fetch_all(cursor, "SHOW LICENSE INFO")
+    license_info = dict(results)
+    expected_keys = {
+        "organization_name",
+        "license_key",
+        "is_valid",
+        "license_type",
+        "valid_until",
+        "memory_limit",
+        "status",
+        "memory_limit_policy",
+    }
+    assert set(license_info.keys()) == expected_keys
+    assert isinstance(license_info["is_valid"], bool)
+    assert isinstance(license_info["status"], str) and license_info["status"]
 
 
 def test_enable_show_config_queries(test_name):
     cursor = setup_test(test_name=test_name)
-    execute_and_fetch_all(cursor, "SHOW CONFIG")
+    results = execute_and_fetch_all(cursor, "SHOW CONFIG")
+    assert results
+    config = {row[0]: row[2] for row in results}
+    assert config["coordinator_id"] == "1"
+    assert config["coordinator_hostname"] == "localhost"
+    assert config["log_level"] == "TRACE"
+    assert config["bolt_port"] == str(interactive_mg_runner.effective_port(7690))
+    assert config["coordinator_port"] == str(interactive_mg_runner.effective_port(10111))
+    assert config["management_port"] == str(interactive_mg_runner.effective_port(10121))
 
 
 def test_enable_show_version_queries(test_name):

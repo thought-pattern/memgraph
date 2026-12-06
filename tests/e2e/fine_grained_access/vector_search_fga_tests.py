@@ -76,12 +76,23 @@ def test_vector_search_returns_allowed_label():
 
 
 def test_vector_search_skips_multi_label_node_with_denied_label():
+    admin_res = common.execute_and_fetch_all(
+        admin_cursor(),
+        "CALL vector_search.search('pub_vec', 10, [1.0, 0.0]) YIELD node RETURN id(node), node.title;",
+    )
+    admin_by_title = {title: node_id for node_id, title in admin_res}
+    assert {"Welcome", "Hello", "CrossSrc", "Hybrid"} <= set(admin_by_title)
+
     res = common.execute_and_fetch_all(
         user_cursor(),
-        "CALL vector_search.search('pub_vec', 10, [1.0, 0.0]) YIELD node RETURN node.title AS t;",
+        "CALL vector_search.search('pub_vec', 10, [1.0, 0.0]) YIELD node RETURN id(node), node.title;",
     )
-    titles = {row[0] for row in res}
-    assert "Hybrid" not in titles
+    user_ids = {node_id for node_id, _ in res}
+    user_titles = {title for _, title in res}
+    assert admin_by_title["Hybrid"] not in user_ids
+    assert {admin_by_title["Welcome"], admin_by_title["Hello"], admin_by_title["CrossSrc"]} <= user_ids
+    assert "Hybrid" not in user_titles
+    assert {"Welcome", "Hello", "CrossSrc"} <= user_titles
 
 
 def test_admin_vector_search_returns_results_on_denied_index():

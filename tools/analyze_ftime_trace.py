@@ -62,13 +62,15 @@ def parse_trace_file(path):
         if ev.get("name") != "Source":
             continue
         ph = ev.get("ph")
+        if ph == "X":
+            dur = ev.get("dur", 0)
+            detail = ev.get("args", {}).get("detail", "")
+            if detail and dur > 0:
+                header_times[detail] += dur
+            continue
+
         eid = ev.get("id")  # could be int or string
         if eid is None:
-            # Some versions use "dur" directly
-            if ph == "X" and "dur" in ev:
-                detail = ev.get("args", {}).get("detail", "")
-                if detail:
-                    header_times[detail] += ev["dur"]
             continue
 
         key = (ev.get("tid"), eid)
@@ -83,6 +85,24 @@ def parse_trace_file(path):
                     header_times[detail] += dur
 
     return header_times
+
+
+def extract_tu_duration(events):
+    """Extract per-TU wall time from ExecuteCompiler, falling back to non-aggregate X events."""
+    compiler_dur = 0
+    fallback_dur = 0
+    for ev in events:
+        if ev.get("ph") != "X":
+            continue
+        name = ev.get("name", "")
+        dur = ev.get("dur", 0)
+        if name == "ExecuteCompiler":
+            if dur > compiler_dur:
+                compiler_dur = dur
+        elif not name.startswith("Total "):
+            if dur > fallback_dur:
+                fallback_dur = dur
+    return compiler_dur if compiler_dur > 0 else fallback_dur
 
 
 def main():
@@ -108,18 +128,12 @@ def main():
             global_times[header]["total_us"] += us
             global_times[header]["count"] += 1
 
-        # Extract per-TU wall time from the "ExecuteCompiler" or top-level "X" event
+        # Extract per-TU wall time from the "ExecuteCompiler" or non-aggregate "X" event
         try:
             with open(jf) as f:
                 data = json.load(f)
             events = data if isinstance(data, list) else data.get("traceEvents", [])
-            tu_dur = 0
-            for ev in events:
-                if ev.get("ph") == "X":
-                    dur = ev.get("dur", 0)
-                    if dur > tu_dur:
-                        tu_dur = dur
-            total_wall_us += tu_dur
+            total_wall_us += extract_tu_duration(events)
         except (json.JSONDecodeError, IOError):
             pass
 

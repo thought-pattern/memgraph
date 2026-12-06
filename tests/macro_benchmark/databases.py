@@ -26,11 +26,21 @@ except:
     import jail_faker as jail
 
 
-def wait_for_server(port, delay=0.1):
-    cmd = ["nc", "-z", "-w", "1", "127.0.0.1", port]
-    while subprocess.call(cmd) != 0:
+def wait_for_server(port, delay=0.1, process=None):
+    cmd = ["nc", "-z", "-w", "1", "127.0.0.1", str(port)]
+    while True:
+        if process is not None:
+            status = process.get_status()
+            if status is not None:
+                raise RuntimeError(f"Server process exited before listening on port {port} (exit status {status})")
+        if subprocess.call(cmd) == 0:
+            break
         time.sleep(0.01)
     time.sleep(delay)
+    if process is not None:
+        status = process.get_status()
+        if status is not None:
+            raise RuntimeError(f"Server process exited during startup on port {port} (exit status {status})")
 
 
 class Memgraph:
@@ -72,6 +82,9 @@ class Memgraph:
             database_args += ["--data-directory", self.args.data_directory]
         if self.args.storage_snapshot_on_exit:
             database_args += ["--storage-snapshot-on-exit"]
+        database_args += [
+            "--data-recovery-on-startup={}".format("true" if self.args.data_recovery_on_startup else "false")
+        ]
 
         # SHOW SCHEMA INFO has to enable edge metadata (or edge index); otherwise it is unusable
         database_args += ["--storage-properties-on-edges"]
@@ -83,7 +96,7 @@ class Memgraph:
 
         # start memgraph
         self.database_bin.run(runner_bin, database_args, timeout=600, env=os.environ.copy())
-        wait_for_server(self.args.port)
+        wait_for_server(self.args.port, process=self.database_bin)
 
     def stop(self):
         self.database_bin.send_signal(jail.SIGTERM)
@@ -136,7 +149,7 @@ class Neo:
             shutil.rmtree(self.neo4j_home_path)
             raise Exception("Couldn't run Neo4j!")
 
-        wait_for_server(self.args.http_port, 2.0)
+        wait_for_server(self.args.http_port, 2.0, process=self.database_bin)
 
     def stop(self):
         self.database_bin.send_signal(jail.SIGTERM)

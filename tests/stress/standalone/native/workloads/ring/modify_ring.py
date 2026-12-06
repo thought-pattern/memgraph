@@ -52,11 +52,15 @@ def check_if_ring(links):
         return False  # duplicate source -> not a simple cycle
     start = links[0][0]
     node = start
-    for _ in range(len(links) - 1):
+    visited = set()
+    for _ in range(len(links)):
+        if node in visited:
+            return False
+        visited.add(node)
         node = by_src.get(node)
         if node is None:
             return False
-    return by_src.get(node) == start
+    return node == start and len(visited) == len(by_src)
 
 
 def local_modify(links, dels, makes):

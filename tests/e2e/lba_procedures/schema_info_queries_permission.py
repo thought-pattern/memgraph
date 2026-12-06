@@ -54,16 +54,35 @@ def can_see_edge(schema, edge_type):
     return edge_type in [edge["type"] for edge in schema["edges"]]
 
 
-def can_see_node_index(schema, node_label):
-    return node_label in [label for node_index in schema["node_indexes"] for label in node_index["labels"]]
+def can_see_node_index(schema, node_label, properties=(), index_type="label"):
+    expected_properties = list(properties)
+    return any(
+        node_index.get("type") == index_type
+        and node_index.get("labels") == [node_label]
+        and node_index.get("properties") == expected_properties
+        for node_index in schema["node_indexes"]
+    )
 
 
-def can_see_edge_index(schema, edge_type):
-    return edge_type in [et for edge in schema["edge_indexes"] for et in edge["edge_type"]]
+def can_see_edge_index(schema, edge_type, properties=(), index_type="edge_type"):
+    expected_properties = list(properties)
+    return any(
+        edge_index.get("type") == index_type
+        and edge_index.get("edge_type") == [edge_type]
+        and edge_index.get("properties") == expected_properties
+        for edge_index in schema["edge_indexes"]
+    )
 
 
-def can_see_constraint(schema, node_label):
-    return node_label in [label for constraint in schema["node_constraints"] for label in constraint["labels"]]
+def can_see_constraint(schema, node_label, constraint_type, properties, data_type=None):
+    expected_properties = list(properties)
+    return any(
+        constraint.get("type") == constraint_type
+        and constraint.get("labels") == [node_label]
+        and constraint.get("properties") == expected_properties
+        and (data_type is None or constraint.get("data_type") == data_type)
+        for constraint in schema["node_constraints"]
+    )
 
 
 def test_show_schema_info_with_fine_grained_access_control():
@@ -84,67 +103,52 @@ def test_show_schema_info_with_fine_grained_access_control():
     execute_and_fetch_all(admin, "CREATE CONSTRAINT ON (n:Public) ASSERT EXISTS (n.id);")
     execute_and_fetch_all(admin, "CREATE CONSTRAINT ON (n:Public) ASSERT n.id IS UNIQUE;")
     execute_and_fetch_all(admin, "CREATE CONSTRAINT ON (n:Public) ASSERT n.id IS TYPED INTEGER;")
-    admin_schema = get_schema_for(admin)
 
-    assert can_see_node(admin_schema, "Public")
-    assert can_see_node(admin_schema, "Private")
-    assert can_see_edge(admin_schema, "TYPE")
-    assert can_see_node_index(admin_schema, "Public")
-    assert can_see_node_index(admin_schema, "Private")
-    assert can_see_edge_index(admin_schema, "TYPE")
-    assert can_see_constraint(admin_schema, "Public")
+    expected_public_constraints = (
+        ("Public", "existence", ("id",), None),
+        ("Public", "unique", ("id",), None),
+        ("Public", "data_type", ("id",), "INTEGER"),
+    )
+
+    def assert_visibility(schema, *, public_node, private_node, edge, edge_index, constraints):
+        assert can_see_node(schema, "Public") is public_node
+        assert can_see_node(schema, "Private") is private_node
+        assert can_see_edge(schema, "TYPE") is edge
+
+        assert can_see_node_index(schema, "Public", (), "label") is public_node
+        assert can_see_node_index(schema, "Public", ("id",), "label+properties") is public_node
+        assert can_see_node_index(schema, "Private", (), "label") is private_node
+        assert can_see_node_index(schema, "Private", ("id",), "label+properties") is private_node
+
+        assert can_see_edge_index(schema, "TYPE", (), "edge_type") is edge_index
+        assert can_see_edge_index(schema, "TYPE", ("id",), "edge_type+property") is edge_index
+
+        for label, constraint_type, properties, data_type in expected_public_constraints:
+            assert can_see_constraint(schema, label, constraint_type, properties, data_type) is constraints
+
+    admin_schema = get_schema_for(admin)
+    assert_visibility(admin_schema, public_node=True, private_node=True, edge=True, edge_index=True, constraints=True)
 
     josip_schema = get_schema_for(josip)
-
-    assert can_see_node(josip_schema, "Public")
-    assert can_see_node(josip_schema, "Private")
-    assert can_see_edge(josip_schema, "TYPE")
-    assert can_see_node_index(josip_schema, "Public")
-    assert can_see_node_index(josip_schema, "Private")
-    assert can_see_edge_index(josip_schema, "TYPE")
-    assert can_see_constraint(josip_schema, "Public")
+    assert_visibility(josip_schema, public_node=True, private_node=True, edge=True, edge_index=True, constraints=True)
 
     toni_schema = get_schema_for(toni)
-
-    assert can_see_node(toni_schema, "Public")
-    assert can_see_node(toni_schema, "Private")
-    assert not can_see_edge(toni_schema, "TYPE")
-    assert can_see_node_index(toni_schema, "Public")
-    assert can_see_node_index(toni_schema, "Private")
-    assert not can_see_edge_index(toni_schema, "TYPE")
-    assert can_see_constraint(toni_schema, "Public")
+    assert_visibility(toni_schema, public_node=True, private_node=True, edge=False, edge_index=False, constraints=True)
 
     buda_schema = get_schema_for(buda)
-
-    assert not can_see_node(buda_schema, "Public")
-    assert not can_see_node(buda_schema, "Private")
-    assert not can_see_edge(buda_schema, "TYPE")
-    assert not can_see_node_index(buda_schema, "Public")
-    assert not can_see_node_index(buda_schema, "Private")
-    assert not can_see_edge_index(buda_schema, "TYPE")
-    assert not can_see_constraint(buda_schema, "Public")
+    assert_visibility(
+        buda_schema, public_node=False, private_node=False, edge=False, edge_index=False, constraints=False
+    )
 
     kate_schema = get_schema_for(kate)
-
-    assert can_see_node(kate_schema, "Public")
-    assert not can_see_node(kate_schema, "Private")
-    assert not can_see_edge(kate_schema, "TYPE")
-    assert can_see_node_index(kate_schema, "Public")
-    assert not can_see_node_index(kate_schema, "Private")
-    assert not can_see_edge_index(kate_schema, "TYPE")
-    assert can_see_constraint(kate_schema, "Public")
+    assert_visibility(
+        kate_schema, public_node=True, private_node=False, edge=False, edge_index=False, constraints=True
+    )
 
     matea_schema = get_schema_for(matea)
-
-    assert not can_see_node(matea_schema, "Public")
-    assert not can_see_node(matea_schema, "Private")
-    assert not can_see_edge(matea_schema, "TYPE")
-    assert not can_see_node_index(matea_schema, "Public")
-    assert not can_see_node_index(matea_schema, "Private")
-    assert can_see_edge_index(matea_schema, "TYPE")
-    assert not can_see_constraint(matea_schema, "Public")
-
-    assert True
+    assert_visibility(
+        matea_schema, public_node=False, private_node=False, edge=False, edge_index=True, constraints=False
+    )
 
 
 def test_schema_info_with_matching_any_lbac():

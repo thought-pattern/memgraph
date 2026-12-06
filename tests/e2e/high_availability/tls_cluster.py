@@ -177,9 +177,17 @@ def setup_cluster(test_name, setup_queries):
 
 
 def test_tls_cluster_connected(test_name):
-    inner_instances_description = setup_cluster(test_name, get_sync_cluster())
+    setup_cluster(test_name, get_sync_cluster())
     coord1 = connect(host="localhost", port=7690).cursor()
-    execute_and_fetch_all(coord1, "show instances")
+    expected_instances = [
+        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
+        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
+        ("coordinator_3", "localhost:7692", "localhost:10113", "localhost:10123", "up", "leader"),
+        ("instance_1", "localhost:7687", "", "localhost:10011", "up", "replica"),
+        ("instance_2", "localhost:7688", "", "localhost:10012", "up", "replica"),
+        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "main"),
+    ]
+    mg_sleep_and_assert(expected_instances, partial(show_instances, coord1))
 
 
 SCRIPT_TLS_CERTS = os.path.join(interactive_mg_runner.SCRIPT_DIR, "tls_certs")
@@ -519,6 +527,7 @@ def test_reload_intra_cluster_tls_rollback_on_bad_key(test_name, tmp_path):
     sample_ports = {
         "instance1_mgmt": 10011,
         "instance1_repl": 10001,
+        "instance3_mgmt": 10013,
         "coord1_mgmt": 10121,
         "coord1_raft": 10111,
     }
@@ -527,25 +536,38 @@ def test_reload_intra_cluster_tls_rollback_on_bad_key(test_name, tmp_path):
         for name, port in sample_ports.items()
     }
 
-    # Corrupt instance_1's key file. The cert file is left alone, so the
-    # cluster-server Prepare on instance_1's node will fail mid-build (key
-    # parses fail). Prepare returns std::unexpected; the handler throws
-    # before any kingdom commits.
-    with open(os.path.join(tls_dir, "instance1.key"), "w") as f:
-        f.write("not a PEM key\n")
+    # Stage a *different* candidate cert alongside a corrupt key on instance_1 (replica),
+    # instance_3 (MAIN, driving outbound replication clients), and coordinator_1 (management +
+    # NuRaft listeners and outbound peer client). Replacing the cert guarantees that a partial
+    # reload applying the new cert would change the served serial.
+    candidate_certs = {
+        "instance1": ("instance2.crt", "instance1.crt", "instance1.key", 7687),
+        "instance3": ("instance1.crt", "instance3.crt", "instance3.key", 7689),
+        "coord1": ("coord2.crt", "coord1.crt", "coord1.key", 7690),
+    }
+    candidate_serials = {}
+    for node, (src_cert, dst_cert, dst_key, bolt_port) in candidate_certs.items():
+        shutil.copy(os.path.join(SCRIPT_TLS_CERTS, src_cert), os.path.join(tls_dir, dst_cert))
+        candidate_serials[node] = _read_cert_serial_from_file(os.path.join(tls_dir, dst_cert))
+        with open(os.path.join(tls_dir, dst_key), "w") as f:
+            f.write("not a PEM key\n")
 
-    cursor_instance_1 = connect(host="localhost", port=7687).cursor()
-    raised = False
-    try:
-        execute_and_fetch_all(cursor_instance_1, "RELOAD INTRA_CLUSTER TLS")
-    except Exception as e:
-        raised = True
-        assert (
-            "cluster" in str(e).lower() or "key" in str(e).lower() or "tls" in str(e).lower()
-        ), f"Expected a TLS-related error message, got: {e!r}"
-    assert raised, "RELOAD INTRA_CLUSTER TLS should have failed because the key file is corrupt"
+        cursor = connect(host="localhost", port=bolt_port).cursor()
+        raised = False
+        try:
+            execute_and_fetch_all(cursor, "RELOAD INTRA_CLUSTER TLS")
+        except Exception as e:
+            raised = True
+            assert (
+                "cluster" in str(e).lower() or "key" in str(e).lower() or "tls" in str(e).lower()
+            ), f"Expected a TLS-related error message on {node}, got: {e!r}"
+        assert raised, f"RELOAD INTRA_CLUSTER TLS should have failed on {node} because the key file is corrupt"
 
-    # Every port on instance_1 must STILL serve its original cert — no kingdom committed.
+    assert candidate_serials["instance1"] != baseline["instance1_mgmt"]
+    assert candidate_serials["instance3"] != baseline["instance3_mgmt"]
+    assert candidate_serials["coord1"] != baseline["coord1_mgmt"]
+
+    # Every listener must still serve its original cert (not the staged candidate cert).
     after = {
         name: _probe_cert_serial("127.0.0.1", port, probe_client_cert, probe_client_key, ca_file)
         for name, port in sample_ports.items()
@@ -554,6 +576,29 @@ def test_reload_intra_cluster_tls_rollback_on_bad_key(test_name, tmp_path):
         assert after[name] == baseline_serial, (
             f"{name} ({sample_ports[name]}) changed despite the reload failing. "
             f"Baseline={baseline_serial} after={after[name]} — 2PC rollback is broken."
+        )
+
+    # Verify outbound cluster TLS clients remain healthy after the failed reloads:
+    # coordinator_1 still forwards SHOW INSTANCES over cluster TLS and reports all nodes up,
+    # and instance_3 (MAIN) still replicates new writes over outbound cluster TLS to both replicas.
+    expected_instances = [
+        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
+        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
+        ("coordinator_3", "localhost:7692", "localhost:10113", "localhost:10123", "up", "leader"),
+        ("instance_1", "localhost:7687", "", "localhost:10011", "up", "replica"),
+        ("instance_2", "localhost:7688", "", "localhost:10012", "up", "replica"),
+        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "main"),
+    ]
+    coord1_cursor = connect(host="localhost", port=7690).cursor()
+    mg_sleep_and_assert(expected_instances, partial(show_instances, coord1_cursor))
+
+    main_cursor = connect(host="localhost", port=7689).cursor()
+    execute_and_fetch_all(main_cursor, "CREATE (:RollbackCheck {id: 1})")
+    for replica_port in (7687, 7688):
+        replica_cursor = connect(host="localhost", port=replica_port).cursor()
+        mg_sleep_and_assert(
+            [(1,)],
+            partial(execute_and_fetch_all, replica_cursor, "MATCH (n:RollbackCheck {id: 1}) RETURN count(n)"),
         )
 
 

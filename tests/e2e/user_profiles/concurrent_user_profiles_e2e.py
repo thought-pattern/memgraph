@@ -21,35 +21,27 @@ import pytest
 @pytest.fixture
 def memgraph() -> Memgraph:
     memgraph = Memgraph()
+    initial_profiles = {row["profile"] for row in memgraph.execute_and_fetch("SHOW PROFILES;")}
+    initial_users = {row["user"] for row in memgraph.execute_and_fetch("SHOW USERS;")}
     yield memgraph
 
-    # Cleanup
+    # Cleanup all users and profiles created during the test
     try:
-        memgraph.execute("DROP USER concurrent_user1;")
+        current_users = {row["user"] for row in memgraph.execute_and_fetch("SHOW USERS;")}
+        for user in current_users - initial_users:
+            try:
+                memgraph.execute(f"DROP USER {user};")
+            except Exception:
+                pass
     except Exception:
         pass
     try:
-        memgraph.execute("DROP USER concurrent_user2;")
-    except Exception:
-        pass
-    try:
-        memgraph.execute("DROP USER concurrent_user3;")
-    except Exception:
-        pass
-    try:
-        memgraph.execute("DROP USER resource_user;")
-    except Exception:
-        pass
-    try:
-        memgraph.execute("DROP PROFILE concurrent_profile;")
-    except Exception:
-        pass
-    try:
-        memgraph.execute("DROP PROFILE resource_profile;")
-    except Exception:
-        pass
-    try:
-        memgraph.execute("DROP PROFILE stress_profile;")
+        current_profiles = {row["profile"] for row in memgraph.execute_and_fetch("SHOW PROFILES;")}
+        for profile in current_profiles - initial_profiles:
+            try:
+                memgraph.execute(f"DROP PROFILE {profile};")
+            except Exception:
+                pass
     except Exception:
         pass
 
@@ -154,130 +146,182 @@ def test_concurrent_profile_assignments(memgraph):
 def test_memory_exhaustion_scenario(memgraph):
     """Test memory exhaustion scenario with profile limits."""
 
-    # Create profile with memory limit
+    # Create profile with memory limit and user
     memgraph.execute("CREATE PROFILE resource_profile LIMIT transactions_memory 1KB;")
     memgraph.execute("CREATE USER resource_user;")
-    memgraph.execute("SET PROFILE FOR resource_user TO resource_profile;")
+    memgraph.execute("GRANT MATCH, CREATE, DELETE TO resource_user;")
 
-    # Connect as the limited user
+    payload_query = f"UNWIND RANGE(1, 500) AS i CREATE (n:MemoryTest {{i: i, data: '{'x' * 200}'}});"
     user_memgraph = Memgraph(username="resource_user", password="")
 
-    # Try to execute queries that might exceed memory limits
-    memory_exhaustion_detected = False
-
     try:
-        # Try to create a large dataset
-        user_memgraph.execute("CREATE (n:Test {data: 'x' * 1000});")
+        # Control: the same query succeeds for the user without a memory-limited profile
+        user_memgraph.execute(payload_query)
+        count_rows = list(user_memgraph.execute_and_fetch("MATCH (n:MemoryTest) RETURN count(n) AS cnt;"))
+        assert count_rows[0]["cnt"] == 500
+        memgraph.execute("MATCH (n:MemoryTest) DETACH DELETE n;")
 
-        # Try to query with large result set
-        for i in range(100):
-            user_memgraph.execute(f"CREATE (n:Test{i} {{data: 'x' * 100}});")
-
-        # Try to execute a query that might exceed memory
-        result = list(user_memgraph.execute_and_fetch("MATCH (n) RETURN n LIMIT 1000;"))
-
-    except Exception as e:
-        # Memory exhaustion is expected
-        memory_exhaustion_detected = True
-
-    # Memory exhaustion should be detected due to profile limits
-    assert memory_exhaustion_detected, "Memory exhaustion should be detected with strict profile limits"
+        # Apply strict memory profile and assert memory-limit enforcement
+        memgraph.execute("SET PROFILE FOR resource_user TO resource_profile;")
+        with pytest.raises(Exception) as exc_info:
+            user_memgraph.execute(payload_query)
+        assert (
+            "user memory limit exceeded" in str(exc_info.value).lower()
+        ), f"Expected user memory limit error, got: {exc_info.value}"
+    finally:
+        conn = getattr(user_memgraph, "_cached_connection", None)
+        if conn is not None:
+            conn.close()
+        try:
+            memgraph.execute("MATCH (n:MemoryTest) DETACH DELETE n;")
+        except Exception:
+            pass
 
 
 def test_profile_update_during_resource_usage(memgraph):
     """Test profile updates while resources are being used."""
 
-    # Create profile with low limits
-    memgraph.execute("CREATE PROFILE stress_profile LIMIT sessions 1, transactions_memory 1KB;")
+    # Create profile with limits sufficient for lightweight background writes
+    memgraph.execute("CREATE PROFILE stress_profile LIMIT sessions 1, transactions_memory 1MB;")
     memgraph.execute("CREATE USER resource_user;")
+    memgraph.execute("GRANT MATCH, CREATE, DELETE TO resource_user;")
     memgraph.execute("SET PROFILE FOR resource_user TO stress_profile;")
 
     # Start a background thread that continuously uses resources
     resource_usage_active = threading.Event()
+    mutation_done = threading.Event()
+    post_mutation_query_done = threading.Event()
     resource_usage_complete = threading.Event()
+    worker_errors = []
+    queries_executed = 0
 
     def continuous_resource_usage():
         """Continuously use resources in the background."""
+        nonlocal queries_executed
+        user_memgraph = Memgraph(username="resource_user", password="")
         try:
-            user_memgraph = Memgraph(username="resource_user", password="")
+            user_memgraph.execute("CREATE (n:BackgroundTest {data: 'background'});")
+            queries_executed += 1
             resource_usage_active.set()
 
-            # Keep using resources for a short time
-            start_time = time.time()
-            while time.time() - start_time < 2.0 and not resource_usage_complete.is_set():
-                try:
-                    user_memgraph.execute("CREATE (n:BackgroundTest {data: 'background'});")
-                    time.sleep(0.1)
-                except Exception:
-                    break
-
-        except Exception:
-            pass
+            while not resource_usage_complete.is_set():
+                user_memgraph.execute("CREATE (n:BackgroundTest {data: 'background'});")
+                queries_executed += 1
+                if mutation_done.is_set():
+                    post_mutation_query_done.set()
+                time.sleep(0.05)
+        except Exception as exc:
+            worker_errors.append(exc)
+        finally:
+            resource_usage_active.set()
+            post_mutation_query_done.set()
+            conn = getattr(user_memgraph, "_cached_connection", None)
+            if conn is not None:
+                conn.close()
 
     # Start background resource usage
     resource_thread = threading.Thread(target=continuous_resource_usage)
     resource_thread.start()
 
-    # Wait for resource usage to start
-    resource_usage_active.wait(timeout=5.0)
+    try:
+        # Wait for an observed active database operation before updating the profile
+        assert resource_usage_active.wait(timeout=10.0), "Background worker did not execute initial query"
+        assert not worker_errors, f"Background worker failed before profile update: {worker_errors[0]}"
+        usage_rows = {row["resource"]: row["usage"] for row in memgraph.execute_and_fetch("SHOW RESOURCE USAGE FOR resource_user;")}
+        assert usage_rows["sessions"] >= 1, f"Expected active session for resource_user, got: {usage_rows}"
 
-    # Update profile to increase limits
-    memgraph.execute("UPDATE PROFILE stress_profile LIMIT sessions 5, transactions_memory 10KB;")
+        # Update profile to increase limits while worker is active
+        memgraph.execute("UPDATE PROFILE stress_profile LIMIT sessions 5, transactions_memory 10MB;")
+        mutation_done.set()
 
-    # Signal resource usage to stop
-    resource_usage_complete.set()
-    resource_thread.join(timeout=5.0)
+        assert post_mutation_query_done.wait(timeout=10.0), "Background worker did not continue after profile update"
+    finally:
+        resource_usage_complete.set()
+        resource_thread.join(timeout=10.0)
+        try:
+            memgraph.execute("MATCH (n:BackgroundTest) DETACH DELETE n;")
+        except Exception:
+            pass
+
+    assert not resource_thread.is_alive(), "Background worker thread did not exit cleanly"
+    assert not worker_errors, f"Background worker failed during profile update: {worker_errors[0]}"
+    assert queries_executed >= 2, f"Expected concurrent background queries, executed {queries_executed}"
 
     # Verify profile was updated
     profile_info = list(memgraph.execute_and_fetch("SHOW PROFILE stress_profile;"))
     limits = {row["limit"]: row["value"] for row in profile_info}
     assert limits["sessions"] == 5, "Session limit should be updated"
-    assert limits["transactions_memory"] == "10KB", "Memory limit should be updated"
+    assert limits["transactions_memory"] == "10MB", "Memory limit should be updated"
 
 
 def test_profile_deletion_during_active_usage(memgraph):
     """Test profile deletion while resources are actively being used."""
 
     # Create profile and user
-    memgraph.execute("CREATE PROFILE stress_profile LIMIT sessions 2, transactions_memory 1KB;")
+    memgraph.execute("CREATE PROFILE stress_profile LIMIT sessions 2, transactions_memory 1MB;")
     memgraph.execute("CREATE USER resource_user;")
+    memgraph.execute("GRANT MATCH, CREATE, DELETE TO resource_user;")
     memgraph.execute("SET PROFILE FOR resource_user TO stress_profile;")
 
     # Start background resource usage
     resource_usage_active = threading.Event()
+    mutation_done = threading.Event()
+    post_mutation_query_done = threading.Event()
     resource_usage_complete = threading.Event()
+    worker_errors = []
+    queries_executed = 0
 
     def continuous_resource_usage():
         """Continuously use resources in the background."""
+        nonlocal queries_executed
+        user_memgraph = Memgraph(username="resource_user", password="")
         try:
-            user_memgraph = Memgraph(username="resource_user", password="")
+            user_memgraph.execute("CREATE (n:DeleteTest {data: 'delete'});")
+            queries_executed += 1
             resource_usage_active.set()
 
-            # Keep using resources
-            start_time = time.time()
-            while time.time() - start_time < 3.0 and not resource_usage_complete.is_set():
-                try:
-                    user_memgraph.execute("CREATE (n:DeleteTest {data: 'delete'});")
-                    time.sleep(0.1)
-                except Exception:
-                    break
-
-        except Exception:
-            pass
+            while not resource_usage_complete.is_set():
+                user_memgraph.execute("CREATE (n:DeleteTest {data: 'delete'});")
+                queries_executed += 1
+                if mutation_done.is_set():
+                    post_mutation_query_done.set()
+                time.sleep(0.05)
+        except Exception as exc:
+            worker_errors.append(exc)
+        finally:
+            resource_usage_active.set()
+            post_mutation_query_done.set()
+            conn = getattr(user_memgraph, "_cached_connection", None)
+            if conn is not None:
+                conn.close()
 
     # Start background resource usage
     resource_thread = threading.Thread(target=continuous_resource_usage)
     resource_thread.start()
 
-    # Wait for resource usage to start
-    resource_usage_active.wait(timeout=5.0)
+    try:
+        # Wait for an observed active database operation before deleting the profile
+        assert resource_usage_active.wait(timeout=10.0), "Background worker did not execute initial query"
+        assert not worker_errors, f"Background worker failed before profile deletion: {worker_errors[0]}"
+        usage_rows = {row["resource"]: row["usage"] for row in memgraph.execute_and_fetch("SHOW RESOURCE USAGE FOR resource_user;")}
+        assert usage_rows["sessions"] >= 1, f"Expected active session for resource_user, got: {usage_rows}"
 
-    # Delete the profile while resources are being used
-    memgraph.execute("DROP PROFILE stress_profile;")
+        # Delete the profile while resources are being used
+        memgraph.execute("DROP PROFILE stress_profile;")
+        mutation_done.set()
 
-    # Signal resource usage to stop
-    resource_usage_complete.set()
-    resource_thread.join(timeout=5.0)
+        assert post_mutation_query_done.wait(timeout=10.0), "Background worker did not continue after profile deletion"
+    finally:
+        resource_usage_complete.set()
+        resource_thread.join(timeout=10.0)
+        try:
+            memgraph.execute("MATCH (n:DeleteTest) DETACH DELETE n;")
+        except Exception:
+            pass
+
+    assert not resource_thread.is_alive(), "Background worker thread did not exit cleanly"
+    assert not worker_errors, f"Background worker failed during profile deletion: {worker_errors[0]}"
+    assert queries_executed >= 2, f"Expected concurrent background queries, executed {queries_executed}"
 
     # Verify profile was deleted
     with pytest.raises(Exception):

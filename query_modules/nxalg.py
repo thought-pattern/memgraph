@@ -807,9 +807,9 @@ def triadic_census(ctx: mgp.ProcCtx) -> mgp.Record(triad=str, count=int):
 @mgp.read_proc
 def voronoi_cells(
     ctx: mgp.ProcCtx, center_nodes: mgp.List[mgp.Vertex], weight: str = "weight"
-) -> mgp.Record(center=mgp.Vertex, cell=mgp.List[mgp.Vertex]):
+) -> mgp.Record(center=mgp.Nullable[mgp.Vertex], cell=mgp.List[mgp.Vertex]):
     return [
-        mgp.Record(center=c1, cell=list(c2))
+        mgp.Record(center=None if isinstance(c1, str) and c1 == "unreachable" else c1, cell=list(c2))
         for c1, c2 in nx.voronoi_cells(MemgraphMultiDiGraph(ctx=ctx), center_nodes, weight=weight).items()
     ]
 

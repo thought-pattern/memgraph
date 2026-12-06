@@ -462,13 +462,18 @@ class PokecTraversals(Workload):
         match self._vendor:
             case GraphVendors.POSTGRESQL:
                 query = """
-                    SELECT f5.user_id
+                    SELECT f4.user_id
                     FROM friendships f1
                     JOIN friendships f2 ON f1.friend_id = f2.user_id
                     JOIN friendships f3 ON f2.friend_id = f3.user_id
-                    JOIN friendships f4 ON f3.friend_id = f4.user_id
-                    JOIN friendships f5 ON f4.friend_id = f5.user_id
+                    JOIN friendships f4 ON f3.friend_id = f4.friend_id
                     WHERE f1.user_id = %(id)s
+                    AND NOT (f2.user_id = f1.user_id AND f2.friend_id = f1.friend_id)
+                    AND NOT (f3.user_id = f1.user_id AND f3.friend_id = f1.friend_id)
+                    AND NOT (f3.user_id = f2.user_id AND f3.friend_id = f2.friend_id)
+                    AND NOT (f4.user_id = f1.user_id AND f4.friend_id = f1.friend_id)
+                    AND NOT (f4.user_id = f2.user_id AND f4.friend_id = f2.friend_id)
+                    AND f4.user_id <> f3.user_id
                     LIMIT 1
                 """
                 params = {"id": vertex_id}

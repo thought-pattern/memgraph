@@ -932,7 +932,7 @@ class Path:
 
     def __deepcopy__(self, memo):
         try:
-            return Path(memo[id(self._path)])
+            return memo[id(self._path)]
         except KeyError:
             pass
         # This is the same as the shallow copy, as the underlying C API should
@@ -940,7 +940,7 @@ class Path:
         # copy _mgp.Edge and _mgp.Vertex types as they are actually references
         # to graph elements and not proper values.
         path = self.__copy__()
-        memo[id(self._path)] = path._path
+        memo[id(self._path)] = path
         return path
 
     def is_valid(self) -> bool:
@@ -1805,11 +1805,24 @@ def raise_if_does_not_meet_requirements(func: typing.Callable[..., Record]):
         raise NotImplementedError("Generator functions are not supported")
 
 
+def _validate_positional_params(func: typing.Callable, params: typing.Tuple[inspect.Parameter, ...]):
+    positional_kinds = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    for param in params:
+        if param.kind not in positional_kinds:
+            func_name = getattr(func, "__name__", repr(func))
+            raise TypeError(
+                "Unsupported parameter kind '{}' for parameter '{}' in '{}'".format(
+                    param.kind.description, param.name, func_name
+                )
+            )
+
+
 def _register_proc(func: typing.Callable[..., Record], is_write: bool):
     raise_if_does_not_meet_requirements(func)
     register_func = _mgp.Module.add_write_procedure if is_write else _mgp.Module.add_read_procedure
     sig = inspect.signature(func)
     params = tuple(sig.parameters.values())
+    _validate_positional_params(func, params)
     if params and params[0].annotation is ProcCtx:
 
         @wraps(func)
@@ -1945,14 +1958,15 @@ def _register_batch_proc(
 ):
     raise_if_does_not_meet_requirements(func)
     raise_if_does_not_meet_requirements(initializer)
-    if not callable(cleanup):
-        raise TypeError("Expected a callable object, got an instance of '{}'".format(type(cleanup)))
+    raise_if_does_not_meet_requirements(cleanup)
     register_func = _mgp.Module.add_batch_write_procedure if is_write else _mgp.Module.add_batch_read_procedure
     func_sig = inspect.signature(func)
     func_params = tuple(func_sig.parameters.values())
+    _validate_positional_params(func, func_params)
 
     initializer_sig = inspect.signature(initializer)
     initializer_params = tuple(initializer_sig.parameters.values())
+    _validate_positional_params(initializer, initializer_params)
 
     if len(func_params) != len(initializer_params):
         raise TypeError("Number of params must be same")
@@ -2296,6 +2310,7 @@ def function(func: typing.Callable):
     register_func = _mgp.Module.add_function
     sig = inspect.signature(func)
     params = tuple(sig.parameters.values())
+    _validate_positional_params(func, params)
     if params and params[0].annotation is FuncCtx:
 
         @wraps(func)

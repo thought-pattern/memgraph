@@ -44,8 +44,8 @@ def drop_database_with_retry(
             cursor.execute(f"DROP DATABASE {db_name};")
             cursor.fetchall()
             return
-        except mgclient.DatabaseError:
-            if time.time() - start_time > max_duration:
+        except mgclient.DatabaseError as e:
+            if "currently being used" not in str(e) or time.time() - start_time > max_duration:
                 raise
             time.sleep(time_between_attempt)
 

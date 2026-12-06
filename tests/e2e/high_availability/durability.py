@@ -358,9 +358,14 @@ def test_branching_point_snapshot_recovery(test_name):
     mg_sleep_and_assert(data, partial(show_instances, coord_cursor_3))
 
     # 6.
+    expected_vertices = [(["Common"], i) for i in range(1, 6)]
+
+    def get_vertices(cursor):
+        return sorted(execute_and_fetch_all(cursor, "MATCH (n) RETURN labels(n), n.id"))
+
     instance1_cursor = connect(host="localhost", port=7687).cursor()
-    mg_sleep_and_assert(5, partial(get_vertex_count, instance1_cursor))
-    mg_sleep_and_assert(5, partial(get_vertex_count, instance2_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices, instance1_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices, instance2_cursor))
 
     assert count_files(snapshot_dir_instance_1) == 1
     instance1_wal_entries = list_directory_contents(wal_dir_instance_1)
@@ -446,8 +451,14 @@ def test_branching_point_wal_files_recovery(test_name, enable_backup_dir):
         ("instance_2", "localhost:7688", "", "localhost:10012", "up", "main"),
     ]
     mg_sleep_and_assert(data, partial(show_instances, coord_cursor_3))
+    expected_vertices = [(["Common"], list(range(1, 129)))]
+
+    def get_vertices(cursor):
+        return sorted(execute_and_fetch_all(cursor, "MATCH (n) RETURN labels(n), n.prop"))
+
     instance1_cursor = connect(host="localhost", port=7687).cursor()
-    mg_sleep_and_assert(1, partial(get_vertex_count, instance1_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices, instance1_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices, instance2_cursor))
 
     mg_sleep_and_assert(1, partial(count_files, wal_dir_instance_1))
 

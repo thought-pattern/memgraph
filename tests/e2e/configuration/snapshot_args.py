@@ -20,4 +20,5 @@ def test_cron_preferred():
     cursor.execute("SHOW DATABASE SETTING 'storage.snapshot.interval'")
     config = cursor.fetchall()
 
-    assert config == "100"
+    assert len(config) == 1
+    assert config[0] == ("100",)

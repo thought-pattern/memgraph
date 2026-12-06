@@ -77,13 +77,27 @@ def instance_description(test_name, parallel):
     }
 
 
-def log_contains(test_name, *fragments):
+def log_files(test_name):
     # The log is a daily file, so its name carries the date: main.log is written as main_<date>.log.
     stem = os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "logs", get_logs_path(FILE, test_name), "main")
-    for path in glob.glob(f"{glob.escape(stem)}*.log"):
-        with open(path) as f:
-            if any(all(fragment in line for fragment in fragments) for line in f):
-                return True
+    return glob.glob(f"{glob.escape(stem)}*.log")
+
+
+def log_offsets(test_name):
+    return {path: os.path.getsize(path) for path in log_files(test_name)}
+
+
+def log_contains(test_name, *fragments, offsets=None):
+    offsets = offsets or {}
+    for path in log_files(test_name):
+        with open(path, "rb") as f:
+            offset = offsets.get(path, 0)
+            if offset > 0:
+                f.seek(offset)
+            for raw_line in f:
+                line = raw_line.decode("utf-8", errors="replace")
+                if all(fragment in line for fragment in fragments):
+                    return True
     return False
 
 
@@ -126,6 +140,7 @@ def test_create_snapshot_on_full_disk_fails_cleanly(test_name, parallel, failing
     files_before = durability_files(data_directory)
 
     # Trigger failure of system calls
+    offsets_before = log_offsets(test_name)
     open(trigger, "w").close()
     try:
         with pytest.raises(Exception, match="Not enough disk space to write the snapshot"):
@@ -135,7 +150,13 @@ def test_create_snapshot_on_full_disk_fails_cleanly(test_name, parallel, failing
 
     files_after = durability_files(data_directory)
     assert set(files_after) == set(files_before), f"before: {files_before}, after: {files_after}"
-    assert log_contains(test_name, f"While trying to {failed_operation}", "/snapshots/", "No space left on device")
+    assert log_contains(
+        test_name,
+        f"While trying to {failed_operation}",
+        "/snapshots/",
+        "No space left on device",
+        offsets=offsets_before,
+    )
 
     # The instance is still up and creates snapshots once there is space again.
     assert execute_and_fetch_all(cursor, "MATCH (n) RETURN count(n)")[0][0] == 20000

@@ -154,14 +154,14 @@ _LIGHT_WRITER_CAP = 400
 # have grown.
 _HOG_QUERY = "WITH range(1, 8000000) AS r RETURN size(r)"
 
-# Additional substrings tolerated by the PROFILE-CHANGER thread (profile/limit
-# races that are not bugs).
+# Additional substrings tolerated by the PROFILE-CHANGER thread (specific
+# profile race/cleanup errors that are not bugs; memory/limit/transient errors
+# are already covered by is_transient).
 _PROFILE_EXTRA_TOLERATIONS = (
-    "profile",
-    "does not exist",
-    "memory",
     "already exists",
-    "limit",
+    "not found",
+    "does not exist",
+    "no tenant profile attached",
 )
 
 # Light-writer inter-batch sleep range (seconds).  Wide enough that a churn
@@ -229,7 +229,24 @@ def _grower_worker(
 
     try:
         while not stop_flag[0]:
-            past_cap = local_committed >= _GROWER_CAP
+            if local_committed >= _GROWER_CAP:
+                # Cap reached: keep the ballast tenant HOT without committing
+                # uncounted nodes or exceeding the memory bound.
+                try:
+                    with drv.session() as sess:
+                        run_query(sess, f"USE DATABASE {tenant_name}")
+                        run_query(sess, "RETURN 1 AS keepalive")
+                except (ClientError, TransientError) as exc:
+                    if not is_transient(exc):
+                        error_collector.record(f"grower:{tenant_name}", exc)
+                except ServiceUnavailable:
+                    raise
+                except Exception as exc:
+                    if not is_transient(exc):
+                        error_collector.record(f"grower:{tenant_name}", exc)
+                time.sleep(RETRY_SLEEP)
+                continue
+
             seq = local_committed
             payload = f"{seq:020d}{base_payload}"[: payload_bytes + 20]
 
@@ -272,7 +289,7 @@ def _grower_worker(
                     error_collector.record(f"grower:{tenant_name}", exc)
                     break
 
-            if committed and not past_cap:
+            if committed:
                 local_committed += 1
             # No sleep: ballast growers run at full speed to stay HOT and
             # maintain memory pressure.
@@ -318,8 +335,11 @@ def _light_writer_worker(
 
     try:
         while not stop_flag[0]:
-            tenant = rng.choice(churn_tenants)
-            past_cap = local_counts[tenant] >= _LIGHT_WRITER_CAP
+            uncapped = [t for t in churn_tenants if local_counts[t] < _LIGHT_WRITER_CAP]
+            if not uncapped:
+                time.sleep(rng.uniform(_LIGHT_WRITER_SLEEP_LO, _LIGHT_WRITER_SLEEP_HI))
+                continue
+            tenant = rng.choice(uncapped)
             seq = local_counts[tenant]
             # Small payload for churn tenants — just enough to be a real write.
             payload = f"churn-{seq:010d}-{'Y' * 64}"
@@ -362,7 +382,7 @@ def _light_writer_worker(
                 else:
                     error_collector.record(f"light_writer:{tenant}", exc)
 
-            if committed and not past_cap:
+            if committed:
                 local_counts[tenant] += 1
 
             # Wide idle gap — churn tenant must be idle long enough for a
@@ -504,6 +524,8 @@ def _profile_changer_worker(
     password: str,
     churn_tenants: list[str],
     stop_flag: list[bool],
+    profile_ops_counter: list[int],
+    profile_lock: threading.Lock,
     error_collector: ErrorCollector,
     rng_seed: int,
 ) -> None:
@@ -512,18 +534,22 @@ def _profile_changer_worker(
     tenants to stress the scenario where a tenant's resource limit changes
     while it is COLD and is then resumed under the new limit.
 
-    Tolerated errors: any exception whose text matches a v2 marker OR contains
-    "profile", "does not exist", "memory", "already exists", or "limit".
+    Tolerated errors: any exception whose text matches a v2 marker OR a specific
+    non-bug profile race/cleanup error in _PROFILE_EXTRA_TOLERATIONS.
     Anything else is recorded as an unexpected error.
+
+    Each successful SET / ALTER / REMOVE profile change increments
+    profile_ops_counter[0].
     """
     rng = random.Random(rng_seed)
     drv = make_driver(endpoint, username, password)
     profile_seq = 0
+    local_ops = 0
 
     def _is_profile_tolerated(exc: Exception) -> bool:
-        msg = str(exc).lower()
         if is_transient(exc):
             return True
+        msg = str(exc).lower()
         return any(t in msg for t in _PROFILE_EXTRA_TOLERATIONS)
 
     try:
@@ -553,6 +579,9 @@ def _profile_changer_worker(
                         sess,
                         f"SET TENANT PROFILE ON DATABASE {tenant} TO {profile_name}",
                     )
+                with profile_lock:
+                    profile_ops_counter[0] += 1
+                local_ops += 1
             except Exception as exc:
                 if not _is_profile_tolerated(exc):
                     error_collector.record(f"profile_changer:set:{tenant}:{profile_name}", exc)
@@ -567,6 +596,9 @@ def _profile_changer_worker(
                             sess,
                             f"ALTER TENANT PROFILE {profile_name} SET memory_limit {new_limit_mb} MB",
                         )
+                    with profile_lock:
+                        profile_ops_counter[0] += 1
+                    local_ops += 1
                 except Exception as exc:
                     if not _is_profile_tolerated(exc):
                         error_collector.record(f"profile_changer:alter:{profile_name}", exc)
@@ -575,6 +607,9 @@ def _profile_changer_worker(
             try:
                 with drv.session() as sess:
                     run_query(sess, f"REMOVE TENANT PROFILE FROM DATABASE {tenant}")
+                with profile_lock:
+                    profile_ops_counter[0] += 1
+                local_ops += 1
             except Exception as exc:
                 if not _is_profile_tolerated(exc):
                     error_collector.record(f"profile_changer:remove:{tenant}", exc)
@@ -582,7 +617,7 @@ def _profile_changer_worker(
             time.sleep(rng.uniform(0.05, 0.3))
     finally:
         drv.close()
-    print(f"  [profile_changer] cycled {profile_seq} profiles", flush=True)
+    print(f"  [profile_changer] completed {local_ops} profile changes across {profile_seq} cycles", flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -711,6 +746,8 @@ def main() -> None:
     oom_lock = threading.Lock()
     resume_failed_safe_counter: list[int] = [0]
     resume_lock = threading.Lock()
+    profile_ops_counter: list[int] = [0]
+    profile_lock = threading.Lock()
     error_collector = ErrorCollector()
 
     base_seed = int(time.time())
@@ -799,6 +836,8 @@ def main() -> None:
             password,
             churn_tenants,
             stop_flag,
+            profile_ops_counter,
+            profile_lock,
             error_collector,
             base_seed + len(ballast_tenants) + 3,
         )
@@ -936,6 +975,7 @@ def main() -> None:
     print("\n==> Phase 7: non-vacuity check", flush=True)
     oom_observed = oom_counter[0]
     resume_failed_safe = resume_failed_safe_counter[0]
+    profile_ops_ok = profile_ops_counter[0]
 
     print(f"    oom_observed        : {oom_observed}", flush=True)
     print(f"    suspends_ok         : {suspends_ok}", flush=True)
@@ -945,6 +985,7 @@ def main() -> None:
         flush=True,
     )
     print(f"    resume_failed_safe  : {resume_failed_safe}", flush=True)
+    print(f"    profile_ops_ok      : {profile_ops_ok}", flush=True)
     print(f"    total_committed     : {total_expected} nodes", flush=True)
 
     if resume_failed_safe == 0:
@@ -966,6 +1007,11 @@ def main() -> None:
             "(With the ballast/churn split this should be reliable; "
             "if it still flaps, check that --num-tenants >= 2.)"
         )
+    if profile_ops_ok == 0:
+        vacuity_failures.append(
+            "profile_ops_ok=0: the profile-changer never succeeded in applying, altering, or removing a "
+            "tenant profile. Check tenant profile support and unexpected profile errors."
+        )
     # resumes_ok is intentionally NOT a hard gate — see docstring above.
 
     if vacuity_failures:
@@ -973,7 +1019,7 @@ def main() -> None:
             print(f"  FAIL: {msg}", file=sys.stderr, flush=True)
         sys.exit("FAIL: non-vacuity check failed — churn window did not exercise required conditions.")
 
-    print("  non-vacuity: OK (OOM fired, SUSPEND fired)", flush=True)
+    print("  non-vacuity: OK (OOM fired, SUSPEND fired, profile changes succeeded)", flush=True)
 
     # -----------------------------------------------------------------------
     # Final verdict.

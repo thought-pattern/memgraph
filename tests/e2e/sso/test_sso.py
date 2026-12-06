@@ -26,19 +26,17 @@ INTERNAL_SYSTEM_USER = "memgraph_internal"
 INTERNAL_SYSTEM_USER_PASSWORD = "word"
 # bcrypt hash of "word": the same literal tests/e2e/auth/auth_queries.py creates a user with. Every test in this file
 # runs with the internal system user configured, so the SSO tests also show it changes nothing for anyone else.
-INTERNAL_SYSTEM_USER_HASH_FILE = os.path.join(tempfile.mkdtemp(), "system_user_internal_hash")
-with open(INTERNAL_SYSTEM_USER_HASH_FILE, "w") as hash_file:
-    hash_file.write("bcrypt:$2a$12$ueWpo7FfYrBwoFwBhaCD1ucO4hbwKtOtr9MvxCELJaNq746xhvqYy\n")
+INTERNAL_SYSTEM_USER_HASH = "bcrypt:$2a$12$ueWpo7FfYrBwoFwBhaCD1ucO4hbwKtOtr9MvxCELJaNq746xhvqYy\n"
 
 
-def get_instances(test_name: str):
+def get_instances(test_name: str, hash_file_path: str):
     return {
         INSTANCE_NAME: {
             "args": [
                 "--bolt-port=7687",
                 "--log-level=TRACE",
                 "--data-recovery-on-startup=true",
-                f"--system-user-internal-hash-file={INTERNAL_SYSTEM_USER_HASH_FILE}",
+                f"--system-user-internal-hash-file={hash_file_path}",
             ],
             "log_file": f"{get_logs_path(file, test_name)}/test_instance.log",
             "data_directory": f"{get_data_path(file, test_name)}",
@@ -57,27 +55,33 @@ def wrapper(request):
     # 1. Create roles
 
     test_name = request.function.__name__
-    instances = get_instances(test_name)
-    interactive_mg_runner.start_all(instances)
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        hash_file_path = os.path.join(tmp_dir, "system_user_internal_hash")
+        with open(hash_file_path, "w") as hash_file:
+            hash_file.write(INTERNAL_SYSTEM_USER_HASH)
 
-    with GraphDatabase.driver(MG_URI, auth=("", "")) as client:
-        with client.session() as session:
-            session.run("CREATE ROLE architect;").consume()
-            session.run("GRANT ALL PRIVILEGES TO architect;").consume()
-            session.run("CREATE ROLE admin;").consume()
-            session.run("GRANT ALL PRIVILEGES TO admin;").consume()
+        instances = get_instances(test_name, hash_file_path)
+        try:
+            interactive_mg_runner.start_all(instances)
 
-    interactive_mg_runner.stop(instances, INSTANCE_NAME)
+            with GraphDatabase.driver(MG_URI, auth=("", "")) as client:
+                with client.session() as session:
+                    session.run("CREATE ROLE architect;").consume()
+                    session.run("GRANT ALL PRIVILEGES TO architect;").consume()
+                    session.run("CREATE ROLE admin;").consume()
+                    session.run("GRANT ALL PRIVILEGES TO admin;").consume()
 
-    # 2. Restart to use SSO
-    instances[INSTANCE_NAME]["args"].append(f"--auth-module-mappings=saml-entra-id:{AUTH_MODULE_PATH}")
-    interactive_mg_runner.start_all(instances)
+            interactive_mg_runner.stop(instances, INSTANCE_NAME)
 
-    # 3. Run test
-    yield instances
+            # 2. Restart to use SSO
+            instances[INSTANCE_NAME]["args"].append(f"--auth-module-mappings=saml-entra-id:{AUTH_MODULE_PATH}")
+            interactive_mg_runner.start_all(instances)
 
-    # 4. Stop intance
-    interactive_mg_runner.stop(instances, INSTANCE_NAME, keep_directories=False)
+            # 3. Run test
+            yield instances
+        finally:
+            # 4. Stop instance
+            interactive_mg_runner.stop(instances, INSTANCE_NAME, keep_directories=False)
 
 
 def test_sso_missing_username():

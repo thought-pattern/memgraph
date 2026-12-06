@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from functools import wraps
 import logging
 import multiprocessing
+import sys
 import time
 from typing import Any, Callable, Dict, List, Optional
 
@@ -262,6 +263,14 @@ def execution_handler() -> list:
 if __name__ == "__main__":
     logging.basicConfig(level=args.logging)
 
-    execution_handler()
+    outcomes = execution_handler()
     if args.logging in ["DEBUG", "INFO"]:
         output_data.dump()
+    if not any(reached_oom for _, reached_oom, _ in outcomes):
+        total_writes = sum(completed_writes for _, _, completed_writes in outcomes)
+        log.error(
+            "Memory-limit stress test did not observe any memory-limit refusal across %d worker(s) (%d completed writes)",
+            len(outcomes),
+            total_writes,
+        )
+        sys.exit(1)

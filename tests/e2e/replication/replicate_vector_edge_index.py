@@ -23,6 +23,9 @@ interactive_mg_runner.PROJECT_DIR = os.path.normpath(
 )
 interactive_mg_runner.BUILD_DIR = os.path.normpath(os.path.join(interactive_mg_runner.PROJECT_DIR, "build"))
 interactive_mg_runner.MEMGRAPH_BINARY = os.path.normpath(os.path.join(interactive_mg_runner.BUILD_DIR, "memgraph"))
+interactive_mg_runner.MEMGRAPH_QUERY_MODULES_DIR = os.path.normpath(
+    os.path.join(interactive_mg_runner.BUILD_DIR, "query_modules")
+)
 
 BOLT_PORTS = {"main": 7687, "replica_1": 7688, "replica_2": 7689}
 REPLICATION_PORTS = {"replica_1": 10001, "replica_2": 10002}
@@ -54,6 +57,8 @@ def create_instances_description(test_name):
                 "--bolt-port",
                 f"{BOLT_PORTS['replica_1']}",
                 "--log-level=TRACE",
+                "--query-modules-directory",
+                interactive_mg_runner.MEMGRAPH_QUERY_MODULES_DIR,
             ],
             "log_file": f"{get_logs_path(LOG_DIR, test_name)}/replica1.log",
             "setup_queries": [
@@ -65,6 +70,8 @@ def create_instances_description(test_name):
                 "--bolt-port",
                 f"{BOLT_PORTS['replica_2']}",
                 "--log-level=TRACE",
+                "--query-modules-directory",
+                interactive_mg_runner.MEMGRAPH_QUERY_MODULES_DIR,
             ],
             "log_file": f"{get_logs_path(LOG_DIR, test_name)}/replica2.log",
             "setup_queries": [
@@ -76,6 +83,8 @@ def create_instances_description(test_name):
                 "--bolt-port",
                 f"{BOLT_PORTS['main']}",
                 "--log-level=TRACE",
+                "--query-modules-directory",
+                interactive_mg_runner.MEMGRAPH_QUERY_MODULES_DIR,
             ],
             "log_file": f"{get_logs_path(LOG_DIR, test_name)}/main.log",
             "setup_queries": [
@@ -199,6 +208,26 @@ def test_vector_edge_index_replication_property_changes(connection, test_name):
 
     updated2 = execute_and_fetch_all(replica_2_cursor, "MATCH ()-[r:REL {emb: [7.0, 8.0]}]->() RETURN r.emb;")
     assert updated2[0][0] == [7.0, 8.0]
+
+    for replica_cursor in (replica_1_cursor, replica_2_cursor):
+        search_updated = execute_and_fetch_all(
+            replica_cursor,
+            "CALL vector_search.search_edges('test_index', 10, [7.0, 8.0]) "
+            "YIELD edge, distance RETURN edge.emb, distance ORDER BY distance;",
+        )
+        assert len(search_updated) == 2
+        assert search_updated[0][0] == [7.0, 8.0]
+        assert search_updated[0][1] == pytest.approx(0.0, abs=1e-5)
+        assert search_updated[1][0] == [5.0, 6.0]
+
+        search_replaced = execute_and_fetch_all(
+            replica_cursor,
+            "CALL vector_search.search_edges('test_index', 10, [3.0, 4.0]) "
+            "YIELD edge, distance RETURN edge.emb, distance ORDER BY distance;",
+        )
+        assert len(search_replaced) == 2
+        assert {tuple(row[0]) for row in search_replaced} == {(5.0, 6.0), (7.0, 8.0)}
+        assert all(row[1] > 1e-4 for row in search_replaced)
 
 
 if __name__ == "__main__":

@@ -285,6 +285,13 @@ def db_count_on(port, db):
     return get_vertex_count(c)
 
 
+def db_node_ids_on(port, db):
+    """Sorted :Node id values for `db` over a fresh connection to the instance on `port`."""
+    c = connect(host="localhost", port=port).cursor()
+    execute_and_fetch_all(c, f"USE DATABASE {db}")
+    return [row[0] for row in execute_and_fetch_all(c, "MATCH (n:Node) RETURN n.id ORDER BY n.id")]
+
+
 def wait_main(coord_cursor, instance_name):
     mg_sleep_and_assert("main", main_is(coord_cursor, instance_name))
 
@@ -404,51 +411,52 @@ def test_main_corrupt_cured_with_recover_snapshot(test_name):
 
     good_snapshot = os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "data", f"{file}_{test_name}_good_snapshot")
     stash_good_tenant_snapshot(data_dir_of(test_name, "instance_1"), good_snapshot)
+    try:
+        # Take the whole cluster down. The replica (instance_2) is kept down while the operator
+        # cures the main so the coordinator has no healthy failover target: instance_1 stays main
+        # and the cure is exercised deterministically on the corrupt main.
+        interactive_mg_runner.kill(instances, "instance_1")
+        interactive_mg_runner.kill(instances, "instance_2")
+        corrupt_tenant_durability(data_dir_of(test_name, "instance_1"))
+        enable_recovery_failure(instances, "instance_1")
+        interactive_mg_runner.start(instances, "instance_1")
+        wait_main(coord_cursor, "instance_1")
 
-    # Take the whole cluster down. The replica (instance_2) is kept down while the operator
-    # cures the main so the coordinator has no healthy failover target: instance_1 stays main
-    # and the cure is exercised deterministically on the corrupt main.
-    interactive_mg_runner.kill(instances, "instance_1")
-    interactive_mg_runner.kill(instances, "instance_2")
-    corrupt_tenant_durability(data_dir_of(test_name, "instance_1"))
-    enable_recovery_failure(instances, "instance_1")
-    interactive_mg_runner.start(instances, "instance_1")
-    wait_main(coord_cursor, "instance_1")
+        main_cursor = connect(host="localhost", port=7687).cursor()
+        use_tenant(main_cursor)
+        assert storage_info(main_cursor)["health"] == "broken"
 
-    main_cursor = connect(host="localhost", port=7687).cursor()
-    use_tenant(main_cursor)
-    assert storage_info(main_cursor)["health"] == "broken"
+        # Operator cures the main in place with the known-good snapshot copy.
+        execute_and_fetch_all(main_cursor, f"RECOVER SNAPSHOT '{good_snapshot}'")
+        assert storage_info(main_cursor)["health"] == "ready"
+        assert get_vertex_count(main_cursor) == 5000
 
-    # Operator cures the main in place with the known-good snapshot copy.
-    execute_and_fetch_all(main_cursor, f"RECOVER SNAPSHOT '{good_snapshot}'")
-    assert storage_info(main_cursor)["health"] == "ready"
-    assert get_vertex_count(main_cursor) == 5000
+        # Bring the replica back: it syncs the cured tenant from the main and serves it.
+        interactive_mg_runner.start(instances, "instance_2")
+        wait_replica(coord_cursor, "instance_2")
+        replica_cursor = connect(host="localhost", port=7688).cursor()
+        use_tenant(replica_cursor)
+        mg_sleep_and_assert(5000, partial(get_vertex_count, replica_cursor))
 
-    # Bring the replica back: it syncs the cured tenant from the main and serves it.
-    interactive_mg_runner.start(instances, "instance_2")
-    wait_replica(coord_cursor, "instance_2")
-    replica_cursor = connect(host="localhost", port=7688).cursor()
-    use_tenant(replica_cursor)
-    mg_sleep_and_assert(5000, partial(get_vertex_count, replica_cursor))
+        # The cured cluster keeps replicating: a fresh write on the main reaches the replica. Re-resolve
+        # the main first because the replica rejoining can trigger a failover, and wait for the replica
+        # to be in sync so the SYNC write lands on the first try (a retried write would double-insert).
+        cured_main_cursor, _ = resolve_main_cursor(coord_cursor)
+        use_tenant(cured_main_cursor)
+        wait_replica_ready_on_main(cured_main_cursor)
+        wait_until_main_writeable(cured_main_cursor, "CREATE (:Node {id: 999999})")
+        assert get_vertex_count(cured_main_cursor) == 5001
 
-    # The cured cluster keeps replicating: a fresh write on the main reaches the replica. Re-resolve
-    # the main first because the replica rejoining can trigger a failover, and wait for the replica
-    # to be in sync so the SYNC write lands on the first try (a retried write would double-insert).
-    cured_main_cursor, _ = resolve_main_cursor(coord_cursor)
-    use_tenant(cured_main_cursor)
-    wait_replica_ready_on_main(cured_main_cursor)
-    wait_until_main_writeable(cured_main_cursor, "CREATE (:Node {id: 999999})")
-    assert get_vertex_count(cured_main_cursor) == 5001
+        def tenant_count(port):
+            c = connect(host="localhost", port=port).cursor()
+            use_tenant(c)
+            return get_vertex_count(c)
 
-    def tenant_count(port):
-        c = connect(host="localhost", port=port).cursor()
-        use_tenant(c)
-        return get_vertex_count(c)
-
-    mg_sleep_and_assert(5001, partial(tenant_count, 7687))
-    mg_sleep_and_assert(5001, partial(tenant_count, 7688))
-
-    os.remove(good_snapshot)
+        mg_sleep_and_assert(5001, partial(tenant_count, 7687))
+        mg_sleep_and_assert(5001, partial(tenant_count, 7688))
+    finally:
+        if os.path.exists(good_snapshot):
+            os.remove(good_snapshot)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -459,71 +467,72 @@ def test_both_corrupt_status_then_cure(test_name):
 
     good_snapshot = os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "data", f"{file}_{test_name}_good_snapshot")
     stash_good_tenant_snapshot(data_dir_of(test_name, "instance_1"), good_snapshot)
+    try:
+        # Take both instances down and make the tenant fail recovery on both. The main has its own
+        # snapshot to corrupt; the replica received the tenant via replication and has only WAL, so we
+        # plant a corrupt copy of the (good) snapshot into its tenant dir. Bring the main up first and
+        # let it settle as a stable broken main before bringing the replica up, so the cluster does not
+        # churn roles while both tenants are broken.
+        interactive_mg_runner.kill(instances, "instance_1")
+        interactive_mg_runner.kill(instances, "instance_2")
+        corrupt_tenant_durability(data_dir_of(test_name, "instance_1"))
+        plant_corrupt_snapshot(data_dir_of(test_name, "instance_2"), good_snapshot)
+        enable_recovery_failure(instances, "instance_1")
+        enable_recovery_failure(instances, "instance_2")
 
-    # Take both instances down and make the tenant fail recovery on both. The main has its own
-    # snapshot to corrupt; the replica received the tenant via replication and has only WAL, so we
-    # plant a corrupt copy of the (good) snapshot into its tenant dir. Bring the main up first and
-    # let it settle as a stable broken main before bringing the replica up, so the cluster does not
-    # churn roles while both tenants are broken.
-    interactive_mg_runner.kill(instances, "instance_1")
-    interactive_mg_runner.kill(instances, "instance_2")
-    corrupt_tenant_durability(data_dir_of(test_name, "instance_1"))
-    plant_corrupt_snapshot(data_dir_of(test_name, "instance_2"), good_snapshot)
-    enable_recovery_failure(instances, "instance_1")
-    enable_recovery_failure(instances, "instance_2")
+        interactive_mg_runner.start(instances, "instance_1")
+        wait_main(coord_cursor, "instance_1")
+        main_cursor = connect(host="localhost", port=7687).cursor()
+        use_tenant(main_cursor)
+        assert storage_info(main_cursor)["health"] == "broken"
 
-    interactive_mg_runner.start(instances, "instance_1")
-    wait_main(coord_cursor, "instance_1")
-    main_cursor = connect(host="localhost", port=7687).cursor()
-    use_tenant(main_cursor)
-    assert storage_info(main_cursor)["health"] == "broken"
+        interactive_mg_runner.start(instances, "instance_2")
+        wait_replica(coord_cursor, "instance_2")
+        replica_cursor = connect(host="localhost", port=7688).cursor()
+        use_tenant(replica_cursor)
 
-    interactive_mg_runner.start(instances, "instance_2")
-    wait_replica(coord_cursor, "instance_2")
-    replica_cursor = connect(host="localhost", port=7688).cursor()
-    use_tenant(replica_cursor)
+        # Verify broken on BOTH instances via BOTH SHOW STORAGE INFO and SHOW DATABASES.
+        assert storage_info(main_cursor)["health"] == "broken"
+        assert storage_info(replica_cursor)["health"] == "broken"
+        assert databases_status(main_cursor).get(TENANT) == "broken"
+        assert databases_status(replica_cursor).get(TENANT) == "broken"
+        # The default database stayed healthy on both.
+        assert databases_status(main_cursor).get("memgraph") == "ready"
+        assert databases_status(replica_cursor).get("memgraph") == "ready"
 
-    # Verify broken on BOTH instances via BOTH SHOW STORAGE INFO and SHOW DATABASES.
-    assert storage_info(main_cursor)["health"] == "broken"
-    assert storage_info(replica_cursor)["health"] == "broken"
-    assert databases_status(main_cursor).get(TENANT) == "broken"
-    assert databases_status(replica_cursor).get(TENANT) == "broken"
-    # The default database stayed healthy on both.
-    assert databases_status(main_cursor).get("memgraph") == "ready"
-    assert databases_status(replica_cursor).get("memgraph") == "ready"
+        # Cure the main with RECOVER SNAPSHOT; the replica self-heals via snapshot sync from the main.
+        execute_and_fetch_all(main_cursor, f"RECOVER SNAPSHOT '{good_snapshot}'")
+        assert storage_info(main_cursor)["health"] == "ready"
+        assert get_vertex_count(main_cursor) == 5000
 
-    # Cure the main with RECOVER SNAPSHOT; the replica self-heals via snapshot sync from the main.
-    execute_and_fetch_all(main_cursor, f"RECOVER SNAPSHOT '{good_snapshot}'")
-    assert storage_info(main_cursor)["health"] == "ready"
-    assert get_vertex_count(main_cursor) == 5000
+        # Nudge the main with a write to the tenant so it drives the broken replica through recovery.
+        nudge_main_write(main_cursor, "CREATE (:Node {id: 999999})")
 
-    # Nudge the main with a write to the tenant so it drives the broken replica through recovery.
-    nudge_main_write(main_cursor, "CREATE (:Node {id: 999999})")
+        # Slice 7: the broken replica self-heals in place. The main notices it is behind and full-syncs
+        # it (snapshot + WAL); the replica-side recovery handlers clear the broken flag on a successful
+        # load. So the replica reaches ready and serves the tenant WITHOUT a restart. Fresh connections
+        # are opened per poll because the self-heal replaces the storage object underneath any session
+        # pinned to the old broken view.
+        def replica_storage_status():
+            c = connect(host="localhost", port=7688).cursor()
+            use_tenant(c)
+            return storage_info(c).get("health")
 
-    # Slice 7: the broken replica self-heals in place. The main notices it is behind and full-syncs
-    # it (snapshot + WAL); the replica-side recovery handlers clear the broken flag on a successful
-    # load. So the replica reaches ready and serves the tenant WITHOUT a restart. Fresh connections
-    # are opened per poll because the self-heal replaces the storage object underneath any session
-    # pinned to the old broken view.
-    def replica_storage_status():
-        c = connect(host="localhost", port=7688).cursor()
-        use_tenant(c)
-        return storage_info(c).get("health")
+        def replica_databases_status():
+            c = connect(host="localhost", port=7688).cursor()
+            return databases_status(c).get(TENANT)
 
-    def replica_databases_status():
-        c = connect(host="localhost", port=7688).cursor()
-        return databases_status(c).get(TENANT)
+        def replica_tenant_count():
+            c = connect(host="localhost", port=7688).cursor()
+            use_tenant(c)
+            return get_vertex_count(c)
 
-    def replica_tenant_count():
-        c = connect(host="localhost", port=7688).cursor()
-        use_tenant(c)
-        return get_vertex_count(c)
-
-    mg_sleep_and_assert("ready", replica_storage_status)
-    mg_sleep_and_assert("ready", replica_databases_status)
-    mg_sleep_and_assert(5001, replica_tenant_count)
-
-    os.remove(good_snapshot)
+        mg_sleep_and_assert("ready", replica_storage_status)
+        mg_sleep_and_assert("ready", replica_databases_status)
+        mg_sleep_and_assert(5001, replica_tenant_count)
+    finally:
+        if os.path.exists(good_snapshot):
+            os.remove(good_snapshot)
 
 
 def setup_cluster_two_dbs(test_name):
@@ -577,60 +586,62 @@ def test_split_broken_dbs_manual_failover_converges(test_name):
     # which otherwise has only WAL (no snapshot) on disk.
     good_db1_snapshot = os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "data", f"{file}_{test_name}_good_db1")
     stash_good_tenant_snapshot(data_dir_of(test_name, "instance_1"), good_db1_snapshot)
+    try:
+        # Take both instances down and corrupt DIFFERENT databases on each: the default `memgraph` db on
+        # instance_1 (its own snapshot at the data-dir root) and `db1` on instance_2 (plant a corrupt
+        # snapshot into its db1 dir). Restart both with --storage-allow-recovery-failure so each boots with
+        # one broken db.
+        interactive_mg_runner.kill(instances, "instance_1")
+        interactive_mg_runner.kill(instances, "instance_2")
+        corrupt_default_db_durability(data_dir_of(test_name, "instance_1"))
+        plant_corrupt_snapshot(data_dir_of(test_name, "instance_2"), good_db1_snapshot)
+        enable_recovery_failure(instances, "instance_1")
+        enable_recovery_failure(instances, "instance_2")
+        interactive_mg_runner.start(instances, "instance_1")
+        interactive_mg_runner.start(instances, "instance_2")
 
-    # Take both instances down and corrupt DIFFERENT databases on each: the default `memgraph` db on
-    # instance_1 (its own snapshot at the data-dir root) and `db1` on instance_2 (plant a corrupt
-    # snapshot into its db1 dir). Restart both with --storage-allow-recovery-failure so each boots with
-    # one broken db.
-    interactive_mg_runner.kill(instances, "instance_1")
-    interactive_mg_runner.kill(instances, "instance_2")
-    corrupt_default_db_durability(data_dir_of(test_name, "instance_1"))
-    plant_corrupt_snapshot(data_dir_of(test_name, "instance_2"), good_db1_snapshot)
-    enable_recovery_failure(instances, "instance_1")
-    enable_recovery_failure(instances, "instance_2")
-    interactive_mg_runner.start(instances, "instance_1")
-    interactive_mg_runner.start(instances, "instance_2")
+        # Either instance can win the election; adapt to whoever became main.
+        main_name = wait_stable_main(coord_cursor)
+        replica_name = "instance_2" if main_name == "instance_1" else "instance_1"
+        main_port = INSTANCE_BOLT_PORT[main_name]
+        replica_port = INSTANCE_BOLT_PORT[replica_name]
 
-    # Either instance can win the election; adapt to whoever became main.
-    main_name = wait_stable_main(coord_cursor)
-    replica_name = "instance_2" if main_name == "instance_1" else "instance_1"
-    main_port = INSTANCE_BOLT_PORT[main_name]
-    replica_port = INSTANCE_BOLT_PORT[replica_name]
+        broken_on = {"instance_1": DEFAULT_DB, "instance_2": DB1}
+        count_of = {DEFAULT_DB: DEFAULT_DB_COUNT, DB1: DB1_COUNT}
+        # With only two dbs, the main's READY db is exactly the db broken on the (mirror) replica, and the
+        # main's BROKEN db is the db that is ready on the replica.
+        main_ready_db = broken_on[replica_name]
+        main_broken_db = broken_on[main_name]
 
-    broken_on = {"instance_1": DEFAULT_DB, "instance_2": DB1}
-    count_of = {DEFAULT_DB: DEFAULT_DB_COUNT, DB1: DB1_COUNT}
-    # With only two dbs, the main's READY db is exactly the db broken on the (mirror) replica, and the
-    # main's BROKEN db is the db that is ready on the replica.
-    main_ready_db = broken_on[replica_name]
-    main_broken_db = broken_on[main_name]
+        # The main holds its ready db ready and its own broken db broken; a broken main db is not self-healed.
+        assert db_status_on(main_port, main_ready_db) == "ready"
+        assert db_status_on(main_port, main_broken_db) == "broken"
 
-    # The main holds its ready db ready and its own broken db broken; a broken main db is not self-healed.
-    assert db_status_on(main_port, main_ready_db) == "ready"
-    assert db_status_on(main_port, main_broken_db) == "broken"
+        # Whoever became main synced the db it holds ready onto the replica (curing the replica's broken copy).
+        mg_sleep_and_assert("ready", partial(db_status_on, replica_port, main_ready_db))
+        mg_sleep_and_assert(count_of[main_ready_db], partial(db_count_on, replica_port, main_ready_db))
 
-    # Whoever became main synced the db it holds ready onto the replica (curing the replica's broken copy).
-    mg_sleep_and_assert("ready", partial(db_status_on, replica_port, main_ready_db))
-    mg_sleep_and_assert(count_of[main_ready_db], partial(db_count_on, replica_port, main_ready_db))
+        # The other db is still split: broken on the main, ready on the replica. Manual failover: demote the
+        # current main and promote the old replica, which holds that db ready and will heal it on the new
+        # replica (old main).
+        execute_and_fetch_all(coord_cursor, f"DEMOTE INSTANCE {main_name}")
+        execute_and_fetch_all(coord_cursor, f"SET INSTANCE {replica_name} TO MAIN")
+        wait_main(coord_cursor, replica_name)
+        wait_replica(coord_cursor, main_name)
 
-    # The other db is still split: broken on the main, ready on the replica. Manual failover: demote the
-    # current main and promote the old replica, which holds that db ready and will heal it on the new
-    # replica (old main).
-    execute_and_fetch_all(coord_cursor, f"DEMOTE INSTANCE {main_name}")
-    execute_and_fetch_all(coord_cursor, f"SET INSTANCE {replica_name} TO MAIN")
-    wait_main(coord_cursor, replica_name)
-    wait_replica(coord_cursor, main_name)
+        # The new main heals the previously-broken-on-old-main db on the new replica (old main).
+        mg_sleep_and_assert("ready", partial(db_status_on, main_port, main_broken_db))
+        mg_sleep_and_assert(count_of[main_broken_db], partial(db_count_on, main_port, main_broken_db))
 
-    # The new main heals the previously-broken-on-old-main db on the new replica (old main).
-    mg_sleep_and_assert("ready", partial(db_status_on, main_port, main_broken_db))
-    mg_sleep_and_assert(count_of[main_broken_db], partial(db_count_on, main_port, main_broken_db))
-
-    # Converged: every database is ready with all data present on both instances.
-    for port in (main_port, replica_port):
-        for db in (DEFAULT_DB, DB1):
-            mg_sleep_and_assert("ready", partial(db_status_on, port, db))
-            mg_sleep_and_assert(count_of[db], partial(db_count_on, port, db))
-
-    os.remove(good_db1_snapshot)
+        # Converged: every database is ready with all fixture node IDs present on both instances.
+        for port in (main_port, replica_port):
+            for db in (DEFAULT_DB, DB1):
+                mg_sleep_and_assert("ready", partial(db_status_on, port, db))
+                mg_sleep_and_assert(count_of[db], partial(db_count_on, port, db))
+                assert db_node_ids_on(port, db) == list(range(1, count_of[db] + 1))
+    finally:
+        if os.path.exists(good_db1_snapshot):
+            os.remove(good_db1_snapshot)
 
 
 if __name__ == "__main__":

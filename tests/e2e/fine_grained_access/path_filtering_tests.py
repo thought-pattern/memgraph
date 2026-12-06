@@ -39,7 +39,6 @@ def test_weighted_shortest_path_all_edge_types_all_labels_granted(switch):
         [1, 3],
         [1, 3, 4],
         [1, 3, 4, 5],
-        [2, 1],
         [2, 3],
         [2, 3, 4],
         [2, 3, 4, 5],
@@ -49,10 +48,10 @@ def test_weighted_shortest_path_all_edge_types_all_labels_granted(switch):
         [4, 5],
     ]
 
-    assert len(total_paths_results) == 16
-    assert all(path[0] in expected_all_paths for path in total_paths_results)
+    assert sorted(path[0] for path in total_paths_results) == sorted(expected_all_paths)
+    assert len(path_result) == 1
     assert path_result[0][0] == 20
-    assert all(node.id in expected_path for node in path_result[0][1])
+    assert [node.properties["id"] for node in path_result[0][1]] == expected_path
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -153,10 +152,10 @@ def test_weighted_shortest_path_denied_label_1(switch):
         [4, 5],
     ]
 
-    assert len(total_paths_results) == 11
-    assert all(path[0] in expected_all_paths for path in total_paths_results)
+    assert sorted(path[0] for path in total_paths_results) == sorted(expected_all_paths)
+    assert len(path_result) == 1
     assert path_result[0][0] == 30
-    assert all(node.properties["id"] in expected_path for node in path_result[0][1])
+    assert [node.properties["id"] for node in path_result[0][1]] == expected_path
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -183,7 +182,7 @@ def test_weighted_shortest_path_denied_edge_type_3(switch):
         "MATCH p=(n)-[r *wShortest (r, n | r.weight)]->(m) RETURN extract( node in nodes(p) | node.id);",
     )
 
-    expected_path = [0, 1, 2, 3, 5]
+    expected_path = [0, 1, 2, 4, 5]
     expected_all_paths = [
         [0, 1],
         [0, 1, 2],
@@ -194,7 +193,6 @@ def test_weighted_shortest_path_denied_edge_type_3(switch):
         [1, 2],
         [1, 2, 4],
         [1, 2, 4, 5],
-        [2, 1],
         [2, 4, 3],
         [2, 4],
         [2, 4, 5],
@@ -204,10 +202,10 @@ def test_weighted_shortest_path_denied_edge_type_3(switch):
         [4, 5],
     ]
 
-    assert len(total_paths_results) == 16
-    assert all(path[0] in expected_all_paths for path in total_paths_results)
+    assert sorted(path[0] for path in total_paths_results) == sorted(expected_all_paths)
+    assert len(path_result) == 1
     assert path_result[0][0] == 25
-    assert all(node.id in expected_path for node in path_result[0][1])
+    assert [node.properties["id"] for node in path_result[0][1]] == expected_path
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -227,8 +225,7 @@ def test_dfs_all_edge_types_all_labels_granted(switch):
 
     expected_paths = [[0, 1, 3, 5], [0, 2, 3, 5], [0, 2, 4, 5]]
 
-    assert len(source_destination_paths) == 3
-    assert all(path[0] in expected_paths for path in source_destination_paths)
+    assert sorted(path[0] for path in source_destination_paths) == sorted(expected_paths)
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -306,8 +303,7 @@ def test_dfs_denied_label_1(switch):
 
     expected_paths = [[0, 2, 3, 5], [0, 2, 4, 5]]
 
-    assert len(source_destination_paths) == 2
-    assert all(path[0] in expected_paths for path in source_destination_paths)
+    assert sorted(path[0] for path in source_destination_paths) == sorted(expected_paths)
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -616,7 +612,6 @@ def test_all_shortest_paths_when_all_edge_types_all_labels_granted(switch):
         [1, 3],
         [1, 3, 4],
         [1, 3, 4, 5],
-        [2, 1],
         [2, 3],
         [2, 3, 4],
         [2, 3, 4, 5],
@@ -626,10 +621,10 @@ def test_all_shortest_paths_when_all_edge_types_all_labels_granted(switch):
         [4, 5],
     ]
 
-    assert len(total_paths_results) == 16
-    assert all(path[0] in expected_all_paths for path in total_paths_results)
+    assert sorted(path[0] for path in total_paths_results) == sorted(expected_all_paths)
+    assert len(path_result) == 1
     assert path_result[0][0] == 20
-    assert all(node.id in expected_path for node in path_result[0][1])
+    assert [node.properties["id"] for node in path_result[0][1]] == expected_path
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -730,10 +725,10 @@ def test_all_shortest_paths_when_denied_label_1(switch):
         [4, 5],
     ]
 
-    assert len(total_paths_results) == 11
-    assert all(path[0] in expected_all_paths for path in total_paths_results)
+    assert sorted(path[0] for path in total_paths_results) == sorted(expected_all_paths)
+    assert len(path_result) == 1
     assert path_result[0][0] == 30
-    assert all(node.id in expected_path for node in path_result[0][1])
+    assert [node.properties["id"] for node in path_result[0][1]] == expected_path
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -760,7 +755,7 @@ def test_all_shortest_paths_when_denied_edge_type_3(switch):
         "MATCH p=(n)-[r *allShortest (r, n | r.weight)]->(m) RETURN extract( node in nodes(p) | node.id);",
     )
 
-    expected_path = [0, 1, 2, 3, 5]
+    expected_path = [0, 1, 2, 4, 5]
     expected_all_paths = [
         [0, 1],
         [0, 1, 2],
@@ -771,7 +766,6 @@ def test_all_shortest_paths_when_denied_edge_type_3(switch):
         [1, 2],
         [1, 2, 4],
         [1, 2, 4, 5],
-        [2, 1],
         [2, 4, 3],
         [2, 4],
         [2, 4, 5],
@@ -781,10 +775,10 @@ def test_all_shortest_paths_when_denied_edge_type_3(switch):
         [4, 5],
     ]
 
-    assert len(total_paths_results) == 16
-    assert all(path[0] in expected_all_paths for path in total_paths_results)
+    assert sorted(path[0] for path in total_paths_results) == sorted(expected_all_paths)
+    assert len(path_result) == 1
     assert path_result[0][0] == 25
-    assert all(node.id in expected_path for node in path_result[0][1])
+    assert [node.properties["id"] for node in path_result[0][1]] == expected_path
 
 
 # The query itself makes the target unreadable: the user may add ks_hidden but not read it, and reads

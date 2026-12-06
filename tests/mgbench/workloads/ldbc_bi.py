@@ -690,21 +690,7 @@ class LDBC_BI(Workload):
                 raise Exception(f"Unknown vendor {self._vendor}")
 
     def benchmark__bi__query_18_analytical(self):
-        memgraph = (
-            """
-            MATCH (tag:Tag {name: $tag})<-[:HAS_INTEREST]-(person1:Person)-[:KNOWS]-(mutualFriend:Person)-[:KNOWS]-(person2:Person)-[:HAS_INTEREST]->(tag)
-            OPTIONAL MATCH (person1)-[:KNOWS]-(person2)
-            WHERE person1 <> person2
-            RETURN person1.id AS person1Id, person2.id AS person2Id, count(DISTINCT mutualFriend) AS mutualFriendCount
-            ORDER BY mutualFriendCount DESC, person1Id ASC, person2Id ASC
-            LIMIT 20
-            """.replace(
-                "\n", ""
-            ),
-            self._get_query_parameters(),
-        )
-
-        neo4j = (
+        cypher_query = (
             """
             MATCH (tag:Tag {name: $tag})<-[:HAS_INTEREST]-(person1:Person)-[:KNOWS]-(mutualFriend:Person)-[:KNOWS]-(person2:Person)-[:HAS_INTEREST]->(tag)
             WHERE person1 <> person2
@@ -719,9 +705,7 @@ class LDBC_BI(Workload):
         )
 
         match self._vendor:
-            case GraphVendors.MEMGRAPH:
-                return memgraph
-            case GraphVendors.NEO4J:
-                return neo4j
+            case GraphVendors.MEMGRAPH | GraphVendors.NEO4J:
+                return cypher_query
             case _:
                 raise Exception(f"Unknown vendor {self._vendor}")

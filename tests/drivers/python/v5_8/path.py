@@ -14,6 +14,27 @@
 
 from neo4j import GraphDatabase, basic_auth
 from neo4j.exceptions import ClientError, TransientError
+from neo4j.graph import Path
+
+
+def assert_paths(rows, expected_node_sequences):
+    assert len(rows) == len(expected_node_sequences), f"Expected {len(expected_node_sequences)} paths, got {len(rows)}"
+    observed = set()
+    for row in rows:
+        assert len(row) == 1
+        p = row[0]
+        assert isinstance(p, Path), f"Expected neo4j.graph.Path, got {type(p)!r}"
+        node_ids = tuple(node["id"] for node in p.nodes)
+        for node in p.nodes:
+            assert "Node" in node.labels, f"Expected Node label, got {node.labels}"
+        assert len(p.relationships) == len(p.nodes) - 1
+        for i, rel in enumerate(p.relationships):
+            assert rel.type == "IS_CONNECTED", f"Expected IS_CONNECTED relationship, got {rel.type}"
+            assert rel.start_node["id"] == node_ids[i]
+            assert rel.end_node["id"] == node_ids[i + 1]
+        observed.add(node_ids)
+    assert observed == expected_node_sequences, f"Expected paths {expected_node_sequences}, got {observed}"
+
 
 with GraphDatabase.driver("bolt://localhost:7687", auth=None, encrypted=False) as driver:
     # Setup the graph.
@@ -26,11 +47,11 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=None, encrypted=False) a
     # Return a path of length 2
     with driver.session() as session:
         res = session.run("MATCH p = (:Node)-[:IS_CONNECTED*..2]->(:Node) RETURN p").values()
-        assert len(res) == 5, "Didn't find all the paths"
+        assert_paths(res, {(1, 2), (2, 3), (3, 4), (1, 2, 3), (2, 3, 4)})
 
     # Return a path of length 3
     with driver.session() as session:
         res = session.run("MATCH p = (:Node)-[:IS_CONNECTED*3]->(:Node) RETURN p").values()
-        assert len(res) == 1, "Didn't find the path"
+        assert_paths(res, {(1, 2, 3, 4)})
 
     print("All ok!")

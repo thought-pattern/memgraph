@@ -247,34 +247,96 @@ def get_node_count_from_instance(instance_name: str, db_name: str) -> int:
     return rows[0]["cnt"] if rows else 0
 
 
-def verify_counts_match() -> bool:
-    print("\nComparing node counts between MAIN and REPLICA...")
+def capture_pre_restart_baseline() -> tuple[dict[str, int], dict[tuple[str, str], tuple[int, list[float]]]]:
+    """Capture pre-restart node counts and deterministic sample vectors on MAIN."""
+    print("\nCapturing pre-restart baseline from MAIN...")
+    baseline_counts: dict[str, int] = {}
+    baseline_samples: dict[tuple[str, str], tuple[int, list[float]]] = {}
+
     for db_name in DATABASES:
+        count = get_node_count_from_instance(MAIN, db_name)
+        if count == 0:
+            _create_random_node(db_name)
+            count = get_node_count_from_instance(MAIN, db_name)
+        if count <= 0:
+            raise RuntimeError(f"Baseline node count for {db_name} is {count}")
+        baseline_counts[db_name] = count
+
+        for idx in VECTOR_INDICES:
+            label = idx["label"]
+            prop = idx["property"]
+            rows = execute_and_fetch(
+                MAIN,
+                f"MATCH (n:{label}) WHERE n.{prop} IS NOT NULL "
+                f"RETURN n.id AS node_id, n.{prop} AS embedding LIMIT 1",
+                protocol=Protocol.BOLT,
+                database=db_name,
+            )
+            if not rows:
+                raise RuntimeError(f"Failed to sample baseline node for {db_name}/{idx['name']}")
+            baseline_samples[(db_name, idx["name"])] = (rows[0]["node_id"], rows[0]["embedding"])
+            print(f"  [{db_name}/{idx['name']}] baseline={count} nodes, sample node_id={rows[0]['node_id']}")
+
+    return baseline_counts, baseline_samples
+
+
+def verify_counts_match(baseline_counts: dict[str, int]) -> bool:
+    print("\nComparing recovered node counts on MAIN and REPLICA against pre-restart baseline...")
+    all_ok = True
+    for db_name in DATABASES:
+        expected = baseline_counts[db_name]
         count_main = get_node_count_from_instance(MAIN, db_name)
         count_replica = get_node_count_from_instance(REPLICA, db_name)
-        if count_main != count_replica:
-            print(f"  ERROR [{db_name}]: {MAIN}={count_main}, {REPLICA}={count_replica}")
-            return False
-        print(f"  OK [{db_name}]: both have {count_main} nodes")
-    return True
+        if count_main != expected or count_replica != expected:
+            print(f"  ERROR [{db_name}]: expected={expected}, {MAIN}={count_main}, {REPLICA}={count_replica}")
+            all_ok = False
+        else:
+            print(f"  OK [{db_name}]: both match baseline ({expected} nodes)")
+    return all_ok
 
 
-def get_vector_index_names(db_name: str) -> set[str]:
-    rows = execute_and_fetch(COORDINATOR, "SHOW VECTOR INDEX INFO;", protocol=Protocol.BOLT_ROUTING, database=db_name)
+def get_vector_index_names(instance_name: str, db_name: str) -> set[str]:
+    rows = execute_and_fetch(instance_name, "SHOW VECTOR INDEX INFO;", protocol=Protocol.BOLT, database=db_name)
     return {row.get("index_name") or row.get("name") for row in rows}
 
 
-def verify_vector_indices() -> bool:
-    print("\nVerifying vector indices in all databases...")
+def verify_vector_indices(baseline_samples: dict[tuple[str, str], tuple[int, list[float]]]) -> bool:
+    print("\nVerifying vector indices and lookups on MAIN and REPLICA in all databases...")
     expected = {idx["name"] for idx in VECTOR_INDICES}
-    for db_name in DATABASES:
-        existing = get_vector_index_names(db_name)
-        missing = expected - existing
-        if missing:
-            print(f"  ERROR [{db_name}]: missing indices {missing}")
-            return False
-        print(f"  OK [{db_name}]: {existing}")
-    return True
+    all_ok = True
+    for instance_name in (MAIN, REPLICA):
+        for db_name in DATABASES:
+            existing = get_vector_index_names(instance_name, db_name)
+            missing = expected - existing
+            if missing:
+                print(f"  ERROR [{instance_name}/{db_name}]: missing indices {missing}")
+                all_ok = False
+                continue
+
+            for idx in VECTOR_INDICES:
+                idx_name = idx["name"]
+                sample_node_id, sample_embedding = baseline_samples[(db_name, idx_name)]
+                rows = execute_and_fetch(
+                    instance_name,
+                    f"CALL vector_search.search('{idx_name}', 10, $query_vector) "
+                    "YIELD node, distance RETURN node.id AS node_id, distance",
+                    params={"query_vector": sample_embedding},
+                    protocol=Protocol.BOLT,
+                    database=db_name,
+                )
+                returned_ids = {row["node_id"] for row in rows}
+                if sample_node_id not in returned_ids:
+                    print(
+                        f"  ERROR [{instance_name}/{db_name}/{idx_name}]: "
+                        f"sample node_id={sample_node_id} not found in top-10 search results ({returned_ids})"
+                    )
+                    all_ok = False
+                else:
+                    print(
+                        f"  OK [{instance_name}/{db_name}/{idx_name}]: "
+                        f"index present and search returned sample node_id={sample_node_id}"
+                    )
+    return all_ok
 
 
 # ---------------------------------------------------------------------------
@@ -322,6 +384,8 @@ def main():
     with monitor:
         run_worker_iterations()
 
+    baseline_counts, baseline_samples = capture_pre_restart_baseline()
+
     # Phase 3: Restart all instances
     print("\n" + "=" * 60)
     print("PHASE 3: Restart all instances")
@@ -341,8 +405,8 @@ def main():
     print("PHASE 4: Verify recovery")
     print("=" * 60)
 
-    indices_ok = verify_vector_indices()
-    counts_ok = verify_counts_match()
+    indices_ok = verify_vector_indices(baseline_samples)
+    counts_ok = verify_counts_match(baseline_counts)
 
     print("\nFinal replica status:")
     monitor.show_replicas()

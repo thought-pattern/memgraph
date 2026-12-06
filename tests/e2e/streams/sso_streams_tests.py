@@ -18,6 +18,7 @@ import sys
 import common
 import interactive_mg_runner
 from neo4j import Auth, GraphDatabase
+import neo4j.exceptions
 import pytest
 
 # Setup interactive_mg_runner paths
@@ -363,12 +364,8 @@ def test_multi_role_architect_database_authorization(multi_role_connection):
     with GraphDatabase.driver(MG_URI, auth=MG_AUTH) as client:
         with client.session() as session:
             # Should NOT be able to access admin_db
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("USE DATABASE admin_db;").consume()
-                session.run("CREATE (n:TestNode {name: 'admin_test'})").consume()
-                assert False, "Architect should not have access to admin_db"
-            except Exception:
-                pass  # Expected to fail
 
             # Should be able to access architect_db
             session.run("USE DATABASE architect_db;").consume()
@@ -388,21 +385,13 @@ def test_multi_role_user_database_authorization(multi_role_connection):
 
     with GraphDatabase.driver(MG_URI, auth=MG_AUTH) as client:
         with client.session() as session:
-            try:
-                # Should NOT be able to access admin_db
+            # Should NOT be able to access admin_db
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("USE DATABASE admin_db;").consume()
-                session.run("CREATE (n:TestNode {name: 'admin_test'})").consume()
-                assert False, "User should not have access to admin_db"
-            except Exception:
-                pass  # Expected to fail
 
-            try:
-                # Should NOT be able to access architect_db
+            # Should NOT be able to access architect_db
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("USE DATABASE architect_db;").consume()
-                session.run("CREATE (n:TestNode {name: 'architect_test'})").consume()
-                assert False, "User should not have access to architect_db"
-            except Exception:
-                pass  # Expected to fail
 
             # Should be able to access user_db
             session.run("USE DATABASE user_db;").consume()
@@ -445,12 +434,8 @@ def test_multi_role_invalid_database(multi_role_connection):
             assert len(current_user_result) == 1 and current_user_result[0]["user"] == "invalid_db_user"
 
             # Should NOT be able to access non-existent database
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("USE DATABASE nonexistent_db;").consume()
-                session.run("CREATE (n:TestNode {name: 'test'})").consume()
-                assert False, "User should not have access to non-existent database"
-            except Exception:
-                pass  # Expected to fail
 
 
 def test_multi_role_wrong_types(multi_role_connection):
@@ -463,11 +448,10 @@ def test_multi_role_wrong_types(multi_role_connection):
     with GraphDatabase.driver(MG_URI, auth=MG_AUTH) as client:
         with client.session() as session:
             # Should fail due to wrong data types
-            try:
+            with pytest.raises(
+                (neo4j.exceptions.ServiceUnavailable, neo4j.exceptions.ClientError), match=CLIENT_ERROR_MESSAGE
+            ):
                 list(session.run("SHOW CURRENT USER;"))
-                assert False, "Should fail due to wrong data types in role mapping"
-            except Exception:
-                pass  # Expected to fail
 
 
 def test_multi_role_stream_cross_database(kafka_topics, multi_role_connection):
@@ -536,18 +520,9 @@ def test_multi_role_architect_limited_access(kafka_topics, multi_role_connection
 
     with GraphDatabase.driver(MG_URI, auth=MG_AUTH) as client:
         with client.session() as session:
-            try:
-                # Should NOT be able to create stream in admin_db
+            # Should NOT be able to switch to admin_db to create a stream there
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("USE DATABASE admin_db;").consume()
-                session.run(
-                    f"""CREATE KAFKA STREAM admin_stream TOPICS {kafka_topics[0]}
-                    TRANSFORM kafka_transform.simple
-                    CONSUMER_GROUP admin_stream_group
-                    BOOTSTRAP_SERVERS '{common.KAFKA_BOOTSTRAP_SERVERS}'"""
-                ).consume()
-                assert False, "Architect should not be able to create stream in admin_db"
-            except Exception:
-                pass  # Expected to fail
 
             # Should be able to create stream in architect_db
             session.run("USE DATABASE architect_db;").consume()

@@ -75,10 +75,14 @@ AUTH_QUERIES = [
 IMP_USER_QUERY = "RETURN 123"  # Used only to test if impersonation is audited correctly
 
 
-def wait_for_server(port, delay=0.1):
+def wait_for_server(port, process=None, delay=0.1):
     cmd = ["nc", "-z", "-w", "1", "127.0.0.1", str(port)]
     while subprocess.call(cmd) != 0:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(f"Memgraph process exited prematurely with code {process.returncode}")
         time.sleep(0.01)
+    if process is not None and process.poll() is not None:
+        raise RuntimeError(f"Memgraph process exited prematurely with code {process.returncode}")
     time.sleep(delay)
 
 
@@ -104,20 +108,22 @@ def execute_test(memgraph_binary, tester_binary):
 
     # Start the memgraph binary
     memgraph = subprocess.Popen(list(map(str, memgraph_args)))
-    time.sleep(0.1)
-    assert memgraph.poll() is None, "Memgraph process died prematurely!"
-    wait_for_server(BOLT_PORT)
 
-    # Register cleanup function
+    # Register cleanup function immediately after launch
     @atexit.register
     def cleanup():
-        memgraph.terminate()
-        try:
-            memgraph.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            memgraph.kill()
-            memgraph.wait()
-            assert False, "Memgraph process did not terminate in time"
+        if memgraph.poll() is None:
+            memgraph.terminate()
+            try:
+                memgraph.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                memgraph.kill()
+                memgraph.wait()
+                assert False, "Memgraph process did not terminate in time"
+
+    time.sleep(0.1)
+    assert memgraph.poll() is None, "Memgraph process died prematurely!"
+    wait_for_server(BOLT_PORT, memgraph)
 
     def execute_queries(queries, username=None, imp_user=None):
         for db, query, params in queries:

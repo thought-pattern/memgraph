@@ -95,6 +95,11 @@ def test_replication_handles_delete_when_multiple_edges_of_same_type(connection,
     actual_data = mg_sleep_and_assert_collection(expected_data, retrieve_data)
     assert all([x in actual_data for x in expected_data])
 
+    replicas = replica_cursors()
+    assert_on_replicas(replicas, "MATCH ()-[r:X]->() RETURN count(r);", [(1,)])
+    if with_props:
+        assert_on_replicas(replicas, "MATCH ()-[r:X]->() RETURN r.p, r.str;", [(2, "1234567890")])
+
 
 def test_replication_deletes_all_edges_of_a_dense_vertex(connection):
     # Replicas apply a transaction's edge deletions as one batch. A single hub whose whole fan-out is deleted in

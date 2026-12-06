@@ -129,8 +129,10 @@ def test_switch_main_after_local_snapshot(connection, test_name):
     wait_for_replication_change(cursor1, REPLICATION_PORTS["instance2"], 4)
 
     # 6/
-    assert execute_and_fetch_all(cursor1, f"MATCH(n) RETURN count(*);")[0][0] == 20, "Missing data on instance1"
-    assert execute_and_fetch_all(cursor2, f"MATCH(n) RETURN count(*);")[0][0] == 20, "Missing data on instance2"
+    expected_ids = [(i,) for i in range(20)]
+    ids_query = "MATCH (n) RETURN n.id ORDER BY n.id;"
+    assert execute_and_fetch_all(cursor1, ids_query) == expected_ids, "Incorrect data on instance1"
+    assert execute_and_fetch_all(cursor2, ids_query) == expected_ids, "Incorrect data on instance2"
 
 
 if __name__ == "__main__":

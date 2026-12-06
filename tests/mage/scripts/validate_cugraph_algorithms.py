@@ -32,6 +32,7 @@ import sys
 import tempfile
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from neo4j import GraphDatabase
 import networkx as nx
@@ -172,18 +173,16 @@ def get_networkx_ground_truth(G: nx.DiGraph) -> dict[str, Any]:
 
 def values_match(expected: float, actual: float, name: str = "") -> tuple[bool, str]:
     """Check if two values match within tolerance."""
-    if abs(expected) < ABS_TOLERANCE and abs(actual) < ABS_TOLERANCE:
-        return True, ""
-
     if abs(expected) < ABS_TOLERANCE:
-        diff = abs(actual)
-    else:
-        diff = abs(actual - expected) / abs(expected)
+        abs_diff = abs(actual - expected)
+        if abs_diff <= ABS_TOLERANCE:
+            return True, ""
+        return False, f"{name}: expected {expected:.6f}, got {actual:.6f} (abs diff: {abs_diff:.6f})"
 
-    if diff <= TOLERANCE:
+    rel_diff = abs(actual - expected) / abs(expected)
+    if rel_diff <= TOLERANCE:
         return True, ""
-    else:
-        return False, f"{name}: expected {expected:.6f}, got {actual:.6f} (diff: {diff:.1%})"
+    return False, f"{name}: expected {expected:.6f}, got {actual:.6f} (diff: {rel_diff:.1%})"
 
 
 def communities_match(expected: dict[str, int], actual: dict[str, int]) -> tuple[bool, str]:
@@ -233,26 +232,31 @@ def run_cmd(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess:
     return subprocess.run(cmd, capture_output=True, text=True, check=check)
 
 
-def setup_container():
-    """Stop old container and start fresh one with latest image."""
+def parse_local_bolt_port(uri: str) -> int:
+    """Return the local Bolt port for the validation container, rejecting non-local targets."""
+    parsed = urlparse(uri)
+    if parsed.scheme not in ("bolt", "bolt+s", "bolt+ssc", "neo4j", "neo4j+s", "neo4j+ssc"):
+        raise ValueError(f"Unsupported MEMGRAPH_URI scheme: {uri!r}")
+    if parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError(
+            f"MEMGRAPH_URI ({uri!r}) must target localhost, 127.0.0.1, or ::1 because this script "
+            "starts and clears its own local validation container."
+        )
+    return parsed.port or 7687
+
+
+def teardown_container():
+    """Stop and remove the validation container."""
+    print(f"\n>>> Stopping and removing container '{CONTAINER_NAME}'...")
+    run_cmd(["docker", "stop", CONTAINER_NAME], check=False)
+    run_cmd(["docker", "rm", CONTAINER_NAME], check=False)
+
+
+def setup_container(bolt_port: int = 7687):
+    """Stop old validation container and start a fresh one with the configured image."""
     print("\n" + "=" * 60)
     print("CONTAINER SETUP")
     print("=" * 60)
-
-    print("\n>>> Killing all memgraph containers...")
-    result = run_cmd(["docker", "ps", "-a", "--format", "{{.Names}}"], check=False)
-    for container in result.stdout.strip().split("\n"):
-        if container and "memgraph" in container.lower():
-            print(f"  Stopping {container}...")
-            run_cmd(["docker", "stop", container], check=False)
-            run_cmd(["docker", "rm", container], check=False)
-
-    print(f"\n>>> Clearing entire data directory at {MEMGRAPH_DATA_DIR}...")
-    if MEMGRAPH_DATA_DIR.exists():
-        shutil.rmtree(MEMGRAPH_DATA_DIR)
-        print("  Removed all old data")
-    MEMGRAPH_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    print("  Created fresh directory")
 
     print(f"\n>>> Checking image '{IMAGE_NAME}' exists...")
     result = run_cmd(["docker", "images", "-q", IMAGE_NAME], check=False)
@@ -263,7 +267,28 @@ def setup_container():
         sys.exit(1)
     print(f"  Image ID: {result.stdout.strip()}")
 
-    print(f"\n>>> Starting new container '{CONTAINER_NAME}'...")
+    print(f"\n>>> Removing existing validation container '{CONTAINER_NAME}' if present...")
+    result = run_cmd(
+        ["docker", "ps", "-a", "--filter", f"name=^{CONTAINER_NAME}$", "--format", "{{.Names}}"],
+        check=False,
+    )
+    for container in result.stdout.strip().splitlines():
+        if container == CONTAINER_NAME:
+            print(f"  Stopping {container}...")
+            run_cmd(["docker", "stop", container], check=False)
+            run_cmd(["docker", "rm", container], check=False)
+
+    if _using_temp_dir:
+        print(f"\n>>> Preparing temp data directory at {MEMGRAPH_DATA_DIR}...")
+        if MEMGRAPH_DATA_DIR.exists():
+            shutil.rmtree(MEMGRAPH_DATA_DIR)
+        MEMGRAPH_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        print("  Created fresh temp directory")
+    else:
+        print(f"\n>>> Ensuring configured data directory exists at {MEMGRAPH_DATA_DIR}...")
+        MEMGRAPH_DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+    print(f"\n>>> Starting new container '{CONTAINER_NAME}' on port {bolt_port}...")
     uid = os.getuid()
     gid = os.getgid()
 
@@ -278,11 +303,7 @@ def setup_container():
         "--gpus",
         "all",
         "-p",
-        "7687:7687",
-        "-p",
-        "7444:7444",
-        "-p",
-        "3000:3000",
+        f"{bolt_port}:7687",
         "-v",
         f"{MEMGRAPH_DATA_DIR}:/var/lib/memgraph:z",
         IMAGE_NAME,
@@ -296,12 +317,16 @@ def setup_container():
     container_id = result.stdout.strip()[:12]
     print(f"  Container started: {container_id}")
 
-    print("\n>>> Verifying container uses correct image...")
-    result = run_cmd(["docker", "inspect", "--format", "{{.Config.Image}}", CONTAINER_NAME])
-    actual_image = result.stdout.strip()
-    print(f"  Container image: {actual_image}")
-    if actual_image != IMAGE_NAME:
-        print(f"  WARNING: Expected {IMAGE_NAME}, got {actual_image}")
+    try:
+        print("\n>>> Verifying container uses correct image...")
+        result = run_cmd(["docker", "inspect", "--format", "{{.Config.Image}}", CONTAINER_NAME])
+        actual_image = result.stdout.strip()
+        print(f"  Container image: {actual_image}")
+        if actual_image != IMAGE_NAME:
+            print(f"  WARNING: Expected {IMAGE_NAME}, got {actual_image}")
+    except Exception:
+        teardown_container()
+        raise
 
 
 def wait_for_memgraph(driver, max_retries=30, delay=2):
@@ -668,6 +693,14 @@ def test_leiden(session, ground_truth: dict) -> bool:
             return False
         print(f"  ✓ B1-B4 are in same community")
 
+        # Check that A and B communities are different
+        a_comm = actual_communities["A1"]
+        b_comm = actual_communities["B1"]
+        if a_comm == b_comm:
+            print(f"  ✗ A and B communities should be different but both are {a_comm}")
+            return False
+        print("  ✓ A and B are in different communities")
+
         return True
 
     except Exception as e:
@@ -881,12 +914,18 @@ def main():
     for name in sorted(bc.keys(), key=lambda x: bc[x], reverse=True)[:3]:
         print(f"    {name}: {bc[name]:.6f}")
 
-    # Setup container with fresh image
-    setup_container()
-
-    driver = GraphDatabase.driver(MEMGRAPH_URI, auth=(MEMGRAPH_USER, MEMGRAPH_PASSWORD))
+    driver = None
+    container_started = False
 
     try:
+        bolt_port = parse_local_bolt_port(MEMGRAPH_URI)
+
+        # Setup container with fresh image bound to the configured local Bolt port
+        setup_container(bolt_port)
+        container_started = True
+
+        driver = GraphDatabase.driver(MEMGRAPH_URI, auth=(MEMGRAPH_USER, MEMGRAPH_PASSWORD))
+
         if not wait_for_memgraph(driver):
             sys.exit(1)
 
@@ -930,11 +969,14 @@ def main():
                 sys.exit(0)
 
     finally:
+        if driver is not None:
+            driver.close()
+        if container_started:
+            teardown_container()
         # Cleanup temp directory if we created one
         if _using_temp_dir and MEMGRAPH_DATA_DIR.exists():
             print(f"\n>>> Cleaning up temp data directory: {MEMGRAPH_DATA_DIR}")
             shutil.rmtree(MEMGRAPH_DATA_DIR, ignore_errors=True)
-        driver.close()
 
 
 if __name__ == "__main__":

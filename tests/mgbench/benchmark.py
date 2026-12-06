@@ -361,18 +361,23 @@ def resolve_high_availability_args(args):
 
 def sanitize_args(args):
     resolve_high_availability_args(args)
-    assert args.benchmarks is not None, helpers.list_available_workloads()
-    assert args.num_workers_for_import > 0
-    assert args.num_workers_for_benchmark > 0
-    assert args.export_results is not None, "Pass where will results be saved"
-    assert args.single_threaded_runtime_sec >= 1, "Low runtime value, consider extending time for more accurate results"
-    assert (
-        args.workload_realistic is None or args.workload_mixed is None
-    ), "Cannot run both realistic and mixed workload, only one mode run at the time"
-    assert (
-        args.workload_realistic is None or args.workload_realistic[0] > 0
-    ), "--workload-realistic needs a query count above zero"
-    assert args.workload_mixed is None or args.workload_mixed[0] > 0, "--workload-mixed needs a query count above zero"
+    if args.benchmarks is None:
+        helpers.list_available_workloads()
+        raise ValueError("No benchmark workloads specified")
+    if args.num_workers_for_import <= 0:
+        raise ValueError("--num-workers-for-import must be greater than 0")
+    if args.num_workers_for_benchmark <= 0:
+        raise ValueError("--num-workers-for-benchmark must be greater than 0")
+    if args.export_results is None:
+        raise ValueError("Pass where will results be saved")
+    if args.single_threaded_runtime_sec < 1:
+        raise ValueError("Low runtime value, consider extending time for more accurate results")
+    if args.workload_realistic is not None and args.workload_mixed is not None:
+        raise ValueError("Cannot run both realistic and mixed workload, only one mode run at the time")
+    if args.workload_realistic is not None and args.workload_realistic[0] <= 0:
+        raise ValueError("--workload-realistic needs a query count above zero")
+    if args.workload_mixed is not None and args.workload_mixed[0] <= 0:
+        raise ValueError("--workload-mixed needs a query count above zero")
 
     # Auto-detect vendor binary if not specified and the installation type starts a local binary
     if (
@@ -932,8 +937,9 @@ def setup_indices_and_import_dataset(client, vendor_runner, generated_queries, w
             log.info("Finished setting up indexes.")
             log.info("Started importing dataset")
             if storage_mode == ON_DISK_TRANSACTIONAL:
-                import_results = client.execute(file_path=workload.get_node_file(), num_workers=1, log_args=True)
-                import_results = client.execute(file_path=workload.get_edge_file(), num_workers=1, log_args=True)
+                node_import_results = client.execute(file_path=workload.get_node_file(), num_workers=1, log_args=True)
+                edge_import_results = client.execute(file_path=workload.get_edge_file(), num_workers=1, log_args=True)
+                import_results = node_import_results + edge_import_results
             else:
                 import_results = client.execute(
                     file_path=workload.get_file(), num_workers=benchmark_context.num_workers_for_import, log_args=True
@@ -1049,8 +1055,20 @@ def run_target_workloads(benchmark_context, target_workloads, bench_results):
         benchmark_context.set_active_workload(workload.NAME)
         benchmark_context.set_active_variant(workload.get_variant())
 
-        if workload.is_disk_workload() and benchmark_context.export_results_on_disk_txn:
-            run_on_disk_transactional_benchmark(benchmark_context, workload, bench_queries, bench_results.disk_results)
+        if workload.is_disk_workload():
+            if benchmark_context.export_results_on_disk_txn:
+                run_on_disk_transactional_benchmark(
+                    benchmark_context, workload, bench_queries, bench_results.disk_results
+                )
+            elif benchmark_context.vendor_name == GraphVendors.NEO4J:
+                # Neo4j is disk-backed natively and does not support Memgraph's STORAGE MODE ON_DISK_TRANSACTIONAL.
+                run_in_memory_transactional_benchmark(
+                    benchmark_context, workload, bench_queries, bench_results.in_memory_txn_results
+                )
+            else:
+                raise ValueError(
+                    f"Disk workload '{workload.NAME}' requires --export-results-on-disk-txn to run on-disk benchmarks."
+                )
         else:
             run_in_memory_transactional_benchmark(
                 benchmark_context, workload, bench_queries, bench_results.in_memory_txn_results
@@ -1204,6 +1222,13 @@ def validate_target_workloads(benchmark_context, target_workloads):
         log.info("Currently available workloads: ")
         log.log(helpers.list_available_workloads(benchmark_context.customer_workloads))
         sys.exit(1)
+    if not benchmark_context.export_results_on_disk_txn and benchmark_context.vendor_name != GraphVendors.NEO4J:
+        disk_workloads = [workload.NAME for workload, _ in target_workloads if workload.is_disk_workload()]
+        if disk_workloads:
+            raise ValueError(
+                f"Disk workload(s) {', '.join(sorted(set(disk_workloads)))} require --export-results-on-disk-txn "
+                f"to run on-disk benchmarks."
+            )
 
 
 def log_benchmark_summary(results: Dict, storage_mode):
@@ -1231,9 +1256,27 @@ def log_benchmark_summary(results: Dict, storage_mode):
     log.log("-" * 90)
 
 
+SENSITIVE_ARG_TOKENS = ("password", "passwd", "secret", "token", "api_key", "apikey", "credential", "private_key")
+
+
+def is_sensitive_arg_key(key):
+    normalized = str(key).lower().replace("-", "_")
+    return any(token in normalized for token in SENSITIVE_ARG_TOKENS)
+
+
+def redact_vendor_args(vendor_args):
+    if not isinstance(vendor_args, dict):
+        return vendor_args
+    return {key: ("<redacted>" if is_sensitive_arg_key(key) else value) for key, value in vendor_args.items()}
+
+
 def log_benchmark_arguments(benchmark_context):
     log.init("Executing benchmark with following arguments: ")
     for key, value in benchmark_context.__dict__.items():
+        if key == "vendor_args":
+            value = redact_vendor_args(value)
+        elif is_sensitive_arg_key(key):
+            value = "<redacted>"
         log.log("{:<30} : {:<30}".format(str(key), str(value)))
 
 

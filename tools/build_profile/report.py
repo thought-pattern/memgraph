@@ -267,7 +267,7 @@ def concurrency(steps):
     events.sort(key=lambda e: (e[0], e[1]))
     running = {}
     max_count = defaultdict(int)
-    worst = {"sum_kb": 0, "anon_kb": 0, "t": None, "steps": []}
+    worst = {"sum_kb": 0, "sum_t": None, "anon_kb": 0, "t": None, "steps": []}
     for t, delta, s in events:
         if delta > 0:
             running[id(s)] = s
@@ -279,14 +279,15 @@ def concurrency(steps):
         counts["all"] = len(running)
         for k, v in counts.items():
             max_count[k] = max(max_count[k], v)
+        rss = sum(peak_kb(r) for r in running.values())
+        if rss > worst["sum_kb"]:
+            worst["sum_kb"] = rss
+            worst["sum_t"] = t
         anon = sum(anon_kb(r) for r in running.values())
         if anon > worst["anon_kb"]:
-            worst = {
-                "sum_kb": sum(peak_kb(r) for r in running.values()),
-                "t": t,
-                "anon_kb": anon,
-                "steps": sorted(running.values(), key=anon_kb, reverse=True)[:8],
-            }
+            worst["anon_kb"] = anon
+            worst["t"] = t
+            worst["steps"] = sorted(running.values(), key=anon_kb, reverse=True)[:8]
     return dict(max_count), worst
 
 
@@ -401,11 +402,13 @@ def kind_rows(steps, key, top=None):
     return rows[:top] if top else rows
 
 
-def timeline_table(rows, wanted):
+def timeline_table(rows, wanted, include_cgroup=None):
     """Condense per-sample rows into about `wanted` buckets, keeping each
     bucket's peak so a short spike is not averaged away."""
     if not rows:
         return []
+    if include_cgroup is None:
+        include_cgroup = any(r["cgroup_kb"] is not None for r in rows)
     span = rows[-1]["rel_s"] - rows[0]["rel_s"]
     bucket_s = max(span / max(wanted, 1), 1e-3)
     buckets = defaultdict(list)
@@ -428,8 +431,9 @@ def timeline_table(rows, wanted):
             max(r["link"] for r in group),
             max(r["other"] for r in group),
         ]
-        if peak["cgroup_kb"] is not None:
-            row.append(fmt_mib(max(r["cgroup_kb"] or 0 for r in group)))
+        if include_cgroup:
+            cg_vals = [r["cgroup_kb"] for r in group if r["cgroup_kb"] is not None]
+            row.append(fmt_mib(max(cg_vals)) if cg_vals else "-")
         out.append(row)
     return out
 
@@ -562,8 +566,9 @@ def build_report(meta, steps, samples, cfg, top, timeline_rows_wanted=30):
         + ", ".join(f"{k}={v}" for k, v in sorted(max_count.items(), key=lambda kv: (kv[0] != "all", kv[0])))
     )
     out.append(
-        f"  worst-case demand (sum of running steps' peaks): {fmt_mib(worst['sum_kb'])} MiB RSS,"
-        f" {fmt_mib(worst['anon_kb'])} MiB anon, at +{fmt_s((worst['t'] or t_start) - t_start)}"
+        f"  worst-case demand (sum of running steps' peaks): {fmt_mib(worst['sum_kb'])} MiB RSS"
+        + (f" at +{fmt_s((worst['sum_t'] or t_start) - t_start)}," if worst["sum_t"] != worst["t"] else ",")
+        + f" {fmt_mib(worst['anon_kb'])} MiB anon, at +{fmt_s((worst['t'] or t_start) - t_start)}"
     )
     for s in worst["steps"][:5]:
         out.append(f"      {fmt_mib(anon_kb(s)):>8} MiB anon  {s['kind']:<8} {shorten(label(s, root), 60)}")
@@ -595,11 +600,12 @@ def build_report(meta, steps, samples, cfg, top, timeline_rows_wanted=30):
             "  'build' is machine used memory (MemTotal - MemAvailable) above the pre-build baseline;"
             " 'anon/rss demand' sums the peaks of the steps running at that moment."
         )
+        has_cgroup = any(r["cgroup_kb"] is not None for r in rows)
         out.append(
             table(
                 ["time", "build MiB", "", "avail MiB", "anon demand", "rss demand", "compile", "link", "other"]
-                + (["cgroup MiB"] if rows[0]["cgroup_kb"] is not None else []),
-                timeline_table(rows, timeline_rows_wanted),
+                + (["cgroup MiB"] if has_cgroup else []),
+                timeline_table(rows, timeline_rows_wanted, include_cgroup=has_cgroup),
                 (1, 3, 4, 5, 6, 7, 8, 9),
             )
         )
@@ -736,7 +742,7 @@ def write_trace(path, steps, samples, root):
                 "cat": s["kind"],
                 "ph": "X",
                 "ts": (s["start"] - t0) * 1e6,
-                "dur": max(s["wall_s"], 1e-4) * 1e6,
+                "dur": max(s["end"] - s["start"], 1e-4) * 1e6,
                 "pid": 1,
                 "tid": lane + 1,
                 "args": {

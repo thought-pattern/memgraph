@@ -99,27 +99,25 @@ def test_tenant_profile_mutations_replicate(connection, test_name):
     execute_and_fetch_all(main_cursor, "CREATE TENANT PROFILE repl_prof LIMIT memory_limit 200 MB")
     mg_sleep_and_assert_collection(_expected_replicas(2), show_replicas_func(main_cursor))
     rows = _show_tenant_profiles(repl_cursor)
-    assert len(rows) == 1
-    assert rows[0][0] == "repl_prof"
-    assert "200" in rows[0][1]
+    assert rows == [("repl_prof", "200.00MiB", "")]
 
     # ALTER replicates
     execute_and_fetch_all(main_cursor, "ALTER TENANT PROFILE repl_prof SET memory_limit 500 MB")
     mg_sleep_and_assert_collection(_expected_replicas(3), show_replicas_func(main_cursor))
     rows = _show_tenant_profiles(repl_cursor)
-    assert "500" in rows[0][1]
+    assert rows == [("repl_prof", "500.00MiB", "")]
 
     # SET ON DATABASE replicates
     execute_and_fetch_all(main_cursor, "SET TENANT PROFILE ON DATABASE memgraph TO repl_prof")
     mg_sleep_and_assert_collection(_expected_replicas(4), show_replicas_func(main_cursor))
     rows = _show_tenant_profiles(repl_cursor)
-    assert "memgraph" in rows[0][2]
+    assert rows == [("repl_prof", "500.00MiB", "memgraph")]
 
     # REMOVE FROM DATABASE replicates
     execute_and_fetch_all(main_cursor, "REMOVE TENANT PROFILE FROM DATABASE memgraph")
     mg_sleep_and_assert_collection(_expected_replicas(5), show_replicas_func(main_cursor))
     rows = _show_tenant_profiles(repl_cursor)
-    assert "memgraph" not in rows[0][2]
+    assert rows == [("repl_prof", "500.00MiB", "")]
 
     # DROP replicates
     execute_and_fetch_all(main_cursor, "DROP TENANT PROFILE repl_prof")

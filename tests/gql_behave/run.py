@@ -69,7 +69,7 @@ def main():
     add_argument("--single-feature", action="store_true", help="pause after every feature")
     add_argument("--stats-file", default="", help="statistics output file")
     add_argument("--storage-mode", help="Memgraph storage mode")
-    add_argument("--scenario", help="Single scenario to run")
+    argp.add_argument("--scenario", help="Single scenario to run")
     add_argument("--parallel-execution", action="store_true", help="prepend USING PARALLEL EXECUTION to read queries")
 
     # Parse arguments
@@ -112,7 +112,9 @@ def main():
     behave_args = [behave_test_path]
     for arg_name in args_value:
         var_name = arg_name[2:].replace("-", "_")
-        behave_args.extend([arg_name, getattr(parsed_args, var_name)])
+        value = getattr(parsed_args, var_name)
+        if value is not None:
+            behave_args.extend([arg_name, value])
     for arg_name, arg_val in args_bool:
         var_name = arg_name[2:].replace("-", "_")
         current = getattr(parsed_args, var_name)

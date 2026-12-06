@@ -18,6 +18,7 @@ import argparse
 import html
 import json
 import os
+import re
 import sys
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of the tools tree
@@ -119,10 +120,16 @@ def main():
         template = f.read()
     # The template's __TITLE__, __SUBTITLE__ and __DATA__ markers take the run's
     # text (HTML-escaped) and its JSON; "</" is escaped so no label can close the script tag.
-    page = (
-        template.replace("__TITLE__", html.escape(data["title"]))
-        .replace("__SUBTITLE__", html.escape(data["subtitle"]))
-        .replace("__DATA__", json.dumps(data, separators=(",", ":")).replace("</", "<\\/"))
+    # Substitute all markers in one pass so display text containing another marker is left intact.
+    replacements = {
+        "__TITLE__": html.escape(data["title"]),
+        "__SUBTITLE__": html.escape(data["subtitle"]),
+        "__DATA__": json.dumps(data, separators=(",", ":")).replace("</", "<\\/"),
+    }
+    page = re.sub(
+        "|".join(re.escape(marker) for marker in replacements),
+        lambda m: replacements[m.group(0)],
+        template,
     )
     with open(args.out, "w") as f:
         f.write(page)

@@ -104,10 +104,12 @@ def cleanup(workload, keep_directories=True):
 
 def run(args):
     workloads = load_workloads(args.workloads_root_directory)
+    if args.workload_name is not None:
+        workloads = [w for w in workloads if w["name"] == args.workload_name]
+        if not workloads:
+            raise RuntimeError(f"Workload '{args.workload_name}' not found.")
     for workload in workloads:
         workload_name = workload["name"]
-        if args.workload_name is not None and args.workload_name != workload_name:
-            continue
         log.info("%s STARTED.", workload_name)
 
         try:

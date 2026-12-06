@@ -59,7 +59,7 @@ def get_all_tests():
     """
     tests = []
 
-    test_path = Path().cwd()
+    test_path = Path(__file__).resolve().parent
 
     for module_test_dir in test_path.iterdir():
         if not module_test_dir.is_dir() or not module_test_dir.name.endswith(TestConstants.TEST_MODULE_DIR_SUFFIX):

@@ -330,38 +330,30 @@ def test_set_offset(kafka_producer, kafka_topics, connection, transformation):
                 (f"MATCH (n: MESSAGE {{payload: '{expected_msgs[-1]}'}})" "RETURN n"),
             )
         common.stop_stream(cursor, "test")
-        res = common.execute_and_fetch_all(cursor, "MATCH (n) RETURN n.payload")
-        return res
+        res = common.execute_and_fetch_all(cursor, "MATCH (n:MESSAGE) RETURN n.payload, n.offset")
+        return sorted(((payload, int(offset)) for payload, offset in res), key=lambda row: (row[1], row[0]))
 
     def execute_set_offset_and_consume(id, expected_msgs):
         common.execute_and_fetch_all(cursor, f"CALL mg.kafka_set_stream_offset('test', {id})")
         return consume(expected_msgs)
 
     with pytest.raises(mgclient.DatabaseError):
-        res = common.execute_and_fetch_all(cursor, "CALL mg.kafka_set_stream_offset('foo', 10)")
-
-    def comparison_check(a, b):
-        return a == str(b).strip("'(,)")
+        common.execute_and_fetch_all(cursor, "CALL mg.kafka_set_stream_offset('foo', 10)")
 
     res = execute_set_offset_and_consume(10, messages[10:])
-    assert len(res) == 10
-    assert all([comparison_check(a, b) for a, b in zip(messages[10:], res)])
+    assert res == [(msg, offset) for offset, msg in enumerate(messages[10:], start=10)]
     common.execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n")
 
     res = execute_set_offset_and_consume(-1, messages)
-    assert len(res) == len(messages)
-    assert all([comparison_check(a, b) for a, b in zip(messages, res)])
-    res = common.execute_and_fetch_all(cursor, "MATCH (n) return n.offset")
-    assert all([comparison_check(str(i), res[i]) for i in range(1, 20)])
-    res = common.execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n")
+    assert res == [(msg, offset) for offset, msg in enumerate(messages)]
+    common.execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n")
 
     res = execute_set_offset_and_consume(-2, [])
-    assert len(res) == 0
+    assert res == []
     last_msg = "Final Message"
     kafka_producer.send(kafka_topics[0], last_msg.encode()).get(timeout=KAFKA_PRODUCER_SENDING_MSG_DEFAULT_TIMEOUT)
     res = consume([last_msg])
-    assert len(res) == 1
-    assert comparison_check("Final Message", res[0])
+    assert res == [(last_msg, len(messages))]
     common.execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n")
 
 

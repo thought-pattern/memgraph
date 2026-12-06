@@ -121,6 +121,10 @@ def vertex_count(cursor):
     return execute_and_fetch_all(cursor, "MATCH (n) RETURN count(n)")[0][0]
 
 
+def node_ids(cursor, label: str):
+    return [row[0] for row in execute_and_fetch_all(cursor, f"MATCH (n:{label}) RETURN n.id ORDER BY n.id")]
+
+
 def log_contains(log_file: str, *fragments: str):
     # The log is a daily file, so its name carries the date: instance_1.log is written as instance_1_<date>.log.
     stem, _ = os.path.splitext(os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "logs", log_file))
@@ -156,11 +160,15 @@ def test_replica_recovers_from_snapshot_sent_by_main(test_name, monkeypatch):
 
     interactive_mg_runner.kill(instances, "instance_1", keep_directories=True)
 
-    for _ in range(WRITES_WHILE_REPLICA_DOWN):
-        execute_and_fetch_all(main_cursor, f"UNWIND range(1, {NODES_PER_WRITE}) AS i CREATE (:Late {{id: i}})")
+    for batch in range(WRITES_WHILE_REPLICA_DOWN):
+        start_id = batch * NODES_PER_WRITE + 1
+        end_id = (batch + 1) * NODES_PER_WRITE
+        execute_and_fetch_all(main_cursor, f"UNWIND range({start_id}, {end_id}) AS i CREATE (:Late {{id: i}})")
     snapshot_path = execute_and_fetch_all(main_cursor, "CREATE SNAPSHOT")[0][0]
     snapshot_name = os.path.basename(snapshot_path)
     expected_nodes = INITIAL_NODES + WRITES_WHILE_REPLICA_DOWN * NODES_PER_WRITE
+    expected_initial_ids = list(range(1, INITIAL_NODES + 1))
+    expected_late_ids = list(range(1, WRITES_WHILE_REPLICA_DOWN * NODES_PER_WRITE + 1))
 
     # The trigger lives outside the data directory, which the replica cleans on startup.
     trigger = os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "data", f"{file}_{test_name}_trigger")
@@ -182,7 +190,10 @@ def test_replica_recovers_from_snapshot_sent_by_main(test_name, monkeypatch):
         os.remove(trigger)
 
     # With space again, the main's next attempt delivers the snapshot.
-    mg_sleep_and_assert(expected_nodes, partial(vertex_count, connect(host="localhost", port=7688).cursor()))
+    replica_1_cursor = connect(host="localhost", port=7688).cursor()
+    mg_sleep_and_assert(expected_nodes, partial(vertex_count, replica_1_cursor))
+    mg_sleep_and_assert(expected_initial_ids, partial(node_ids, replica_1_cursor, "Node"))
+    mg_sleep_and_assert(expected_late_ids, partial(node_ids, replica_1_cursor, "Late"))
 
     # The data reached the replica through the snapshot, not through WAL files.
     assert log_contains(
@@ -195,9 +206,13 @@ def test_replica_recovers_from_snapshot_sent_by_main(test_name, monkeypatch):
     assert not os.path.isdir(received_dir) or not os.listdir(received_dir)
 
     # The replica keeps replicating normally afterwards.
-    execute_and_fetch_all(main_cursor, "CREATE (:AfterRecovery)")
-    mg_sleep_and_assert(expected_nodes + 1, partial(vertex_count, connect(host="localhost", port=7688).cursor()))
-    mg_sleep_and_assert(expected_nodes + 1, partial(vertex_count, connect(host="localhost", port=7689).cursor()))
+    execute_and_fetch_all(main_cursor, "CREATE (:AfterRecovery {id: 1})")
+    replica_2_cursor = connect(host="localhost", port=7689).cursor()
+    for replica_cursor in (replica_1_cursor, replica_2_cursor):
+        mg_sleep_and_assert(expected_nodes + 1, partial(vertex_count, replica_cursor))
+        mg_sleep_and_assert(expected_initial_ids, partial(node_ids, replica_cursor, "Node"))
+        mg_sleep_and_assert(expected_late_ids, partial(node_ids, replica_cursor, "Late"))
+        mg_sleep_and_assert([1], partial(node_ids, replica_cursor, "AfterRecovery"))
 
 
 if __name__ == "__main__":

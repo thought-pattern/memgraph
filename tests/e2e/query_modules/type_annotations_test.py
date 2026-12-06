@@ -9,9 +9,11 @@
 # by the Apache License, Version 2.0, included in the file
 # licenses/APL.txt.
 
+import datetime
 import sys
 
 from neo4j import GraphDatabase
+from neo4j.exceptions import ClientError
 import pytest
 
 
@@ -48,7 +50,7 @@ def test_point2d_round_trip(driver):
 def test_point2d_arg_type_mismatch(driver):
     """Passing wrong type to a Point2d-typed parameter should fail."""
     with driver.session() as session:
-        with pytest.raises(Exception):
+        with pytest.raises(ClientError, match="must be of type POINT_2D"):
             session.run("CALL type_annotations.echo_point2d(42) YIELD result RETURN result;").consume()
 
 
@@ -72,7 +74,7 @@ def test_point3d_round_trip(driver):
 def test_point3d_arg_type_mismatch(driver):
     """Passing wrong type to a Point3d-typed parameter should fail."""
     with driver.session() as session:
-        with pytest.raises(Exception):
+        with pytest.raises(ClientError, match="must be of type POINT_3D"):
             session.run("CALL type_annotations.echo_point3d('not a point') YIELD result RETURN result;").consume()
 
 
@@ -91,12 +93,17 @@ def test_zoned_date_time_round_trip(driver):
         assert dt.month == 4
         assert dt.day == 21
         assert dt.hour == 14
+        assert dt.minute == 15
+        assert dt.second == 16
+        assert dt.tzinfo is not None
+        assert dt.utcoffset() == datetime.timedelta(0)
+        assert str(dt.tzinfo) == "UTC"
 
 
 def test_zoned_date_time_arg_type_mismatch(driver):
     """Passing wrong type to a ZonedDateTime-typed parameter should fail."""
     with driver.session() as session:
-        with pytest.raises(Exception):
+        with pytest.raises(ClientError, match="must be of type ZONED_DATE_TIME"):
             session.run("CALL type_annotations.echo_zoned_date_time(42) YIELD result RETURN result;").consume()
 
 

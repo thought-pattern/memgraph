@@ -168,13 +168,17 @@ def test_writing_disabled_on_main_restart():
 
     mg_sleep_and_assert(expected_cluster_coord3, partial(show_instances, coordinator3_cursor))
 
+    # Delay health checks while restarting instance_3 so the coordinator does not re-enable writing before the probe.
+    execute_and_fetch_all(coordinator3_cursor, "SET COORDINATOR SETTING 'instance_health_check_frequency_sec' TO '60'")
+
     interactive_mg_runner.start(MEMGRAPH_INSTANCES_DESCRIPTION, "instance_3")
 
-    try:
-        instance3_cursor = connect(host="localhost", port=7689).cursor()
+    instance3_cursor = connect(host="localhost", port=7689).cursor()
+    with pytest.raises(Exception) as e:
         execute_and_fetch_all(instance3_cursor, "CREATE (n:Node {name: 'node'})")
-    except Exception as e:
-        assert str(e).startswith("Write queries currently forbidden on the main instance.")
+    assert str(e.value).startswith("Write queries currently forbidden on the main instance.")
+
+    execute_and_fetch_all(coordinator3_cursor, "SET COORDINATOR SETTING 'instance_health_check_frequency_sec' TO '1'")
 
     expected_cluster_coord3 = [
         ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),

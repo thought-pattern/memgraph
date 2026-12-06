@@ -65,53 +65,65 @@ def start_memgraph(memgraph_args: List[any]) -> subprocess:
     return memgraph
 
 
-def execute_with_user(queries):
+def execute_with_user(tester_binary: str, queries: List[str]):
     return execute_tester(
         tester_binary, queries, should_fail=False, check_failure=True, username="admin", password="admin"
     )
 
 
 def cleanup(memgraph):
-    if memgraph.poll() is None:
-        pid = memgraph.pid
+    if memgraph is not None and memgraph.poll() is None:
+        memgraph.terminate()
         try:
-            os.kill(pid, SIGNAL_SIGTERM)
-        except os.OSError:
-            assert False
-        memgraph.wait(timeout=30)
+            memgraph.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            memgraph.kill()
+            memgraph.wait()
 
 
-def execute_without_user(queries, should_fail=False, failure_message="", check_failure=True):
+def execute_without_user(
+    tester_binary: str, queries: List[str], should_fail=False, failure_message="", check_failure=True
+):
     return execute_tester(tester_binary, queries, should_fail, failure_message, "", "", check_failure)
 
 
-def test_without_env_variables(memgraph_args: List[any]) -> None:
+def test_without_env_variables(tester_binary: str, memgraph_args: List[any]) -> None:
     memgraph = start_memgraph(memgraph_args)
-    execute_without_user(["MATCH (n) RETURN n"], False)
-    cleanup(memgraph)
+    try:
+        execute_without_user(tester_binary, ["MATCH (n) RETURN n"], False)
+    finally:
+        cleanup(memgraph)
 
 
-def test_with_user_password_env_variables(memgraph_args: List[any]) -> None:
+def test_with_user_password_env_variables(tester_binary: str, memgraph_args: List[any]) -> None:
     os.environ["MEMGRAPH_USER"] = "admin"
     os.environ["MEMGRAPH_PASSWORD"] = "admin"
-    memgraph = start_memgraph(memgraph_args)
-    execute_with_user(["MATCH (n) RETURN n"])
-    execute_without_user(["MATCH (n) RETURN n"], True, "Handshake with the server failed!", True)
-    cleanup(memgraph)
-    del os.environ["MEMGRAPH_USER"]
-    del os.environ["MEMGRAPH_PASSWORD"]
+    memgraph = None
+    try:
+        memgraph = start_memgraph(memgraph_args)
+        execute_with_user(tester_binary, ["MATCH (n) RETURN n"])
+        execute_without_user(tester_binary, ["MATCH (n) RETURN n"], True, "Handshake with the server failed!", True)
+    finally:
+        cleanup(memgraph)
+        os.environ.pop("MEMGRAPH_USER", None)
+        os.environ.pop("MEMGRAPH_PASSWORD", None)
 
 
-def test_with_passfile_env_variable(storage_directory: tempfile.TemporaryDirectory, memgraph_args: List[any]) -> None:
+def test_with_passfile_env_variable(
+    tester_binary: str, storage_directory: tempfile.TemporaryDirectory, memgraph_args: List[any]
+) -> None:
     with open(os.path.join(storage_directory.name, "passfile.txt"), "w") as temp_file:
         temp_file.write("admin:admin")
 
     os.environ["MEMGRAPH_PASSFILE"] = storage_directory.name + "/passfile.txt"
-    memgraph = start_memgraph(memgraph_args)
-    execute_with_user(["MATCH (n) RETURN n"])
-    execute_without_user(["MATCH (n) RETURN n"], True, "Handshake with the server failed!", True)
-    del os.environ["MEMGRAPH_PASSFILE"]
-    cleanup(memgraph)
+    memgraph = None
+    try:
+        memgraph = start_memgraph(memgraph_args)
+        execute_with_user(tester_binary, ["MATCH (n) RETURN n"])
+        execute_without_user(tester_binary, ["MATCH (n) RETURN n"], True, "Handshake with the server failed!", True)
+    finally:
+        os.environ.pop("MEMGRAPH_PASSFILE", None)
+        cleanup(memgraph)
 
 
 def execute_test(memgraph_binary: str, tester_binary: str) -> None:
@@ -138,18 +150,18 @@ def execute_test(memgraph_binary: str, tester_binary: str) -> None:
     # Start the memgraph binary
 
     # Run the test with all combinations of permissions
-    print("\033[1;36m~~ Starting env variable check test ~~\033[0m")
-    test_without_env_variables(memgraph_args)
-    test_with_user_password_env_variables(memgraph_args)
-    test_with_passfile_env_variable(storage_directory, memgraph_args)
-    print("\033[1;36m~~ Ended env variable check test ~~\033[0m")
-
-    if "MEMGRAPH_USER" in return_to_prev_state:
-        os.environ["MEMGRAPH_USER"] = return_to_prev_state["MEMGRAPH_USER"]
-    if "MEMGRAPH_PASSWORD" in return_to_prev_state:
-        os.environ["MEMGRAPH_PASSWORD"] = return_to_prev_state["MEMGRAPH_PASSWORD"]
-    if "MEMGRAPH_PASSFILE" in return_to_prev_state:
-        os.environ["MEMGRAPH_PASSFILE"] = return_to_prev_state["MEMGRAPH_PASSFILE"]
+    try:
+        print("\033[1;36m~~ Starting env variable check test ~~\033[0m")
+        test_without_env_variables(tester_binary, memgraph_args)
+        test_with_user_password_env_variables(tester_binary, memgraph_args)
+        test_with_passfile_env_variable(tester_binary, storage_directory, memgraph_args)
+        print("\033[1;36m~~ Ended env variable check test ~~\033[0m")
+    finally:
+        for env_key in ("MEMGRAPH_USER", "MEMGRAPH_PASSWORD", "MEMGRAPH_PASSFILE"):
+            if env_key in return_to_prev_state:
+                os.environ[env_key] = return_to_prev_state[env_key]
+            else:
+                os.environ.pop(env_key, None)
 
 
 if __name__ == "__main__":

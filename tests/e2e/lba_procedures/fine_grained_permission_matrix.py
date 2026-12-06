@@ -73,6 +73,7 @@ class TestCreateVertex:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "CREATE (:Target)")
+        assert execute_and_fetch_all(admin, "MATCH (n:Target) RETURN count(n)") == [(1,)]
 
     def test_with_deny_fails(self):
         admin = get_admin_cursor()
@@ -138,6 +139,7 @@ class TestSetVertexProperty:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (n:Target) SET n.prop = 1")
+        assert execute_and_fetch_all(admin, "MATCH (n:Target) RETURN n.prop") == [(1,)]
 
     def test_with_deny_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -148,6 +150,7 @@ class TestSetVertexProperty:
         user = get_user_cursor()
         # With DENY, MATCH returns empty, so SET does nothing (no error)
         execute_and_fetch_all(user, "MATCH (n:Target) SET n.prop = 1")
+        assert execute_and_fetch_all(admin, "MATCH (n:Target) RETURN n.prop") == [(None,)]
 
     def test_without_update_fails(self):
         admin = get_admin_cursor()
@@ -171,6 +174,7 @@ class TestDeleteVertex:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (n:Target) DELETE n")
+        assert execute_and_fetch_all(admin, "MATCH (n:Target) RETURN count(n)") == [(0,)]
 
     def test_with_deny_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -181,6 +185,7 @@ class TestDeleteVertex:
         user = get_user_cursor()
         # With DENY, MATCH returns empty, so DELETE does nothing (no error)
         execute_and_fetch_all(user, "MATCH (n:Target) DELETE n")
+        assert execute_and_fetch_all(admin, "MATCH (n:Target) RETURN count(n)") == [(1,)]
 
     def test_without_delete_fails(self):
         admin = get_admin_cursor()
@@ -205,6 +210,10 @@ class TestSetLabel:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (n:Existing) SET n:NewLabel")
+        assert set(execute_and_fetch_all(admin, "MATCH (n:Existing) RETURN labels(n)")[0][0]) == {
+            "Existing",
+            "NewLabel",
+        }
 
     def test_with_deny_on_existing_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -216,6 +225,7 @@ class TestSetLabel:
         user = get_user_cursor()
         # With DENY on existing label, MATCH returns empty, so SET does nothing (no error)
         execute_and_fetch_all(user, "MATCH (n:Existing) SET n:NewLabel")
+        assert set(execute_and_fetch_all(admin, "MATCH (n:Existing) RETURN labels(n)")[0][0]) == {"Existing"}
 
     def test_without_update_on_existing_fails(self):
         admin = get_admin_cursor()
@@ -251,6 +261,7 @@ class TestRemoveLabel:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (n:Target) REMOVE n:Target")
+        assert execute_and_fetch_all(admin, "MATCH (n) RETURN labels(n)") == [([],)]
 
     def test_with_deny_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -261,6 +272,7 @@ class TestRemoveLabel:
         user = get_user_cursor()
         # With DENY, MATCH returns empty, so REMOVE does nothing (no error)
         execute_and_fetch_all(user, "MATCH (n:Target) REMOVE n:Target")
+        assert execute_and_fetch_all(admin, "MATCH (n) RETURN labels(n)") == [(["Target"],)]
 
     def test_without_update_fails(self):
         admin = get_admin_cursor()
@@ -295,6 +307,7 @@ class TestCreateEdge:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (a:Source), (b:Dest) CREATE (a)-[:Target]->(b)")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(1,)]
 
     def test_with_label_deny_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -306,6 +319,7 @@ class TestCreateEdge:
         user = get_user_cursor()
         # With DENY on labels, MATCH returns empty, so no edge created (no error)
         execute_and_fetch_all(user, "MATCH (a:Source), (b:Dest) CREATE (a)-[:Target]->(b)")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(0,)]
 
     def test_without_create_edge_on_labels_fails(self):
         admin = get_admin_cursor()
@@ -322,7 +336,7 @@ class TestCreateEdge:
         admin = get_admin_cursor()
         reset_permissions(admin)
         execute_and_fetch_all(admin, "CREATE (:Source), (:Dest)")
-        grant_label_permissions(admin, {"READ"})
+        grant_label_permissions(admin, {"READ", "CREATE EDGE"})
         grant_edge_permissions(admin, {"DENY"})
 
         user = get_user_cursor()
@@ -333,7 +347,7 @@ class TestCreateEdge:
         admin = get_admin_cursor()
         reset_permissions(admin)
         execute_and_fetch_all(admin, "CREATE (:Source), (:Dest)")
-        grant_label_permissions(admin, {"READ"})
+        grant_label_permissions(admin, {"READ", "CREATE EDGE"})
         grant_edge_permissions(admin, {"READ", "UPDATE", "DELETE"})
 
         user = get_user_cursor()
@@ -401,6 +415,7 @@ class TestSetEdgeProperty:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (:Source)-[r:Target]->(:Dest) SET r.prop = 1")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN r.prop") == [(1,)]
 
     def test_with_label_deny_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -412,6 +427,7 @@ class TestSetEdgeProperty:
         user = get_user_cursor()
         # With DENY on labels, MATCH returns empty, so SET does nothing (no error)
         execute_and_fetch_all(user, "MATCH (:Source)-[r:Target]->(:Dest) SET r.prop = 1")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN r.prop") == [(None,)]
 
     def test_with_edge_deny_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -423,6 +439,7 @@ class TestSetEdgeProperty:
         user = get_user_cursor()
         # With DENY on edge, MATCH returns empty, so SET does nothing (no error)
         execute_and_fetch_all(user, "MATCH (:Source)-[r:Target]->(:Dest) SET r.prop = 1")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN r.prop") == [(None,)]
 
     def test_without_edge_update_fails(self):
         admin = get_admin_cursor()
@@ -448,6 +465,7 @@ class TestDeleteEdge:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (:Source)-[r:Target]->(:Dest) DELETE r")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(0,)]
 
     def test_with_label_deny_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -459,6 +477,7 @@ class TestDeleteEdge:
         user = get_user_cursor()
         # With DENY on labels, MATCH returns empty, so DELETE does nothing (no error)
         execute_and_fetch_all(user, "MATCH (:Source)-[r:Target]->(:Dest) DELETE r")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(1,)]
 
     def test_with_edge_deny_succeeds_empty(self):
         admin = get_admin_cursor()
@@ -470,6 +489,7 @@ class TestDeleteEdge:
         user = get_user_cursor()
         # With DENY on edge, MATCH returns empty, so DELETE does nothing (no error)
         execute_and_fetch_all(user, "MATCH (:Source)-[r:Target]->(:Dest) DELETE r")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(1,)]
 
     def test_without_label_update_fails(self):
         admin = get_admin_cursor()
@@ -506,6 +526,7 @@ class TestDeleteEdgeExplicit:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (:Source)-[r:Target]->(:Dest) DELETE r")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(0,)]
 
     def test_without_delete_edge_permission_fails(self):
         admin = get_admin_cursor()
@@ -557,6 +578,7 @@ class TestCreateEdgeEndpoints:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (a:Source), (b:Dest) CREATE (a)-[:Target]->(b)")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(1,)]
 
 
 class TestDeleteEdgeEndpoints:
@@ -597,6 +619,7 @@ class TestDeleteEdgeEndpoints:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (:Source)-[r:Target]->(:Dest) DELETE r")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(0,)]
 
 
 class TestSelfLoopEdge:
@@ -611,6 +634,7 @@ class TestSelfLoopEdge:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (n:Node) CREATE (n)-[:Self]->(n)")
+        assert execute_and_fetch_all(admin, "MATCH (n:Node)-[r:Self]->(n) RETURN count(r)") == [(1,)]
 
     def test_create_self_loop_without_create_edge_fails(self):
         admin = get_admin_cursor()
@@ -632,6 +656,7 @@ class TestSelfLoopEdge:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (n:Node)-[r:Self]->(n) DELETE r")
+        assert execute_and_fetch_all(admin, "MATCH (n:Node)-[r:Self]->(n) RETURN count(r)") == [(0,)]
 
     def test_delete_self_loop_without_delete_edge_fails(self):
         admin = get_admin_cursor()
@@ -656,6 +681,7 @@ class TestCreateExpand:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "CREATE (:Source)-[:Target]->(:Dest)")
+        assert execute_and_fetch_all(admin, "MATCH (:Source)-[r:Target]->(:Dest) RETURN count(r)") == [(1,)]
 
     def test_create_expand_without_create_edge_fails(self):
         admin = get_admin_cursor()
@@ -695,6 +721,7 @@ class TestCreateExpand:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "CREATE (n:Node)-[:Self]->(n)")
+        assert execute_and_fetch_all(admin, "MATCH (n:Node)-[r:Self]->(n) RETURN count(r)") == [(1,)]
 
     def test_create_expand_to_existing_node_succeeds(self):
         admin = get_admin_cursor()
@@ -705,6 +732,7 @@ class TestCreateExpand:
 
         user = get_user_cursor()
         execute_and_fetch_all(user, "MATCH (e:Existing) CREATE (:New)-[:Target]->(e)")
+        assert execute_and_fetch_all(admin, "MATCH (:New)-[r:Target]->(:Existing) RETURN count(r)") == [(1,)]
 
     def test_create_expand_to_existing_node_without_create_edge_on_existing_fails(self):
         admin = get_admin_cursor()

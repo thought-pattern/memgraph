@@ -79,6 +79,7 @@ def parse_file_os_arch(file, image_type):
         is_deb = file.endswith(".deb")
         is_rpm = file.endswith(".rpm")
         is_run = file.endswith(".run")
+        is_docker = file.endswith((".tar.gz", ".tgz", ".tar")) and "/sbom/" not in f"/{file}"
 
         # rpms use `aarch64`, debs/docker tarballs use `arm64`
         if "aarch64" in file or "arm64" in file:
@@ -109,8 +110,10 @@ def parse_file_os_arch(file, image_type):
             os = "DEB"
         elif is_run:
             os = "Offline Installer"
-        else:
+        elif is_docker:
             os = f"Docker ({base_arch})"
+        else:
+            os = "unknown"
 
     elif image_type == "memgraph":
         if "aarch64" in file:
@@ -194,6 +197,8 @@ def build_package_json(files: List[str], return_url: bool = True, image_type: st
             continue
 
         os, arch = parse_file_os_arch(file, image_type)
+        if os == "unknown":
+            continue
 
         if os not in out:
             out[os] = {}

@@ -46,6 +46,17 @@ threads = [threading.Thread(target=add_edge) for _ in range(node_count - 1)]
 count = session.run("MATCH (n) RETURN count(n) AS cnt").single()["cnt"]
 assert count == node_count
 
+total_edges = session.run("MATCH ()-[r]->() RETURN count(r) AS cnt").single()["cnt"]
+assert total_edges == node_count - 1
+
+imported = session.run(
+    "MATCH (n:Node)-[r:TROUBLING_EDGE]->(root:Root) "
+    "RETURN count(r) AS edge_cnt, count(DISTINCT n) AS node_cnt, count(DISTINCT root) AS root_cnt"
+).single()
+assert imported["edge_cnt"] == node_count - 1
+assert imported["node_cnt"] == node_count - 1
+assert imported["root_cnt"] == 1
+
 session.close()
 driver.close()
 

@@ -446,6 +446,21 @@ def executing_query_step(context):
     print_actual_query(context)
 
 
+def format_string_literal(value):
+    escaped = value.replace("\\", "\\\\").replace("'", "\\'")
+    return "'" + escaped + "'"
+
+
+def format_label(label):
+    if (
+        not label
+        or any(ch in label for ch in (":", "`", "{", "}", "(", ")", "[", "]"))
+        or any(ch.isspace() for ch in label)
+    ):
+        return "`" + label.replace("`", "``") + "`"
+    return label
+
+
 def parse_props(props_key_value):
     """
     Function used to parse properties from map of properties to string.
@@ -462,7 +477,7 @@ def parse_props(props_key_value):
         if value is None:
             properties += key + ": null, "
         elif isinstance(value, str):
-            properties += key + ": " + "'" + value + "', "
+            properties += key + ": " + format_string_literal(value) + ", "
         elif isinstance(value, bool):
             if value:
                 properties += key + ": true, "
@@ -505,7 +520,7 @@ def to_string(element):
     if isinstance(element, Node):
         sol = "("
         if element.labels:
-            sol += ":" + ": ".join(element.labels)
+            sol += ":" + ": ".join(format_label(lbl) for lbl in element.labels)
 
         if element.keys():
             if element.labels:
@@ -518,7 +533,7 @@ def to_string(element):
     elif isinstance(element, Relationship):
         sol = "[:"
         if element.type:
-            sol += element.type
+            sol += format_label(element.type)
         if element.keys():
             sol += " "
         sol += parse_props(element.items())
@@ -548,7 +563,7 @@ def to_string(element):
         return sol
 
     elif isinstance(element, str):
-        return "'" + element + "'"
+        return format_string_literal(element)
 
     elif isinstance(element, list):
         sol = "["
@@ -588,11 +603,15 @@ def to_string(element):
 
 
 def strip_unquoted_whitespace(text):
-    """Strip whitespace outside quoted string literals while preserving spaces inside quotes."""
+    """Strip whitespace outside quoted string literals and backtick identifiers."""
     out = []
     quote_char = None
     escaped = False
-    for ch in text:
+    in_backticks = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
         if quote_char is not None:
             out.append(ch)
             if escaped:
@@ -601,13 +620,37 @@ def strip_unquoted_whitespace(text):
                 escaped = True
             elif ch == quote_char:
                 quote_char = None
+        elif in_backticks:
+            out.append(ch)
+            if ch == "`":
+                if i + 1 < n and text[i + 1] == "`":
+                    out.append(text[i + 1])
+                    i += 1
+                else:
+                    in_backticks = False
         else:
             if ch in ("'", '"'):
                 quote_char = ch
                 out.append(ch)
+            elif ch == "`":
+                in_backticks = True
+                out.append(ch)
             elif not ch.isspace():
                 out.append(ch)
+        i += 1
     return "".join(out)
+
+
+def _column_ignore_order(ignore_order, col):
+    if isinstance(ignore_order, dict):
+        if col in ignore_order:
+            return ignore_order[col]
+        normalized = " ".join(col.split())
+        for key, mode in ignore_order.items():
+            if " ".join(key.split()) == normalized:
+                return mode
+        return False
+    return ignore_order
 
 
 def get_result_rows(context, ignore_order):
@@ -625,7 +668,12 @@ def get_result_rows(context, ignore_order):
         )
         row_map = dict(zip(keys, values))
         row_tuple = tuple(
-            col + ":" + parser.parse(strip_unquoted_whitespace(to_string(row_map[col]).replace("\n", "\\n")), ignore_order)
+            col
+            + ":"
+            + parser.parse(
+                strip_unquoted_whitespace(to_string(row_map[col]).replace("\n", "\\n")),
+                _column_ignore_order(ignore_order, col),
+            )
             for col in headings
         )
         result_rows.append(row_tuple)
@@ -641,7 +689,7 @@ def get_expected_rows(context, ignore_order):
     expected_rows = []
     for row in context.table:
         row_tuple = tuple(
-            col + ":" + parser.parse(strip_unquoted_whitespace(row[col]), ignore_order)
+            col + ":" + parser.parse(strip_unquoted_whitespace(row[col]), _column_ignore_order(ignore_order, col))
             for col in headings
         )
         expected_rows.append(row_tuple)
@@ -683,19 +731,256 @@ def validate_in_order(context, ignore_order):
             assert False, f"Row {idx} mismatch: expected {expected_row}, got {result_rows[idx]}"
 
 
+def strip_cypher_comments_and_literals(query):
+    """Replace Cypher comments, string literals, and backtick identifiers with spaces while preserving offsets."""
+    out = []
+    i = 0
+    n = len(query)
+    while i < n:
+        ch = query[i]
+        if ch == "/" and i + 1 < n and query[i + 1] == "/":
+            out.append("  ")
+            i += 2
+            while i < n and query[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and query[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i < n:
+                if query[i] == "*" and i + 1 < n and query[i + 1] == "/":
+                    out.append("  ")
+                    i += 2
+                    break
+                out.append("\n" if query[i] == "\n" else " ")
+                i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = query[i]
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == "\\" and i < n:
+                    out.append("\n" if query[i] == "\n" else " ")
+                    i += 1
+                elif c == quote:
+                    break
+            continue
+        if ch == "`":
+            out.append(" ")
+            i += 1
+            while i < n:
+                c = query[i]
+                out.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == "`":
+                    if i < n and query[i] == "`":
+                        out.append(" ")
+                        i += 1
+                    else:
+                        break
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _split_top_level_spans(masked, pattern):
+    """Return list of (start, end, match) for regex matches occurring at bracket depth 0."""
+    depths = [0] * (len(masked) + 1)
+    depth = 0
+    for i, ch in enumerate(masked):
+        depths[i] = depth
+        if ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+    depths[len(masked)] = depth
+
+    matches = []
+    for m in re.finditer(pattern, masked, re.IGNORECASE):
+        if depths[m.start()] == 0:
+            matches.append(m)
+    return matches
+
+
+def _split_top_level_commas(raw_text, masked_text):
+    items = []
+    depth = 0
+    start = 0
+    for i, ch in enumerate(masked_text):
+        if ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            items.append((raw_text[start:i], masked_text[start:i]))
+            start = i + 1
+    items.append((raw_text[start:], masked_text[start:]))
+    return items
+
+
+def _unquote_identifier(name):
+    text = name.strip()
+    if len(text) >= 2 and text[0] == "`" and text[-1] == "`":
+        return text[1:-1].replace("``", "`")
+    return text
+
+
+def _split_projection_item(raw_item, masked_item):
+    as_matches = _split_top_level_spans(masked_item, r"\bAS\b")
+    if as_matches:
+        last_as = as_matches[-1]
+        raw_expr = raw_item[: last_as.start()].strip()
+        masked_expr = masked_item[: last_as.start()].strip()
+        alias = _unquote_identifier(raw_item[last_as.end() :].strip().rstrip(";").strip())
+        return raw_expr, masked_expr, alias
+    raw_expr = raw_item.strip().rstrip(";").strip()
+    masked_expr = masked_item.strip().rstrip(";").strip()
+    return raw_expr, masked_expr, raw_expr
+
+
+def _is_top_level_agg_call(masked_expr):
+    expr = masked_expr.strip()
+    while expr.startswith("(") and expr.endswith(")"):
+        depth = 0
+        wraps_all = True
+        for i, ch in enumerate(expr):
+            if ch in ("(", "[", "{"):
+                depth += 1
+            elif ch in (")", "]", "}"):
+                depth -= 1
+                if depth == 0 and i != len(expr) - 1:
+                    wraps_all = False
+                    break
+        if wraps_all:
+            expr = expr[1:-1].strip()
+        else:
+            break
+    m = re.match(r"^(?:COLLECT|MAP|PROJECT)\s*\(", expr, re.IGNORECASE)
+    if not m:
+        return False
+    depth = 0
+    for i in range(m.end() - 1, len(expr)):
+        ch = expr[i]
+        if ch in ("(", "[", "{"):
+            depth += 1
+        elif ch in (")", "]", "}"):
+            depth -= 1
+            if depth == 0:
+                return i == len(expr) - 1
+    return False
+
+
+def _expr_is_unordered_aggregation(masked_expr, unordered_vars, input_ordered):
+    expr = masked_expr.strip()
+    if expr in unordered_vars:
+        return True
+    if not input_ordered and _is_top_level_agg_call(expr):
+        return True
+    if expr.startswith("[") and expr.endswith("]"):
+        in_match = re.match(r"^\[\s*[A-Za-z_][A-Za-z0-9_]*\s+IN\s+(.+?)(?:\s+WHERE\b|\s*\||\s*\]$)", expr, re.IGNORECASE | re.DOTALL)
+        if in_match:
+            source = in_match.group(1).strip()
+            if source in unordered_vars or (not input_ordered and _is_top_level_agg_call(source)):
+                return True
+    return False
+
+
+def _analyze_query_branch(raw_branch, masked_branch):
+    clause_re = (
+        r"\b(?:OPTIONAL\s+MATCH|MATCH|WITH|RETURN|UNWIND|CALL|CREATE|MERGE|DETACH\s+DELETE|DELETE|"
+        r"SET|REMOVE|FOREACH|LOAD\s+CSV)\b"
+    )
+    clause_matches = _split_top_level_spans(masked_branch, clause_re)
+    unordered_vars = set()
+    unordered_cols = {}
+    input_ordered = False
+
+    for idx, m in enumerate(clause_matches):
+        kw = " ".join(m.group(0).upper().split())
+        start = m.end()
+        end = clause_matches[idx + 1].start() if idx + 1 < len(clause_matches) else len(raw_branch)
+        raw_body = raw_branch[start:end]
+        masked_body = masked_branch[start:end]
+
+        if kw in ("MATCH", "OPTIONAL MATCH", "UNWIND"):
+            input_ordered = False
+        elif kw == "CALL":
+            input_ordered = False
+            brace_open = masked_body.find("{")
+            brace_close = masked_body.rfind("}")
+            if brace_open != -1 and brace_close > brace_open:
+                sub_cols = _analyze_query_branch(
+                    raw_body[brace_open + 1 : brace_close], masked_body[brace_open + 1 : brace_close]
+                )
+                unordered_vars.update(sub_cols.keys())
+        elif kw in ("WITH", "RETURN"):
+            distinct_match = re.match(r"^\s*DISTINCT\b", masked_body, re.IGNORECASE)
+            if distinct_match:
+                raw_body = raw_body[distinct_match.end() :]
+                masked_body = masked_body[distinct_match.end() :]
+
+            tail_matches = _split_top_level_spans(masked_body, r"\b(?:ORDER\s+BY|SKIP|LIMIT|WHERE)\b")
+            has_order_by = any(
+                " ".join(tm.group(0).upper().split()) == "ORDER BY" for tm in tail_matches
+            )
+            proj_end = tail_matches[0].start() if tail_matches else len(raw_body)
+            raw_proj = raw_body[:proj_end]
+            masked_proj = masked_body[:proj_end]
+
+            items = _split_top_level_commas(raw_proj, masked_proj)
+            if kw == "WITH":
+                next_unordered = set()
+                had_agg = False
+                for raw_item, masked_item in items:
+                    if not raw_item.strip():
+                        continue
+                    raw_expr, masked_expr, alias = _split_projection_item(raw_item, masked_item)
+                    if raw_expr == "*":
+                        next_unordered.update(unordered_vars)
+                        continue
+                    if _is_top_level_agg_call(masked_expr):
+                        had_agg = True
+                    if _expr_is_unordered_aggregation(masked_expr, unordered_vars, input_ordered):
+                        next_unordered.add(alias)
+                unordered_vars = next_unordered
+                if has_order_by:
+                    input_ordered = True
+                elif had_agg:
+                    input_ordered = False
+            else:
+                for raw_item, masked_item in items:
+                    if not raw_item.strip():
+                        continue
+                    raw_expr, masked_expr, col_name = _split_projection_item(raw_item, masked_item)
+                    if raw_expr == "*":
+                        for var in unordered_vars:
+                            unordered_cols[var] = "shallow"
+                        continue
+                    if _expr_is_unordered_aggregation(masked_expr, unordered_vars, input_ordered):
+                        unordered_cols[col_name] = "shallow"
+
+    return unordered_cols
+
+
 def has_aggregation_functions(query):
     """
     Check if query contains aggregation functions that produce non-deterministic order.
     Returns True if query contains collect, map, or project aggregations.
     """
-    query_upper = query.upper()
+    cleaned = strip_cypher_comments_and_literals(query).upper()
     patterns = [
         r"\bCOLLECT\s*\(",
         r"\bMAP\s*\(",
         r"\bPROJECT\s*\(",
     ]
     for pattern in patterns:
-        if re.search(pattern, query_upper):
+        if re.search(pattern, cleaned):
             return True
     return False
 
@@ -710,46 +995,75 @@ def should_ignore_row_order(context):
         return False
 
     last_query = getattr(context, "last_executed_query", "")
-    return "ORDER BY" not in last_query.upper()
+    cleaned = strip_cypher_comments_and_literals(last_query)
+    return re.search(r"\bORDER\s+BY\b", cleaned, re.IGNORECASE) is None
+
+
+def get_unordered_aggregation_columns(context):
+    """
+    Return a mapping of projected column names whose top-level order is non-deterministic
+    under parallel execution (unordered collect/map/project aggregations without prescribed input order).
+    """
+    parallel_execution = getattr(context.config, "parallel_execution", False)
+    if not parallel_execution:
+        return {}
+
+    last_query = getattr(context, "last_executed_query", "")
+    if not last_query:
+        return {}
+
+    masked = strip_cypher_comments_and_literals(last_query)
+    union_matches = _split_top_level_spans(masked, r"\bUNION(?:\s+ALL)?\b")
+    branches = []
+    start = 0
+    for m in union_matches:
+        branches.append((last_query[start : m.start()], masked[start : m.start()]))
+        start = m.end()
+    branches.append((last_query[start:], masked[start:]))
+
+    unordered_cols = {}
+    for raw_branch, masked_branch in branches:
+        unordered_cols.update(_analyze_query_branch(raw_branch, masked_branch))
+    return unordered_cols
 
 
 def should_ignore_aggregation_order(context):
     """
-    Check if aggregation order should be ignored for validation.
-    Returns True if parallel execution is enabled and the query contains aggregation functions
-    (collect, map, project) that produce non-deterministic order.
+    Check if aggregation order should be ignored for any projected column.
     """
-    parallel_execution = getattr(context.config, "parallel_execution", False)
-    if not parallel_execution:
-        return False
-
-    last_query = getattr(context, "last_executed_query", "")
-    return has_aggregation_functions(last_query)
+    return bool(get_unordered_aggregation_columns(context))
 
 
 @then("the result should be")
 def expected_result_step(context):
-    ignore_agg_order = should_ignore_aggregation_order(context)
-    if ignore_agg_order:
-        context.log.info("Parallel execution with aggregations: ignoring order within aggregated collections")
-    validate(context, ignore_agg_order)
+    unordered_cols = get_unordered_aggregation_columns(context)
+    if unordered_cols:
+        context.log.info(
+            "Parallel execution with aggregations: ignoring top-level order for columns %s", sorted(unordered_cols)
+        )
+    validate(context, unordered_cols if unordered_cols else False)
     check_exception(context)
 
 
 @then("the result should be, in order")
 def expected_result_step(context):
     ignore_row_order = should_ignore_row_order(context)
-    ignore_agg_order = should_ignore_aggregation_order(context)
+    unordered_cols = get_unordered_aggregation_columns(context)
+    ignore_arg = unordered_cols if unordered_cols else False
 
     if ignore_row_order:
         context.log.info("Parallel execution without ORDER BY: ignoring row order")
-        if ignore_agg_order:
-            context.log.info("Parallel execution with aggregations: ignoring order within aggregated collections")
-        validate(context, ignore_agg_order)
+        if unordered_cols:
+            context.log.info(
+                "Parallel execution with aggregations: ignoring top-level order for columns %s", sorted(unordered_cols)
+            )
+        validate(context, ignore_arg)
     else:
-        if ignore_agg_order:
-            context.log.info("Parallel execution with aggregations: ignoring order within aggregated collections")
-        validate_in_order(context, ignore_agg_order)
+        if unordered_cols:
+            context.log.info(
+                "Parallel execution with aggregations: ignoring top-level order for columns %s", sorted(unordered_cols)
+            )
+        validate_in_order(context, ignore_arg)
     check_exception(context)
 
 

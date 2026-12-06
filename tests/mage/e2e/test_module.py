@@ -187,12 +187,18 @@ def _run_test(test_dict: Dict, db: Memgraph):
         # message being pinned, and their expected strings have drifted. `exception_contains` opts a
         # test in to also checking the message, so a test named after one guard cannot pass because a
         # different one happened to fire.
+        expected_message = None
+        if TestConstants.EXCEPTION_CONTAINS in test_dict:
+            raw_expected = test_dict[TestConstants.EXCEPTION_CONTAINS]
+            if not isinstance(raw_expected, str) or not raw_expected.strip():
+                pytest.fail(f"'{TestConstants.EXCEPTION_CONTAINS}' must be a non-empty string.")
+            expected_message = raw_expected.strip()
+
         with pytest.raises(Exception) as exc_info:
             db.execute(test_query)
 
-        expected_message = test_dict.get(TestConstants.EXCEPTION_CONTAINS)
         if expected_message is not None:
-            assert expected_message.strip() in str(exc_info.value)
+            assert expected_message in str(exc_info.value)
 
 
 def _get_nodes_and_relationships(nodes_query: str, relationships_query: str, db: Memgraph):

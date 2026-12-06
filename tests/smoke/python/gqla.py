@@ -33,3 +33,4 @@ if memgrah_version >= semver.Version.parse("2.19.0"):
         print(e)
         # TODO(gitbuda): Put colors here.
         print(f"ERROR: Spatial is not working under GQLAlchemy in {memgrah_version}")
+        raise

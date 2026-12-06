@@ -471,23 +471,39 @@ if current_version is None:
             file=sys.stderr,
         )
 
-        # Filter valid vX.Y.Z release tags first and select the highest numeric version.
-        tags = get_output("git", "tag").strip().split("\n")
+        # Filter valid vX.Y.Z release tags reachable from HEAD and select the highest numeric version.
+        tags = get_output("git", "tag", "--merged", current_hash, multiple=True)
         release_versions = []
         for candidate_tag in tags:
             cleaned_tag = candidate_tag.strip()
             match = re.match(r"^v([0-9]+)\.([0-9]+)\.([0-9]+)$", cleaned_tag)
             if match:
                 release_versions.append(
-                    (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+                    ((int(match.group(1)), int(match.group(2)), int(match.group(3))), cleaned_tag)
                 )
         if release_versions:
-            latest_local = max(release_versions)
+            latest_local, latest_tag = max(release_versions)
             version_str = "{}.{}.{}".format(*latest_local)
+            distance = int(
+                get_output("git", "rev-list", "--count", "--first-parent", "refs/tags/" + latest_tag + ".." + current_hash)
+            )
+            if distance == 0:
+                print(format_version(args.variant, version_str, offering, suffix=args.suffix), end="")
+            else:
+                print(
+                    format_version(
+                        args.variant,
+                        version_str,
+                        offering,
+                        distance=distance,
+                        shorthash=current_hash_short,
+                        suffix=args.suffix,
+                    ),
+                    end="",
+                )
         else:
             print("WARNING: Unable to determine version from tag. Using fallback version 0.0.0.", file=sys.stderr)
-            version_str = "0.0.0"
-        print(format_version(args.variant, version_str, offering, suffix=args.suffix), end="")
+            print(format_version(args.variant, "0.0.0", offering, suffix=args.suffix), end="")
         sys.exit(0)
 
 version, branch, master_branch_merge = current_version

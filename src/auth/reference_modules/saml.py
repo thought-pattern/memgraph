@@ -119,6 +119,8 @@ def get_role_mappings(raw_role_mappings: str):
         db_roles = [r.strip() for r in parts[1].split(",") if r.strip()]
         if not idp_group or not db_roles:
             raise ValueError(f"Invalid role mapping: {raw_entry.strip()}")
+        if idp_group in mappings:
+            raise ValueError(f"Duplicate role mapping for group: {idp_group}")
         mappings[idp_group] = db_roles
     return mappings
 

@@ -9,10 +9,27 @@
 # by the Apache License, Version 2.0, included in the file
 # licenses/APL.txt.
 
+from contextlib import contextmanager
 import sys
 
 from common import *
+import mgclient
 import pytest
+
+
+@contextmanager
+def _temporary_privileged_role(cursor, role_name="show_privileges_test_role"):
+    execute_and_fetch_all(cursor, f"CREATE ROLE {role_name};")
+    try:
+        execute_and_fetch_all(cursor, f"GRANT ALL PRIVILEGES TO ROLE {role_name};")
+        try:
+            execute_and_fetch_all(cursor, f"GRANT DATABASE * TO ROLE {role_name};")
+        except mgclient.DatabaseError as e:
+            if "enterprise" not in str(e).lower():
+                raise
+        yield role_name
+    finally:
+        execute_and_fetch_all(cursor, f"DROP ROLE {role_name};")
 
 
 def test_show_privileges_basic(connect):
@@ -20,49 +37,30 @@ def test_show_privileges_basic(connect):
     cursor = connect.cursor()
 
     # Test that users require ON clause in multi-database environment
-    try:
+    databases = execute_and_fetch_all(cursor, "SHOW DATABASES;")
+    if len(databases) > 1:
+        with pytest.raises(
+            mgclient.DatabaseError,
+            match="requires database specification|ON MAIN|ON CURRENT|ON DATABASE",
+        ):
+            execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR USER admin;")
+    else:
         result = execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR USER admin;")
-        # If this succeeds, we might be in single-database mode
-        # Check if we have multiple databases
-        databases = execute_and_fetch_all(cursor, "SHOW DATABASES;")
-        if len(databases) > 1:
-            assert False, "Should throw error for user without ON clause in multi-database environment"
-        # Single db mode, return all privileges
         assert len(result) > 0, "Should return all privileges for user in single-database environment"
-    except Exception as e:
-        # Expected to fail for users in multi-database environment
-        assert (
-            "requires database specification" in str(e)
-            or "ON MAIN" in str(e)
-            or "ON CURRENT" in str(e)
-            or "ON DATABASE" in str(e)
-        )
 
     # Test that roles can use SHOW PRIVILEGES without ON clause
-    try:
-        result = execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR admin_role;")
-        # This should succeed for roles
+    with _temporary_privileged_role(cursor, "show_priv_basic_role") as role_name:
+        result = execute_and_fetch_all(cursor, f"SHOW PRIVILEGES FOR {role_name};")
         assert len(result) > 0, "Should return privileges for role without ON clause"
-    except Exception as e:
-        # If this fails, it might be because the role doesn't exist or other reasons
-        # Let's check if the role exists
-        try:
-            roles = execute_and_fetch_all(cursor, "SHOW ROLES;")
-            role_names = [role[0] for role in roles]
-            if "admin_role" in role_names:
-                assert False, f"Role exists but SHOW PRIVILEGES failed: {e}"
-        except Exception:
-            pass  # Role might not exist, which is expected
 
 
 def test_show_privileges_role_without_on_clause(connect):
     """Test that roles can use SHOW PRIVILEGES without ON clause."""
     cursor = connect.cursor()
 
-    # Test with admin_role (should work without ON clause)
-    try:
-        result = execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR admin_role;")
-        assert len(result) > 0, "Should return privileges for admin_role without ON clause"
+    with _temporary_privileged_role(cursor, "show_priv_no_on_role") as role_name:
+        result = execute_and_fetch_all(cursor, f"SHOW PRIVILEGES FOR {role_name};")
+        assert len(result) > 0, f"Should return privileges for {role_name} without ON clause"
 
         # Verify that the result contains expected privilege information
         # Should have at least basic privileges like CREATE, DELETE, MATCH, etc.
@@ -70,19 +68,6 @@ def test_show_privileges_role_without_on_clause(connect):
         expected_privileges = ["CREATE", "DELETE", "MATCH", "MERGE", "SET", "REMOVE", "INDEX", "STATS", "AUTH"]
         found_privileges = [priv for priv in expected_privileges if priv in privilege_names]
         assert len(found_privileges) > 0, f"Should find basic privileges, found: {found_privileges}"
-
-    except Exception as e:
-        # Check if the role exists
-        try:
-            roles = execute_and_fetch_all(cursor, "SHOW ROLES;")
-            role_names = [role[0] for role in roles]
-            if "admin_role" in role_names:
-                assert False, f"Role exists but SHOW PRIVILEGES failed: {e}"
-            else:
-                # Role doesn't exist, which is expected in some test setups
-                pass
-        except Exception:
-            pass  # Role might not exist, which is expected
 
 
 def test_show_privileges_role_with_on_clause(connect):
@@ -119,36 +104,21 @@ def test_show_privileges_user_vs_role_behavior(connect):
     cursor = connect.cursor()
 
     # Test user behavior - should require ON clause in multi-database environment
-    try:
+    databases = execute_and_fetch_all(cursor, "SHOW DATABASES;")
+    if len(databases) > 1:
+        with pytest.raises(
+            mgclient.DatabaseError,
+            match="requires database specification|ON MAIN|ON CURRENT|ON DATABASE",
+        ):
+            execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR USER admin;")
+    else:
         result = execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR USER admin;")
-        # If this succeeds, check if we're in single-database mode
-        databases = execute_and_fetch_all(cursor, "SHOW DATABASES;")
-        if len(databases) > 1:
-            assert False, "User should require ON clause in multi-database environment"
-        # Single db mode, return all privileges
         assert len(result) > 0, "Should return all privileges for user in single-database environment"
-    except Exception as e:
-        # Expected for users in multi-database environment
-        assert (
-            "requires database specification" in str(e)
-            or "ON MAIN" in str(e)
-            or "ON CURRENT" in str(e)
-            or "ON DATABASE" in str(e)
-        )
 
     # Test role behavior - should work without ON clause
-    try:
-        result = execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR admin_role;")
+    with _temporary_privileged_role(cursor, "show_priv_vs_user_role") as role_name:
+        result = execute_and_fetch_all(cursor, f"SHOW PRIVILEGES FOR {role_name};")
         assert len(result) > 0, "Role should work without ON clause"
-    except Exception as e:
-        # Check if role exists
-        try:
-            roles = execute_and_fetch_all(cursor, "SHOW ROLES;")
-            role_names = [role[0] for role in roles]
-            if "admin_role" in role_names:
-                assert False, f"Role exists but SHOW PRIVILEGES failed: {e}"
-        except Exception:
-            pass  # Role might not exist
 
 
 def test_show_privileges_on_main(connect):
@@ -227,41 +197,27 @@ def test_show_privileges_error_cases(connect):
     cursor = connect.cursor()
 
     # Test with non-existent user
-    try:
+    with pytest.raises(mgclient.DatabaseError, match="(?i)no user found|doesn't exist|enterprise"):
         execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR nonexistent_user ON MAIN;")
-        # This should throw an error
-        assert False, "Should throw error for non-existent user"
-    except Exception:
-        pass  # Expected to fail
 
     # Test with non-existent role
-    try:
+    with pytest.raises(mgclient.DatabaseError, match="User or role 'nonexistent_role' doesn't exist"):
         execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR nonexistent_role;")
-        # This should throw an error
-        assert False, "Should throw error for non-existent role"
-    except Exception:
-        pass  # Expected to fail
 
     # Test with non-existent database
-    try:
+    with pytest.raises(mgclient.DatabaseError, match="(?i)unknown database|doesn't exist|enterprise"):
         execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR USER admin ON DATABASE nonexistent_db;")
-        # This should work but return empty results or throw an error
-        pass
-    except Exception:
-        pass  # Expected to fail
 
     # Test syntax errors
-    try:
+    with pytest.raises(
+        mgclient.DatabaseError, match="(?i)syntax|mismatched input|extraneous input|no viable alternative|line 1:"
+    ):
         execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR USER admin ON;")
-        assert False, "Should throw syntax error"
-    except Exception:
-        pass  # Expected to fail
 
-    try:
+    with pytest.raises(
+        mgclient.DatabaseError, match="(?i)syntax|mismatched input|extraneous input|no viable alternative|line 1:"
+    ):
         execute_and_fetch_all(cursor, "SHOW PRIVILEGES FOR USER admin ON DATABASE;")
-        assert False, "Should throw syntax error"
-    except Exception:
-        pass  # Expected to fail
 
 
 def test_show_privileges_no_main_database(connect):

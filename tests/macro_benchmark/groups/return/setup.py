@@ -18,7 +18,7 @@ def main():
     for i in range(VERTEX_COUNT):
         print("CREATE (n%d {x: %d, id: %d})" % (i, i % UNIQUE_VALUES, i))
         # batch CREATEs because we can't execute all at once
-        if i != 0 and i % BATCH_SIZE == 0:
+        if ((i + 1) % BATCH_SIZE == 0) or (i + 1 == VERTEX_COUNT):
             print(";")
 
 if __name__ == '__main__':

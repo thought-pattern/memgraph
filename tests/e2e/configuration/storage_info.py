@@ -55,7 +55,9 @@ def test_does_default_config_match():
         "vector_index_memory_tracked",
     ]
     # Number of different data-points returned by SHOW STORAGE INFO
-    assert len(config) == len(default_storage_info_dict)
+    returned_names = [conf[0] for conf in config]
+    assert len(returned_names) == len(set(returned_names)), f"Duplicate fields in SHOW STORAGE INFO: {returned_names}"
+    assert set(returned_names) == set(default_storage_info_dict.keys())
 
     for conf in config:
         conf_name = conf[0]

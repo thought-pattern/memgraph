@@ -11,11 +11,12 @@
 
 import re
 import time
+import uuid
 
 from common import KAFKA_BOOTSTRAP_SERVERS, NAME, PULSAR_ADMIN_URL, PULSAR_SERVICE_URL, connect, execute_and_fetch_all
 from kafka import KafkaProducer
 from kafka.admin import KafkaAdminClient, NewTopic
-from kafka.errors import KafkaError, TopicAlreadyExistsError
+from kafka.errors import KafkaError
 import pulsar
 import pytest
 import requests
@@ -39,36 +40,26 @@ def connection():
 
 
 def unique_topics(request, num):
-    """Topic names derived from the test name so tests (and leftovers from aborted runs) never share topics."""
+    """Topic names derived from the test name and a per-invocation ID so concurrent or aborted runs never share topics."""
     safe = re.sub(r"[^\w]", "_", request.node.name)  # e.g. "test_simple[kafka_transform.simple]" -> underscores only
-    return [f"{safe}_topic_{i}" for i in range(num)]
+    invocation_id = uuid.uuid4().hex[:12]
+    return [f"{safe}_{invocation_id}_topic_{i}" for i in range(num)]
 
 
 @pytest.fixture(scope="function")
 def kafka_topics(request):
     admin = KafkaAdminClient(bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS, client_id="test")
 
-    # build 3 new topics, one request each so one leftover topic doesn't fail the whole batch
+    # build 3 new topics unique to this invocation
     topics = unique_topics(request, 3)
+    created_topics = []
     # Everything after this point runs inside the `try` so the client is closed even when setup fails
     try:
-        deadline = time.time() + 30
         for topic in topics:
-            while True:
-                try:
-                    admin.create_topics(
-                        new_topics=[NewTopic(name=topic, num_partitions=1, replication_factor=1)], timeout_ms=5000
-                    )
-                    break
-                except TopicAlreadyExistsError:
-                    # Left behind by an aborted run, or still pending deletion: (re)issue the delete and wait for it
-                    if time.time() > deadline:
-                        pytest.fail(f"Could not create topic (still marked for deletion): {topic}")
-                    try:
-                        admin.delete_topics([topic], timeout_ms=5000)
-                    except KafkaError:
-                        pass
-                    time.sleep(1)
+            admin.create_topics(
+                new_topics=[NewTopic(name=topic, num_partitions=1, replication_factor=1)], timeout_ms=5000
+            )
+            created_topics.append(topic)
 
         # The broker applies new topics to its metadata asynchronously (noticeably late under CI load), and
         # CREATE KAFKA STREAM rejects topics missing from the metadata, so wait until they are visible.
@@ -80,22 +71,31 @@ def kafka_topics(request):
 
         yield topics
     finally:
-        # A failed delete (or a topic never created because setup failed) must not turn into a teardown error
-        try:
-            admin.delete_topics(topics, timeout_ms=5000)
-        except KafkaError:
-            pass
+        # Delete only topics created by this invocation; a failed delete must not turn into a teardown error
+        if created_topics:
+            try:
+                admin.delete_topics(created_topics, timeout_ms=5000)
+            except KafkaError:
+                pass
         admin.close()
 
 
 @pytest.fixture(scope="function")
 def kafka_producer():
-    yield KafkaProducer(bootstrap_servers=[KAFKA_BOOTSTRAP_SERVERS], bootstrap_timeout_ms=10000)
+    producer = KafkaProducer(bootstrap_servers=[KAFKA_BOOTSTRAP_SERVERS], bootstrap_timeout_ms=10000)
+    try:
+        yield producer
+    finally:
+        producer.close()
 
 
 @pytest.fixture(scope="function")
 def pulsar_client():
-    yield pulsar.Client(PULSAR_SERVICE_URL)
+    client = pulsar.Client(PULSAR_SERVICE_URL)
+    try:
+        yield client
+    finally:
+        client.close()
 
 
 def delete_pulsar_topic(topic):

@@ -37,6 +37,10 @@ interactive_mg_runner.MEMGRAPH_BINARY = os.path.normpath(os.path.join(interactiv
 file = "single_coordinator"
 
 
+def get_vertices_summary(cursor):
+    return sorted(execute_and_fetch_all(cursor, "MATCH (n) RETURN labels(n), n.prop;"))
+
+
 @pytest.fixture
 def test_name(request):
     return request.node.name
@@ -317,9 +321,14 @@ def test_replication_works_on_failover_replica_1_epoch_2_commits_away(data_recov
     mg_sleep_and_assert(new_expected_data_on_coord, partial(show_instances, coord_cursor))
 
     # 11
+    expected_vertices = [
+        (["Epoch3"], 3),
+        (["EpochVertex1"], 1),
+        (["EpochVertex1"], 2),
+    ]
     instance_1_cursor = connect(host="localhost", port=7688).cursor()
 
-    mg_sleep_and_assert(3, partial(get_vertex_count, instance_1_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices_summary, instance_1_cursor))
 
     # 12
 
@@ -337,7 +346,7 @@ def test_replication_works_on_failover_replica_1_epoch_2_commits_away(data_recov
 
     instance_3_cursor = connect(host="localhost", port=7687).cursor()
 
-    mg_sleep_and_assert(3, partial(get_vertex_count, instance_3_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices_summary, instance_3_cursor))
 
 
 @pytest.mark.parametrize("data_recovery", ["false", "true"])
@@ -527,11 +536,20 @@ def test_replication_works_on_failover_replica_2_epochs_more_commits_away(data_r
     mg_sleep_and_assert(expected_data_on_coord, partial(show_instances, coord_cursor))
 
     # 15
+    expected_vertices = [
+        (["Epoch2Vertex"], 1),
+        (["Epoch3Vertex"], 1),
+        (["EpochVertex1"], 1),
+        (["EpochVertex1"], 1),
+        (["EpochVertex1"], 2),
+    ]
     instance_1_cursor = connect(host="localhost", port=7688).cursor()
+    instance_3_cursor = connect(host="localhost", port=7687).cursor()
     instance_4_cursor = connect(host="localhost", port=7691).cursor()
 
-    mg_sleep_and_assert(5, partial(get_vertex_count, instance_1_cursor))
-    mg_sleep_and_assert(5, partial(get_vertex_count, instance_4_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices_summary, instance_1_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices_summary, instance_3_cursor))
+    mg_sleep_and_assert(expected_vertices, partial(get_vertices_summary, instance_4_cursor))
 
 
 @pytest.mark.parametrize("data_recovery", ["true"])
@@ -1380,13 +1398,12 @@ def test_disable_multiple_mains(test_name):
 
     coord_cursor = connect(host="localhost", port=7690).cursor()
 
-    try:
+    with pytest.raises(Exception) as e:
         execute_and_fetch_all(
             coord_cursor,
             "SET INSTANCE instance_1 TO MAIN;",
         )
-    except Exception as e:
-        assert str(e) == "Couldn't set instance to main since there is already a main instance in cluster!"
+    assert str(e.value) == "Couldn't set instance to main since there is already a main instance in cluster!"
 
 
 if __name__ == "__main__":

@@ -139,13 +139,10 @@ def run_writer(total_workers_cnt: int, repetition_count: int, sleep_sec: float, 
     session = SessionCache.argument_session(args)
 
     def create():
-        try:
-            execute_till_success(
-                session,
-                f"MERGE (:Node{worker_id} {{id: 1}})-[:REL]-(:Node{worker_id} {{id: 2}})-[:REL]-(:Node{worker_id} {{id: 3}})-[:REL]-(:Node{worker_id} {{id: 4}})",
-            )
-        except Exception as ex:
-            pass
+        execute_till_success(
+            session,
+            f"MERGE (:Node{worker_id} {{id: 1}})-[:REL]-(:Node{worker_id} {{id: 2}})-[:REL]-(:Node{worker_id} {{id: 3}})-[:REL]-(:Node{worker_id} {{id: 4}})",
+        )
 
     def verify() -> Tuple[bool, int]:
         # We always create X nodes and therefore the number of nodes needs to be always a fraction of X

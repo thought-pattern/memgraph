@@ -4,7 +4,19 @@
 from argparse import ArgumentParser
 from json import JSONDecodeError, loads
 from subprocess import run
-from sys import argv, exit as sys_exit
+from sys import argv, exit as sys_exit, stderr
+
+NOT_FOUND_MARKERS = (
+    "no such manifest",
+    "manifest unknown",
+    "name unknown",
+)
+
+
+def is_manifest_not_found(error_text: str) -> bool:
+    """Return True only when docker manifest inspect reports an absent remote manifest."""
+    lowered = error_text.lower()
+    return any(marker in lowered for marker in NOT_FOUND_MARKERS)
 
 
 def inspect_remote_arch_digests(image_ref: str) -> dict[str, str]:
@@ -16,14 +28,21 @@ def inspect_remote_arch_digests(image_ref: str) -> dict[str, str]:
         check=False,
     )
     if proc.returncode != 0:
-        return {}
+        detail = (proc.stderr or proc.stdout or "").strip()
+        if is_manifest_not_found(detail):
+            return {}
+        raise RuntimeError(
+            f"Failed to inspect remote manifest {image_ref} (exit {proc.returncode}): {detail or 'no error output'}"
+        )
     raw = proc.stdout.strip()
     if not raw:
-        return {}
+        raise RuntimeError(f"Empty output from docker manifest inspect for {image_ref}")
     try:
         parsed = loads(raw)
-    except JSONDecodeError:
-        return {}
+    except JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON from docker manifest inspect for {image_ref}: {exc}") from exc
+    if not isinstance(parsed, (list, dict)):
+        raise RuntimeError(f"Unexpected JSON payload from docker manifest inspect for {image_ref}")
 
     digests: dict[str, str] = {}
     if isinstance(parsed, list):
@@ -88,9 +107,13 @@ def main() -> int:
     parsed = parser.parse_args(argv[1:])
 
     existing: dict[str, str] = {}
-    if not parsed.amd_ref or not parsed.arm_ref:
-        existing = inspect_remote_arch_digests(f"{parsed.repo}:{parsed.tag}")
-    amend_tokens = resolve_amend_refs(parsed.repo, parsed.tag, parsed.amd_ref, parsed.arm_ref, existing)
+    try:
+        if not parsed.amd_ref.strip() or not parsed.arm_ref.strip():
+            existing = inspect_remote_arch_digests(f"{parsed.repo}:{parsed.tag}")
+        amend_tokens = resolve_amend_refs(parsed.repo, parsed.tag, parsed.amd_ref, parsed.arm_ref, existing)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}", file=stderr)
+        return 1
     print(" ".join(amend_tokens))
     return 0
 

@@ -329,16 +329,32 @@ class TestMixedProceduresParallel:
 class TestProcedureParallelCorrectness:
     """Tests ensuring parallel execution produces correct results for procedures."""
 
+    def _assert_parallel_plan(self, cursor, parallel_query: str):
+        plan_lines = [row[0] for row in execute_and_fetch_all(cursor, f"EXPLAIN {parallel_query}")]
+        plan_text = "\n".join(plan_lines)
+        assert any("P ScanAll" in line for line in plan_lines), f"Expected parallel scan in plan:\n{plan_text}"
+        assert any("P Aggregate" in line or "P OrderBy" in line for line in plan_lines), (
+            f"Expected parallel aggregate/order-by in plan:\n{plan_text}"
+        )
+
     def test_serial_vs_parallel_read_proc_count(self, cursor):
         """Verify serial and parallel read procedure produce same count."""
         # Create data
         execute_and_fetch_all(cursor, "UNWIND range(1, 50) AS i CREATE (:Test {id: i})")
 
+        query = """
+            MATCH (n:Test)
+            CALL read_proc.get_node_properties(n) YIELD props
+            RETURN count(*) AS count
+        """
+        parallel_query = pq(query)
+        self._assert_parallel_plan(cursor, parallel_query)
+
         # Serial execution
-        serial_result = execute_and_fetch_all(cursor, "CALL read_proc.get_node_count() YIELD count RETURN count")
+        serial_result = execute_and_fetch_all(cursor, query)
 
         # Parallel execution
-        parallel_result = execute_and_fetch_all(cursor, pq("CALL read_proc.get_node_count() YIELD count RETURN count"))
+        parallel_result = execute_and_fetch_all(cursor, parallel_query)
 
         assert serial_result[0][0] == parallel_result[0][0] == 50
 
@@ -347,13 +363,19 @@ class TestProcedureParallelCorrectness:
         # Create data
         execute_and_fetch_all(cursor, "UNWIND range(1, 100) AS i CREATE (:Sum {id: i, value: i})")
 
+        query = """
+            MATCH (n:Sum)
+            CALL read_proc.get_node_properties(n) YIELD props
+            RETURN sum(props.value) AS total
+        """
+        parallel_query = pq(query)
+        self._assert_parallel_plan(cursor, parallel_query)
+
         # Serial
-        serial_result = execute_and_fetch_all(cursor, "CALL read_proc.sum_property('value') YIELD total RETURN total")
+        serial_result = execute_and_fetch_all(cursor, query)
 
         # Parallel
-        parallel_result = execute_and_fetch_all(
-            cursor, pq("CALL read_proc.sum_property('value') YIELD total RETURN total")
-        )
+        parallel_result = execute_and_fetch_all(cursor, parallel_query)
 
         assert serial_result[0][0] == parallel_result[0][0] == 5050
 
@@ -454,31 +476,107 @@ class TestProcedureEdgeCases:
 # =============================================================================
 
 
-def run_long_query_in_process(host: str, port: int, query: str, result_queue: multiprocessing.Queue):
+def run_long_query_in_process(
+    host: str,
+    port: int,
+    query: str,
+    result_queue: multiprocessing.Queue,
+    stop_event=None,
+    ready_event=None,
+):
     """
-    Execute a long-running query in a separate process.
+    Execute a query in a separate process.
+    When stop_event is provided, repeats execution until stop_event is set so
+    background workers provably overlap foreground execution.
     Puts the result or exception info into the queue.
     """
+    conn = None
     try:
         conn = mgclient.connect(host=host, port=port)
+        conn.autocommit = True
         cursor = conn.cursor()
-        cursor.execute(query)
-        records = cursor.fetchall()
-        result_queue.put(("success", len(records)))
-        conn.close()
+        iterations = 0
+        last_count = 0
+        while True:
+            cursor.execute(query)
+            records = cursor.fetchall()
+            last_count = len(records)
+            iterations += 1
+            if ready_event is not None and not ready_event.is_set():
+                ready_event.set()
+            if stop_event is None or stop_event.is_set():
+                break
+        result_queue.put(("success", last_count, iterations))
     except Exception as e:
         result_queue.put(("error", type(e).__name__, str(e)))
+    finally:
+        if ready_event is not None and not ready_event.is_set():
+            ready_event.set()
+        if conn is not None:
+            conn.close()
 
 
-def start_long_query_process(host: str, port: int, query: str) -> Tuple[multiprocessing.Process, multiprocessing.Queue]:
+def start_long_query_process(host: str, port: int, query: str, continuous: bool = False) -> Tuple:
     """
     Start a long-running query in a separate process.
-    Returns (process, result_queue).
+    Returns (process, result_queue) when continuous is False, or
+    (process, result_queue, stop_event, ready_event) when continuous is True.
     """
     result_queue = multiprocessing.Queue()
+    if continuous:
+        stop_event = multiprocessing.Event()
+        ready_event = multiprocessing.Event()
+        process = multiprocessing.Process(
+            target=run_long_query_in_process, args=(host, port, query, result_queue, stop_event, ready_event)
+        )
+        process.start()
+        return process, result_queue, stop_event, ready_event
+
     process = multiprocessing.Process(target=run_long_query_in_process, args=(host, port, query, result_queue))
     process.start()
     return process, result_queue
+
+
+def wait_for_workers_active(workers: List[Tuple], timeout: float = 30.0):
+    """Wait until every background worker has completed at least one query and remains active."""
+    for proc, queue, _stop_event, ready_event in workers:
+        assert ready_event.wait(timeout=timeout), "Background worker did not start within timeout"
+        if not queue.empty():
+            outcome = queue.get_nowait()
+            pytest.fail(f"Background worker exited early: {outcome}")
+        assert proc.is_alive(), "Background worker is not alive before foreground query"
+
+
+def stop_and_verify_workers(workers: List[Tuple], timeout: float = 30.0):
+    """Verify background workers overlapped foreground execution, stop them, and assert all succeeded."""
+    for proc, queue, _stop_event, _ready_event in workers:
+        if not proc.is_alive():
+            outcome = queue.get(timeout=1.0) if not queue.empty() else None
+            pytest.fail(f"Background worker exited before foreground query finished: {outcome}")
+
+    for _proc, _queue, stop_event, _ready_event in workers:
+        stop_event.set()
+
+    for proc, queue, _stop_event, _ready_event in workers:
+        proc.join(timeout=timeout)
+        assert not proc.is_alive(), "Background worker did not stop cleanly"
+        outcome = queue.get(timeout=5.0)
+        assert outcome[0] == "success", f"Background worker failed: {outcome}"
+        assert outcome[2] >= 1, f"Background worker did not execute any queries: {outcome}"
+
+
+def cleanup_workers(workers: List[Tuple]):
+    """Stop and terminate any background workers even if a test fails."""
+    for worker in workers:
+        if len(worker) >= 3 and worker[2] is not None:
+            worker[2].set()
+    for worker in workers:
+        proc = worker[0]
+        if proc.is_alive():
+            proc.join(timeout=2)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=2)
 
 
 class TestProceduresWithOccupiedWorkers:
@@ -533,20 +631,18 @@ class TestProceduresWithOccupiedWorkers:
         yield
         clear_database(cursor)
 
-    def _cleanup_processes(self, processes: List[Tuple[multiprocessing.Process, multiprocessing.Queue]]):
+    def _cleanup_processes(self, processes: List[Tuple]):
         """Terminate and clean up background processes."""
-        for proc, queue in processes:
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(timeout=2)
+        cleanup_workers(processes)
 
     def test_read_proc_scan_aggregation_with_one_busy_worker(self):
         """Test MATCH + procedure + aggregation while one worker is busy."""
-        # Start one long-running query
-        bg_proc, bg_queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-
+        bg_processes = []
         try:
-            time.sleep(0.2)  # Let background query start
+            bg_processes.append(
+                start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+            )
+            wait_for_workers_active(bg_processes)
 
             # MATCH + procedure + aggregation enables parallelism
             result = execute_and_fetch_all(
@@ -560,20 +656,20 @@ class TestProceduresWithOccupiedWorkers:
                 ),
             )
             assert result[0][0] == 200
+            stop_and_verify_workers(bg_processes)
 
         finally:
-            self._cleanup_processes([(bg_proc, bg_queue)])
+            self._cleanup_processes(bg_processes)
 
     def test_read_proc_scan_sum_with_multiple_busy_workers(self):
         """Test MATCH + procedure + sum while multiple workers are busy."""
-        # Start multiple long-running queries
         bg_processes = []
-        for _ in range(3):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.3)  # Let background queries start
+            for _ in range(3):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # MATCH + procedure + aggregation while workers are busy
             result = execute_and_fetch_all(
@@ -588,20 +684,20 @@ class TestProceduresWithOccupiedWorkers:
             )
             # Sum of 10+20+...+2000 = 10*(1+2+...+200) = 10*20100 = 201000
             assert result[0][0] == 201000
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
 
     def test_read_proc_after_scan_with_busy_workers(self):
         """Test read procedure called after scan while workers are busy."""
-        # Start background queries
         bg_processes = []
-        for _ in range(2):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_ORDERBY_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(2):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_ORDERBY_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Scan + procedure call
             result = execute_and_fetch_all(
@@ -618,20 +714,20 @@ class TestProceduresWithOccupiedWorkers:
             assert result[0][0] == 50
             # Sum of 10+20+...+500 = 10*(1+2+...+50) = 10*1275 = 12750
             assert result[0][1] == 12750
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
 
     def test_write_proc_with_busy_workers(self):
         """Test write procedure while workers are busy."""
-        # Start background queries
         bg_processes = []
-        for _ in range(2):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(2):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Write procedure call
             result = execute_and_fetch_all(
@@ -652,6 +748,7 @@ class TestProceduresWithOccupiedWorkers:
                 self.cursor, "MATCH (n:TestNode) WHERE n.busy_test = true RETURN count(n) AS cnt"
             )
             assert verify[0][0] == 20
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -659,12 +756,12 @@ class TestProceduresWithOccupiedWorkers:
     def test_procedure_aggregation_with_busy_workers(self):
         """Test procedure + aggregation while workers are busy."""
         bg_processes = []
-        for _ in range(2):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(2):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Procedure with aggregation
             result = execute_and_fetch_all(
@@ -682,6 +779,7 @@ class TestProceduresWithOccupiedWorkers:
             assert len(result) == 10
             for row in result:
                 assert row[1] == 20  # 20 nodes per group
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -689,12 +787,12 @@ class TestProceduresWithOccupiedWorkers:
     def test_procedure_orderby_with_busy_workers(self):
         """Test procedure + ORDER BY while workers are busy."""
         bg_processes = []
-        for _ in range(2):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_ORDERBY_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(2):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_ORDERBY_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Procedure with ORDER BY
             result = execute_and_fetch_all(
@@ -715,6 +813,7 @@ class TestProceduresWithOccupiedWorkers:
             expected_ids = [30, 29, 28, 27, 26]
             for i, row in enumerate(result):
                 assert row[0] == expected_ids[i]
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -722,12 +821,12 @@ class TestProceduresWithOccupiedWorkers:
     def test_multiple_procedure_calls_with_busy_workers(self):
         """Test multiple procedure calls in one query while workers are busy."""
         bg_processes = []
-        for _ in range(2):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(2):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Multiple procedure calls
             result = execute_and_fetch_all(
@@ -745,6 +844,7 @@ class TestProceduresWithOccupiedWorkers:
             # compute_value(x, y) = x*y + x + y = x*2 + x + 2 = 3x + 2
             # For x in 1..10: sum(3x + 2) = 3*55 + 20 = 185
             assert result[0][0] == 185
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -753,15 +853,19 @@ class TestProceduresWithOccupiedWorkers:
         """Test multiple concurrent MATCH + procedure + aggregation calls."""
 
         def run_procedure_query(host, port, query, result_queue):
+            conn = None
             try:
                 conn = mgclient.connect(host=host, port=port)
+                conn.autocommit = True
                 cursor = conn.cursor()
                 cursor.execute(query)
                 records = cursor.fetchall()
                 result_queue.put(("success", records[0][0] if records else None))
-                conn.close()
             except Exception as e:
                 result_queue.put(("error", str(e)))
+            finally:
+                if conn is not None:
+                    conn.close()
 
         # MATCH + procedure + aggregation to enable parallelism
         proc_query = pq(
@@ -773,38 +877,40 @@ class TestProceduresWithOccupiedWorkers:
         )
 
         processes = []
-        for _ in range(5):
-            queue = multiprocessing.Queue()
-            proc = multiprocessing.Process(target=run_procedure_query, args=(self.HOST, self.PORT, proc_query, queue))
-            proc.start()
-            processes.append((proc, queue))
+        try:
+            for _ in range(5):
+                queue = multiprocessing.Queue()
+                proc = multiprocessing.Process(target=run_procedure_query, args=(self.HOST, self.PORT, proc_query, queue))
+                proc.start()
+                processes.append((proc, queue))
 
-        # Wait for all to complete
-        for proc, _ in processes:
-            proc.join(timeout=30)
+            # Wait for all children to complete
+            for proc, _ in processes:
+                proc.join(timeout=30)
 
-        # Check results
-        success_count = 0
-        for proc, queue in processes:
-            try:
-                status, result = queue.get(timeout=1)
-                print(f"Status: {status}, Result: {result}")
-                if status == "success" and result == 200:
-                    success_count += 1
-            except Exception as e:
-                print(f"Exception: {e}")
+            # Every child must finish cleanly and return the exact expected count
+            outcomes = []
+            for i, (proc, queue) in enumerate(processes):
+                assert not proc.is_alive(), f"Child process {i} did not finish within timeout"
+                status, result = queue.get(timeout=5)
+                outcomes.append((status, result))
 
-        assert success_count >= 3, f"Expected at least 3 successes, got {success_count}"
+            assert outcomes == [("success", 200)] * 5, f"Expected all 5 workers to return 200, got: {outcomes}"
+        finally:
+            for proc, _ in processes:
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=2)
 
     def test_read_proc_consistency_under_load(self):
         """Test that MATCH + procedure + aggregation produces consistent results under load."""
         bg_processes = []
-        for _ in range(3):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(3):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Run the same MATCH + procedure + aggregation multiple times
             results = []
@@ -823,6 +929,7 @@ class TestProceduresWithOccupiedWorkers:
 
             # All results should be identical
             assert all(r == 201000 for r in results), f"Inconsistent results: {results}"
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -833,12 +940,12 @@ class TestProceduresWithOccupiedWorkers:
         execute_and_fetch_all(self.cursor, "UNWIND range(1, 50) AS i CREATE (:WriteTest {id: i, counter: 0})")
 
         bg_processes = []
-        for _ in range(2):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(2):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Increment counters
             result = execute_and_fetch_all(
@@ -857,6 +964,7 @@ class TestProceduresWithOccupiedWorkers:
             # Verify with another query
             verify = execute_and_fetch_all(self.cursor, "MATCH (n:WriteTest) RETURN sum(n.counter) AS total")
             assert verify[0][0] == 250
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -866,41 +974,43 @@ class TestProceduresWithOccupiedWorkers:
         results = []
         all_processes = []
 
-        # Start background queries at different times
-        for delay in [0, 0.1, 0.2]:
-            time.sleep(delay)
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            all_processes.append((proc, queue))
-
-            # Run procedure after each background query starts
-            result = execute_and_fetch_all(
-                self.cursor,
-                pq(
-                    """
-                    MATCH (n:TestNode)
-                    WHERE n.group = 0
-                    CALL read_proc.get_node_properties(n) YIELD props
-                    RETURN count(*) AS cnt
-                """
-                ),
-            )
-            results.append(result[0][0])
-
         try:
+            # Start background queries at different times
+            for delay in [0, 0.1, 0.2]:
+                time.sleep(delay)
+                worker = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                all_processes.append(worker)
+                wait_for_workers_active([worker])
+
+                # Run procedure while background queries are active
+                result = execute_and_fetch_all(
+                    self.cursor,
+                    pq(
+                        """
+                        MATCH (n:TestNode)
+                        WHERE n.group = 0
+                        CALL read_proc.get_node_properties(n) YIELD props
+                        RETURN count(*) AS cnt
+                    """
+                    ),
+                )
+                results.append(result[0][0])
+
             # All results should be 20 (200 nodes / 10 groups)
             assert all(r == 20 for r in results), f"Inconsistent results: {results}"
+            stop_and_verify_workers(all_processes)
         finally:
             self._cleanup_processes(all_processes)
 
     def test_serial_vs_parallel_proc_under_load(self):
         """Compare serial and parallel procedure execution under load."""
         bg_processes = []
-        for _ in range(2):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(2):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Serial execution
             serial_result = execute_and_fetch_all(
@@ -926,20 +1036,20 @@ class TestProceduresWithOccupiedWorkers:
 
             # Both should produce the same result
             assert serial_result[0][0] == parallel_result[0][0] == 201000
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
 
     def test_heavy_load_procedure_still_completes(self):
         """Test that MATCH + procedure + aggregation completes under heavy load."""
-        # Start many background queries
         bg_processes = []
-        for _ in range(5):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.3)
+            for _ in range(5):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # MATCH + procedure + aggregation should still complete
             start_time = time.time()
@@ -958,6 +1068,7 @@ class TestProceduresWithOccupiedWorkers:
             assert result[0][0] == 200
             # Should complete in reasonable time (< 30 seconds even under heavy load)
             assert elapsed < 30, f"Procedure took too long: {elapsed:.2f}s"
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -967,12 +1078,12 @@ class TestProceduresWithOccupiedWorkers:
         execute_and_fetch_all(self.cursor, "UNWIND range(1, 30) AS i CREATE (:Interleave {id: i, value: 0})")
 
         bg_processes = []
-        for _ in range(2):
-            proc, queue = start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY)
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.2)
+            for _ in range(2):
+                bg_processes.append(
+                    start_long_query_process(self.HOST, self.PORT, self.LONG_RUNNING_SCAN_QUERY, continuous=True)
+                )
+            wait_for_workers_active(bg_processes)
 
             # Alternate between read and write procedures
             for i in range(3):
@@ -1002,6 +1113,7 @@ class TestProceduresWithOccupiedWorkers:
                 # After i+1 increments: 30 nodes * (i+1) = total
                 expected = 30 * (i + 1)
                 assert result[0][0] == expected
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -1028,12 +1140,9 @@ class TestProceduresMemoryTracking:
     HOST = "127.0.0.1"
     PORT = BOLT_PORT
 
-    def _cleanup_processes(self, processes: List[Tuple[multiprocessing.Process, multiprocessing.Queue]]):
+    def _cleanup_processes(self, processes: List[Tuple]):
         """Terminate and clean up background processes."""
-        for proc, queue in processes:
-            if proc.is_alive():
-                proc.terminate()
-                proc.join(timeout=2)
+        cleanup_workers(processes)
 
     @pytest.fixture(autouse=True)
     def setup(self, cursor):
@@ -1346,41 +1455,34 @@ class TestProceduresMemoryTracking:
         )
 
     def test_serial_vs_parallel_proc_memory_limit(self):
-        """Compare serial and parallel procedure execution with memory limit.
-
-        Accepts either correct result or OOM as valid outcomes for each.
-        """
+        """Compare serial and parallel procedure execution under the same memory limit."""
         execute_and_fetch_all(self.cursor, "UNWIND range(1, 500) AS i CREATE (:CompareMem {id: i, value: i})")
 
-        # Serial with memory limit (MATCH + aggregation but no USING PARALLEL)
-        serial_succeeded, serial_result = run_memory_test(
+        # Serial with memory limit (MATCH + aggregation without USING PARALLEL)
+        serial_result = execute_and_fetch_all(
             self.cursor,
             """
             MATCH (n:CompareMem)
             CALL read_proc.get_node_properties(n) YIELD props
             RETURN sum(props.value) AS total
-            QUERY MEMORY LIMIT 50MB
+            QUERY MEMORY LIMIT 200MB
             """,
-            expected_result=125250,  # Sum 1+2+...+500
         )
 
-        # Parallel with same memory limit (MATCH + procedure + aggregation)
-        parallel_succeeded, parallel_result = run_memory_test(
+        # Parallel with the same memory limit (MATCH + procedure + aggregation)
+        parallel_result = execute_and_fetch_all(
             self.cursor,
             pq(
                 """
                 MATCH (n:CompareMem)
                 CALL read_proc.get_node_properties(n) YIELD props
                 RETURN sum(props.value) AS total
-                QUERY MEMORY LIMIT 50MB
+                QUERY MEMORY LIMIT 200MB
             """
             ),
-            expected_result=125250,  # Sum 1+2+...+500
         )
 
-        # If both succeeded, verify they match
-        if serial_succeeded and parallel_succeeded:
-            assert serial_result[0][0] == parallel_result[0][0]
+        assert serial_result[0][0] == parallel_result[0][0] == 125250  # Sum 1+2+...+500
 
     # Note: Detailed memory and load tests are covered in test_memory.py.
 
@@ -1393,14 +1495,17 @@ class TestProceduresMemoryTracking:
         execute_and_fetch_all(self.cursor, "UNWIND range(1, 500) AS i CREATE (:MemLoadNode {id: i, value: i * 10})")
 
         bg_processes = []
-        for _ in range(3):
-            proc, queue = start_long_query_process(
-                self.HOST, self.PORT, "UNWIND range(1, 1000) AS i MATCH (n) RETURN count(*)"
-            )
-            bg_processes.append((proc, queue))
-
         try:
-            time.sleep(0.3)
+            for _ in range(3):
+                bg_processes.append(
+                    start_long_query_process(
+                        self.HOST,
+                        self.PORT,
+                        "UNWIND range(1, 1000) AS i MATCH (n) RETURN count(*)",
+                        continuous=True,
+                    )
+                )
+            wait_for_workers_active(bg_processes)
 
             # Run same MATCH + procedure + aggregation multiple times
             results = []
@@ -1428,6 +1533,7 @@ class TestProceduresMemoryTracking:
             # If any succeeded, all successful results should be identical
             if results:
                 assert all(r == expected for r in results), f"Inconsistent results: {results}"
+            stop_and_verify_workers(bg_processes)
 
         finally:
             self._cleanup_processes(bg_processes)
@@ -1679,30 +1785,43 @@ class TestProcedureMemoryLimit:
         assert result[0][0] == 0
 
     def test_procedure_memory_limit_units(self):
-        """Test different memory limit units (KB, MB)."""
-        execute_and_fetch_all(self.cursor, "UNWIND range(1, 50) AS i CREATE (:UnitsNode {id: i})")
+        """Test different memory limit units (KB, MB) actually convert units."""
+        big_data = "x" * (2 * 1024 * 1024)  # 2 MB payload
+        execute_and_fetch_all(self.cursor, "CREATE (:UnitsNode {data: $d})", {"d": big_data})
 
-        # Test with KB
-        result_kb = execute_and_fetch_all(
-            self.cursor,
-            """
-            MATCH (n:UnitsNode)
-            CALL read_proc.get_node_properties(n) PROCEDURE MEMORY LIMIT 50000 KB YIELD props
-            RETURN count(*) AS cnt
-            """,
-        )
-        assert result_kb[0][0] == 50
+        # 50 KB is far below the 2 MB payload and must reject the procedure
+        with pytest.raises(mgclient.DatabaseError) as exc_info:
+            execute_and_fetch_all(
+                self.cursor,
+                """
+                MATCH (n:UnitsNode)
+                CALL write_proc.set_property(n, 'kb_fail', n.data) PROCEDURE MEMORY LIMIT 50 KB YIELD success
+                RETURN success
+                """,
+            )
+        assert is_memory_error(exc_info.value), f"Expected memory limit error, got: {exc_info.value}"
 
-        # Test with MB
+        # The same numeric value in MB (50 MB) is well above 2 MB and must succeed
         result_mb = execute_and_fetch_all(
             self.cursor,
             """
             MATCH (n:UnitsNode)
-            CALL read_proc.get_node_properties(n) PROCEDURE MEMORY LIMIT 50 MB YIELD props
-            RETURN count(*) AS cnt
+            CALL write_proc.set_property(n, 'mb_ok', n.data) PROCEDURE MEMORY LIMIT 50 MB YIELD success
+            RETURN success
             """,
         )
-        assert result_mb[0][0] == 50
+        assert result_mb[0][0] is True
+
+        # An equivalent large KB limit (~48.8 MB) must also succeed
+        result_kb = execute_and_fetch_all(
+            self.cursor,
+            """
+            MATCH (n:UnitsNode)
+            CALL write_proc.set_property(n, 'kb_ok', n.data) PROCEDURE MEMORY LIMIT 50000 KB YIELD success
+            RETURN success
+            """,
+        )
+        assert result_kb[0][0] is True
 
     def test_serial_vs_parallel_with_procedure_memory_limit(self):
         """Compare serial and parallel execution with PROCEDURE MEMORY LIMIT."""

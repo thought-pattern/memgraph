@@ -63,7 +63,7 @@ def build_batch_query_tasks(batch_numbers: list[int]) -> list[tuple]:
 
 def run_batches_parallel(batch_numbers: list[int]) -> None:
     tasks = build_batch_query_tasks(batch_numbers)
-    run_parallel(execute_query, tasks, num_workers=NUM_WORKERS)
+    run_parallel(execute_query, tasks, num_workers=min(NUM_WORKERS, len(tasks)))
 
 
 def get_metric(instance: str, name: str):
@@ -89,14 +89,16 @@ def show_replica_snapshot_metric() -> None:
 def run_workload(monitor: ClusterMonitor, restart_fn: Callable[[str], None] | None = None) -> None:
     restart_count = 0
 
-    for batch_num in range(NUM_BATCHES):
-        print(f"\nBatch {batch_num + 1}/{NUM_BATCHES}")
+    for wave_start in range(0, NUM_BATCHES, NUM_WORKERS):
+        batch_numbers = list(range(wave_start, min(wave_start + NUM_WORKERS, NUM_BATCHES)))
+        print(f"\nBatches {batch_numbers[0] + 1}-{batch_numbers[-1] + 1}/{NUM_BATCHES}")
 
-        run_batches_parallel([batch_num])
+        run_batches_parallel(batch_numbers)
         monitor.show_replicas()
         show_replica_snapshot_metric()
 
-        if restart_fn and batch_num < NUM_BATCHES - 1 and random.random() < RESTART_PROBABILITY:
+        has_more_batches = batch_numbers[-1] < NUM_BATCHES - 1
+        if restart_fn and has_more_batches and any(random.random() < RESTART_PROBABILITY for _ in batch_numbers):
             restart_count += 1
             print(f"\n--- Restarting {REPLICA} (REPLICA) [restart #{restart_count}] ---")
             restart_fn(REPLICA)

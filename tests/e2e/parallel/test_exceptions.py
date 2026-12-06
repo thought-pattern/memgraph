@@ -192,8 +192,10 @@ class TestExceptionParameterized:
         """Test exception handling across different sizes and origins."""
         setup_with_type_error(memgraph, element_count, origin, inject=inject_unorderable_value)
 
-        with pytest.raises((DatabaseError, ClientError, TransientError)):
+        with pytest.raises((DatabaseError, ClientError)) as exc_info:
             run_aggregation_query(memgraph)
+
+        assert "min and max aggregations" in str(exc_info.value).lower(), f"Exception message doesn't match: {exc_info.value}"
 
     def test_no_exception_all_valid(self, memgraph, num_workers):
         """Baseline check: all valid integers should aggregate without exception."""

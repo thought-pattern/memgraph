@@ -332,7 +332,7 @@ def test_manual_databases_create_multitenancy_replication(connection, test_name)
     assert get_number_of_nodes_func(cursor_replica, "B")() == 2
     assert get_number_of_edges_func(cursor_replica, "B")() == 1
 
-    cursor_replica2 = connection(BOLT_PORTS["replica_1"], "replica_2").cursor()
+    cursor_replica2 = connection(BOLT_PORTS["replica_2"], "replica_2").cursor()
     assert get_number_of_nodes_func(cursor_replica2, "A")() == 1
     assert get_number_of_edges_func(cursor_replica2, "A")() == 0
     assert get_number_of_nodes_func(cursor_replica2, "B")() == 2
@@ -433,7 +433,7 @@ def test_manual_databases_create_multitenancy_replication_dirty_replica(connecti
     #    REPLICA CREATE DATABASE A
     #    REPLICA write to A
     #    Setup REPLICA
-    # 1/ Register replica; should fail
+    # 1/ Register replica (should succeed) and verify divergent replica data is replaced by MAIN's state
 
     MEMGRAPH_INSTANCES_DESCRIPTION_MANUAL = {
         "replica_1": {
@@ -501,6 +501,21 @@ def test_manual_databases_create_multitenancy_replication_dirty_replica(connecti
     except mgclient.DatabaseError:
         failed = True
     assert not failed
+
+    def replicas_ready():
+        by_name = {row[0]: row for row in show_replicas_func(cursor)()}
+        return all(
+            name in by_name
+            and by_name[name][3]["status"] == "ready"
+            and by_name[name][4].get("A", {}).get("status") == "ready"
+            for name in ("replica_1", "replica_2")
+        )
+
+    mg_sleep_and_assert(True, replicas_ready)
+
+    for replica_name in ("replica_1", "replica_2"):
+        replica_cursor = connection(BOLT_PORTS[replica_name], "replica").cursor()
+        assert get_number_of_nodes_func(replica_cursor, "A")() == 0
 
 
 def test_manual_databases_create_multitenancy_replication_main_behind(connection, test_name):
@@ -588,9 +603,11 @@ def test_manual_databases_create_multitenancy_replication_main_behind(connection
 
     replica_cursor = connection(BOLT_PORTS["replica_1"], "replica").cursor()
     mg_sleep_and_assert(databases_on_main, show_databases_func(replica_cursor))
+    assert get_number_of_nodes_func(replica_cursor, "A")() == 0
 
     replica_cursor = connection(BOLT_PORTS["replica_2"], "replica").cursor()
     mg_sleep_and_assert(databases_on_main, show_databases_func(replica_cursor))
+    assert get_number_of_nodes_func(replica_cursor, "A")() == 0
 
 
 def test_automatic_databases_create_multitenancy_replication(connection, test_name):
@@ -920,6 +937,9 @@ def test_multitenancy_replication_restart_replica_wo_fc(connection, replica_name
 
     # 0/
     MEMGRAPH_INSTANCES_DESCRIPTION = create_memgraph_instances_with_role_recovery(test_name, data_recovery=True)
+    # Prevent the periodic replica checker from running between kill and restart so recovery is exercised
+    # without prior offline detection.
+    MEMGRAPH_INSTANCES_DESCRIPTION["main"]["args"].append("--replication-replica-check-frequency-sec=3600")
     interactive_mg_runner.start_all(MEMGRAPH_INSTANCES_DESCRIPTION, keep_directories=False)
 
     do_manual_setting_up(connection)
@@ -933,11 +953,6 @@ def test_multitenancy_replication_restart_replica_wo_fc(connection, replica_name
     # 2/
     setup_main(main_cursor)
 
-    # 3/
-    interactive_mg_runner.kill(MEMGRAPH_INSTANCES_DESCRIPTION, replica_name)
-    interactive_mg_runner.start(MEMGRAPH_INSTANCES_DESCRIPTION, replica_name)
-
-    # 4/
     expected_data = [
         (
             "replica_1",
@@ -962,6 +977,16 @@ def test_multitenancy_replication_restart_replica_wo_fc(connection, replica_name
             },
         ),
     ]
+    mg_sleep_and_assert_collection(expected_data, show_replicas_func(main_cursor))
+
+    # 3/
+    interactive_mg_runner.kill(MEMGRAPH_INSTANCES_DESCRIPTION, replica_name)
+    # Confirm the frequent checker has NOT marked the killed replica offline before restart.
+    replicas_while_down = {row[0]: row for row in show_replicas_func(main_cursor)()}
+    assert replicas_while_down[replica_name][3]["status"] == "ready"
+    interactive_mg_runner.start(MEMGRAPH_INSTANCES_DESCRIPTION, replica_name)
+
+    # 4/
     mg_sleep_and_assert_collection(expected_data, show_replicas_func(main_cursor))
 
     cursor_replica = connection(BOLT_PORTS[replica_name], replica_name).cursor()
@@ -1112,17 +1137,37 @@ def test_multitenancy_replication_drop_replica(connection, replica_name, test_na
     setup_main(main_cursor)
 
     # 3/
+    execute_and_fetch_all(main_cursor, "USE DATABASE memgraph;")
     execute_and_fetch_all(main_cursor, f"DROP REPLICA {replica_name};")
+
+    # Write new data while the replica is dropped so re-registration must recover it.
+    execute_and_fetch_all(main_cursor, "USE DATABASE A;")
+    execute_and_fetch_all(main_cursor, "CREATE (:Node{on:'A'});")
+    execute_and_fetch_all(main_cursor, "USE DATABASE B;")
+    execute_and_fetch_all(main_cursor, "CREATE (:Node{on:'B'});")
+
     sync = {"replica_1": "SYNC", "replica_2": "ASYNC"}
+    execute_and_fetch_all(main_cursor, "USE DATABASE memgraph;")
     execute_and_fetch_all(
         main_cursor,
         f"REGISTER REPLICA  {replica_name} {sync[replica_name]} TO '127.0.0.1:{REPLICATION_PORTS[replica_name]}';",
     )
 
     cursor_replica = connection(BOLT_PORTS[replica_name], "replica").cursor()
-    mg_sleep_and_assert(7, get_number_of_nodes_func(cursor_replica, "A"))
+    mg_sleep_and_assert(8, get_number_of_nodes_func(cursor_replica, "A"))
     mg_sleep_and_assert(3, get_number_of_edges_func(cursor_replica, "A"))
-    mg_sleep_and_assert(2, get_number_of_nodes_func(cursor_replica, "B"))
+    mg_sleep_and_assert(3, get_number_of_nodes_func(cursor_replica, "B"))
+    mg_sleep_and_assert(0, get_number_of_edges_func(cursor_replica, "B"))
+
+    # Write again after re-registration to verify live replication resumed.
+    execute_and_fetch_all(main_cursor, "USE DATABASE A;")
+    execute_and_fetch_all(main_cursor, "CREATE (:Node{on:'A'});")
+    execute_and_fetch_all(main_cursor, "USE DATABASE B;")
+    execute_and_fetch_all(main_cursor, "CREATE (:Node{on:'B'});")
+
+    mg_sleep_and_assert(9, get_number_of_nodes_func(cursor_replica, "A"))
+    mg_sleep_and_assert(3, get_number_of_edges_func(cursor_replica, "A"))
+    mg_sleep_and_assert(4, get_number_of_nodes_func(cursor_replica, "B"))
     mg_sleep_and_assert(0, get_number_of_edges_func(cursor_replica, "B"))
 
 
@@ -1275,13 +1320,14 @@ def test_drop_multitenancy_replication_restart_replica(connection, replica_name,
     interactive_mg_runner.start(MEMGRAPH_INSTANCES_DESCRIPTION, replica_name)
 
     # 4/
-    databases_on_main = show_databases_func(main_cursor)()
+    expected_databases = [("memgraph", "HOT", "ready"), ("A", "HOT", "ready")]
+    mg_sleep_and_assert_collection(expected_databases, show_databases_func(main_cursor))
 
     replica_cursor = connection(BOLT_PORTS["replica_1"], "replica").cursor()
-    mg_sleep_and_assert(databases_on_main, show_databases_func(replica_cursor))
+    mg_sleep_and_assert_collection(expected_databases, show_databases_func(replica_cursor))
 
     replica_cursor = connection(BOLT_PORTS["replica_2"], "replica").cursor()
-    mg_sleep_and_assert(databases_on_main, show_databases_func(replica_cursor))
+    mg_sleep_and_assert_collection(expected_databases, show_databases_func(replica_cursor))
 
 
 def test_multitenancy_drop_while_replica_using(connection, test_name):
@@ -1429,7 +1475,8 @@ def test_multitenancy_force_drop_while_replica_using(connection, test_name):
 
     # 4/
     replica1_cursor = connection(BOLT_PORTS["replica_1"], "replica").cursor()
-    replica2_cursor = connection(BOLT_PORTS["replica_2"], "replica").cursor()
+    replica2_conn = connection(BOLT_PORTS["replica_2"], "replica")
+    replica2_cursor = replica2_conn.cursor()
 
     execute_and_fetch_all(replica1_cursor, "USE DATABASE A;")
     execute_and_fetch_all(replica1_cursor, "BEGIN")
@@ -1476,12 +1523,13 @@ def test_multitenancy_force_drop_while_replica_using(connection, test_name):
         pass
     execute_and_fetch_all(replica1_cursor, "USE DATABASE memgraph;")
 
-    # replica_2: idle session was closed by the server (a live one would switch databases fine)
-    try:
+    # replica_2: idle session was closed by the server (a live session rejecting USE DATABASE would remain READY)
+    with pytest.raises(mgclient.Error):
         execute_and_fetch_all(replica2_cursor, "USE DATABASE memgraph;")
-        assert False, "Replica2 session should have been closed"
-    except mgclient.Error:
-        pass
+    assert replica2_conn.status in (
+        mgclient.CONN_STATUS_BAD,
+        mgclient.CONN_STATUS_CLOSED,
+    ), f"Replica2 connection should be closed by the server, got status={replica2_conn.status}"
     replica2_cursor = connection(BOLT_PORTS["replica_2"], "replica").cursor()
     execute_and_fetch_all(replica2_cursor, "USE DATABASE memgraph;")
 
@@ -1860,6 +1908,16 @@ def test_rename_database_replication(connection, test_name):
     results = execute_and_fetch_all(replica_cursor, "SHOW DATABASES")
     assert results == [("memgraph", "HOT", "ready"), ("renamed_test_db", "HOT", "ready")]
 
+    execute_and_fetch_all(main_cursor, "USE DATABASE renamed_test_db")
+    results = execute_and_fetch_all(main_cursor, "MATCH (n:Node) RETURN n.name, n.value")
+    assert results == [("replicated_node", 123)]
+
+    def read_replica_renamed_data():
+        execute_and_fetch_all(replica_cursor, "USE DATABASE renamed_test_db")
+        return execute_and_fetch_all(replica_cursor, "MATCH (n:Node) RETURN n.name, n.value")
+
+    mg_sleep_and_assert([("replicated_node", 123)], read_replica_renamed_data)
+
 
 def test_rename_database_concurrent_access(connection, test_name):
     """Test database rename with concurrent access patterns."""
@@ -1979,11 +2037,11 @@ def test_rename_database_multiple_operations(connection, test_name):
 
 def _parse_size_bytes_mt(size_str):
     """Parse a human-readable size string from GetReadableSize(), e.g. '1.50MiB'."""
-    if not size_str:
-        return 0
+    if not isinstance(size_str, str) or not size_str.strip():
+        raise ValueError(f"Expected non-empty size string, got {size_str!r}")
     m = re.match(r"^(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)$", size_str.strip())
     if not m:
-        return 0
+        raise ValueError(f"Malformed size string: {size_str!r}")
     units = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
     return int(float(m.group(1)) * units[m.group(2)])
 
@@ -1992,7 +2050,9 @@ def _get_db_memory_bytes_mt(cursor):
     """Return tenant_memory_tracked from SHOW STORAGE INFO as bytes."""
     info = execute_and_fetch_all(cursor, "SHOW STORAGE INFO ON CURRENT DATABASE")
     info_dict = {row[0]: row[1] for row in info}
-    return _parse_size_bytes_mt(info_dict.get("tenant_memory_tracked", "0B"))
+    if "tenant_memory_tracked" not in info_dict:
+        raise AssertionError(f"SHOW STORAGE INFO missing 'tenant_memory_tracked': {info_dict}")
+    return _parse_size_bytes_mt(info_dict["tenant_memory_tracked"])
 
 
 def test_db_memory_tracking_cross_db_replication_isolation(connection, test_name):
@@ -2076,17 +2136,18 @@ def test_db_memory_tracking_cross_db_replication_isolation(connection, test_name
 
 
 def test_replica_tenant_uses_local_flags(connection, test_name):
-    # Goal: a tenant a REPLICA receives from MAIN is built with the REPLICA's own flags, not the defaults.
-    # --schema-info-enabled is the observable one.
-    # 0/ Start all instances with --schema-info-enabled
+    # Goal: a tenant a REPLICA receives from MAIN is built with the REPLICA's own flags, not the defaults
+    # and not MAIN's flags. --schema-info-enabled is the observable one.
+    # 0/ Start MAIN with --schema-info-enabled=false and replicas with --schema-info-enabled=true
     # 1/ MAIN CREATE DATABASE before registering replicas (SystemRecovery path)
     # 2/ Register replicas, MAIN CREATE DATABASE (CreateDatabase path)
-    # 3/ SHOW SCHEMA INFO works on both tenants on every REPLICA
+    # 3/ SHOW SCHEMA INFO is disabled on MAIN and works on both tenants on every REPLICA
 
     # 0/
     MEMGRAPH_INSTANCES_DESCRIPTION = create_memgraph_instances_with_role_recovery(test_name)
-    for instance in MEMGRAPH_INSTANCES_DESCRIPTION.values():
-        instance["args"].append("--schema-info-enabled=true")
+    MEMGRAPH_INSTANCES_DESCRIPTION["main"]["args"].append("--schema-info-enabled=false")
+    for replica in ("replica_1", "replica_2"):
+        MEMGRAPH_INSTANCES_DESCRIPTION[replica]["args"].append("--schema-info-enabled=true")
     interactive_mg_runner.start_all(MEMGRAPH_INSTANCES_DESCRIPTION, keep_directories=False)
 
     main_cursor = connection(BOLT_PORTS["main"], "main").cursor()
@@ -2099,6 +2160,11 @@ def test_replica_tenant_uses_local_flags(connection, test_name):
     execute_and_fetch_all(main_cursor, "CREATE DATABASE created;")
 
     # 3/
+    for db_name in ("recovered", "created"):
+        execute_and_fetch_all(main_cursor, f"USE DATABASE {db_name};")
+        with pytest.raises(mgclient.DatabaseError, match="SchemaInfo query is disabled"):
+            execute_and_fetch_all(main_cursor, "SHOW SCHEMA INFO;")
+
     def show_schema_info(port, db_name):
         cursor = connection(port, "replica").cursor()
         try:
