@@ -15,8 +15,8 @@ import sys
 
 from common import execute_and_fetch_all, get_logs_path
 import interactive_mg_runner
-import mgclient
 from mg_utils import mg_sleep_and_assert_collection
+import mgclient
 import pytest
 
 interactive_mg_runner.SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
