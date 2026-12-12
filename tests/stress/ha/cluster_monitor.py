@@ -9,7 +9,7 @@ import os
 import random
 import threading
 import time
-from typing import Any
+from typing import Any, Iterable
 
 from ha_common import COORDINATOR_INSTANCES, Protocol, QueryType, execute_and_fetch, get_instance_names
 
@@ -222,19 +222,82 @@ class ClusterMonitor:
             for row in rows:
                 print(",".join(str(row[h]) for h in headers))
 
-    def verify_all_ready(self) -> bool:
-        """Check that all replicas have status 'ready'. Returns True if healthy."""
+    def verify_all_ready(
+        self,
+        expected_replicas: Iterable[str] | None = None,
+        expected_databases: Iterable[str] | None = None,
+    ) -> bool:
+        """Check that all expected replicas and databases report status 'ready'. Returns True if healthy."""
         coord, rows = self._query("SHOW REPLICAS;")
         print(f"[verify_all_ready via {coord}]")
+
+        if expected_replicas is not None:
+            expected_replica_set = set(expected_replicas)
+        else:
+            _, instance_rows = self._query("SHOW INSTANCES;", protocol=Protocol.BOLT)
+            expected_replica_set = {
+                row["name"] for row in instance_rows if row.get("role") == "replica" and row.get("name")
+            }
+            configured_data_instances = [i for i in get_instance_names() if i not in COORDINATOR_INSTANCES]
+            min_expected_replicas = max(len(configured_data_instances) - 1, 0)
+            if len(expected_replica_set) < min_expected_replicas:
+                print(
+                    f"WARN: Expected at least {min_expected_replicas} replica(s) from cluster config, "
+                    f"but SHOW INSTANCES reported {len(expected_replica_set)}: {sorted(expected_replica_set)}"
+                )
+                return False
+
+        if not expected_replica_set:
+            print("WARN: No expected replicas found to verify readiness")
+            return False
+
+        if expected_databases is not None:
+            expected_db_set = set(expected_databases)
+        else:
+            _, db_rows = self._query("SHOW DATABASES;")
+            expected_db_set = {
+                row.get("Name") or row.get("name") or next(iter(row.values()))
+                for row in db_rows
+                if row
+            }
+
+        if not expected_db_set:
+            print("WARN: No expected databases found to verify replica readiness")
+            return False
+
+        if not rows:
+            print(f"WARN: SHOW REPLICAS returned no rows; expected replicas: {sorted(expected_replica_set)}")
+            return False
+
         all_ready = True
+        seen_replicas: set[str] = set()
         for row in rows:
-            name = row.get("name", "unknown")
-            data_info = row.get("data_info") or {}
+            name = row.get("name")
+            if not name:
+                print(f"WARN: Replica row missing 'name': {row}")
+                all_ready = False
+                continue
+            seen_replicas.add(name)
+            data_info = row.get("data_info")
+            if not isinstance(data_info, dict) or not data_info:
+                print(f"WARN: Replica {name} has missing or empty data_info")
+                all_ready = False
+                continue
+            missing_dbs = expected_db_set - set(data_info.keys())
+            if missing_dbs:
+                print(f"WARN: Replica {name} is missing database status for: {sorted(missing_dbs)}")
+                all_ready = False
             for db_name, db_status in data_info.items():
                 status = db_status.get("status", "unknown") if isinstance(db_status, dict) else "unknown"
                 if status != "ready":
                     print(f"WARN: Replica {name}, database {db_name} status is '{status}', expected 'ready'")
                     all_ready = False
+
+        missing_replicas = expected_replica_set - seen_replicas
+        if missing_replicas:
+            print(f"WARN: Missing expected replicas in SHOW REPLICAS: {sorted(missing_replicas)}")
+            all_ready = False
+
         if all_ready:
             print("All replicas are in sync!")
         return all_ready

@@ -3,32 +3,45 @@
 from datetime import date, datetime, time, timedelta
 
 from mage.export_import_util.duration import to_duration_iso_format
-from mage.export_import_util.parameters import Parameter
+
+TEMPORAL_TYPE_KEY = "__memgraph_type__"
+TEMPORAL_VALUE_KEY = "value"
+TEMPORAL_TAG_DURATION = "duration"
+TEMPORAL_TAG_LOCALTIME = "localTime"
+TEMPORAL_TAG_LOCALDATETIME = "localDateTime"
+TEMPORAL_TAG_DATE = "date"
+TEMPORAL_TAG_MAP = "map"
 
 
 def convert_to_isoformat(value: object):
     """
-    Encodes a temporal property as the typed wrapper text the JSON export writes and the JSON import decodes, such as
-    localDateTime(2024-01-02T03:04:05); any other value is returned unchanged.
+    Encodes a temporal property as an explicit typed JSON object (such as
+    {"__memgraph_type__": "localDateTime", "value": "2024-01-02T03:04:05"}) so ordinary strings with temporal
+    spellings remain strings on re-import. Maps that already contain the marker key are wrapped as explicit maps,
+    and lists/dicts are traversed recursively; any other value is returned unchanged.
     """
     if isinstance(value, timedelta):
-        computed_return_value = Parameter.DURATION.value + str(value) + ")"
-        return computed_return_value
+        return {TEMPORAL_TYPE_KEY: TEMPORAL_TAG_DURATION, TEMPORAL_VALUE_KEY: str(value)}
 
-    elif isinstance(value, time):
-        computed_return_value = Parameter.LOCALTIME.value + value.isoformat() + ")"
-        return computed_return_value
+    if isinstance(value, time):
+        return {TEMPORAL_TYPE_KEY: TEMPORAL_TAG_LOCALTIME, TEMPORAL_VALUE_KEY: value.isoformat()}
 
-    elif isinstance(value, datetime):
-        computed_return_value = Parameter.LOCALDATETIME.value + value.isoformat() + ")"
-        return computed_return_value
+    if isinstance(value, datetime):
+        return {TEMPORAL_TYPE_KEY: TEMPORAL_TAG_LOCALDATETIME, TEMPORAL_VALUE_KEY: value.isoformat()}
 
-    elif isinstance(value, date):
-        computed_return_value = Parameter.DATE.value + value.isoformat() + ")"
-        return computed_return_value
+    if isinstance(value, date):
+        return {TEMPORAL_TYPE_KEY: TEMPORAL_TAG_DATE, TEMPORAL_VALUE_KEY: value.isoformat()}
 
-    else:
-        return value
+    if isinstance(value, (list, tuple)):
+        return [convert_to_isoformat(item) for item in value]
+
+    if isinstance(value, dict):
+        encoded_map = {key: convert_to_isoformat(item) for key, item in value.items()}
+        if TEMPORAL_TYPE_KEY in encoded_map:
+            return {TEMPORAL_TYPE_KEY: TEMPORAL_TAG_MAP, TEMPORAL_VALUE_KEY: encoded_map}
+        return encoded_map
+
+    return value
 
 
 def convert_to_isoformat_graphML(value: object):

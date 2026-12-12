@@ -37,19 +37,20 @@ def _connect():
 def _run(conn, query):
     cur = conn.cursor()
     cur.execute(query)
-    try:
-        return cur.fetchall()
-    except mgclient.DatabaseError:
-        return []
+    return cur.fetchall()
 
 
-def _read_appended(log_path, start_offset, *, expect, timeout=3.0):
+def _read_appended(log_path, start_offset, *, expect, timeout=3.0, same_line=False):
     deadline = time.monotonic() + timeout
     while True:
         with open(log_path, "r") as f:
             f.seek(start_offset)
             content = f.read()
-        if all(s in content for s in expect):
+        if same_line:
+            matched = any(all(s in line for s in expect) for line in content.splitlines())
+        else:
+            matched = all(s in content for s in expect)
+        if matched:
             return content
         if time.monotonic() >= deadline:
             return content
@@ -78,9 +79,9 @@ def test_slow_query_logged_when_threshold_zero():
     _run(conn, 'SET SESSION SETTING "log.min_duration_ms" TO "0"')
     _run(conn, "RETURN 'slow_marker_zero'")
 
-    content = _read_appended(log_path, start, expect=["slow_marker_zero", "[slow-query]"])
-    assert "[slow-query]" in content
-    assert "slow_marker_zero" in content
+    content = _read_appended(log_path, start, expect=["slow_marker_zero", "[slow-query]"], same_line=True)
+    relevant = [line for line in content.splitlines() if "[slow-query]" in line and "slow_marker_zero" in line]
+    assert relevant, f"expected a [slow-query] line containing slow_marker_zero; got: {content!r}"
 
 
 def test_slow_query_skipped_when_threshold_disabled():
@@ -192,14 +193,12 @@ def test_failed_query_logged_when_enabled():
 
     conn = _connect()
     _run(conn, 'SET SESSION SETTING "log.failed_queries" TO "true"')
-    try:
+    with pytest.raises(mgclient.DatabaseError):
         _run(conn, "THIS IS NOT VALID CYPHER")
-    except mgclient.DatabaseError:
-        pass
 
-    content = _read_appended(log_path, start, expect=["[failed-query]"])
-    assert "[failed-query]" in content
-    assert "THIS IS NOT VALID CYPHER" in content
+    content = _read_appended(log_path, start, expect=["[failed-query]", "THIS IS NOT VALID CYPHER"], same_line=True)
+    relevant = [line for line in content.splitlines() if "[failed-query]" in line and "THIS IS NOT VALID CYPHER" in line]
+    assert relevant, f"expected a [failed-query] line containing the invalid query; got: {content!r}"
 
 
 def test_failed_query_off_emits_nothing():
@@ -208,10 +207,8 @@ def test_failed_query_off_emits_nothing():
 
     conn = _connect()
     _run(conn, 'SET SESSION SETTING "log.failed_queries" TO "false"')
-    try:
+    with pytest.raises(mgclient.DatabaseError):
         _run(conn, "MATCH (n) RETURN n.unknown_function_xyz()")
-    except mgclient.DatabaseError:
-        pass
 
     content = _read_after_settle(log_path, start)
     relevant = [line for line in content.splitlines() if "unknown_function_xyz" in line]
@@ -226,13 +223,11 @@ def test_failed_query_logged_for_runtime_error():
 
     conn = _connect()
     _run(conn, 'SET SESSION SETTING "log.failed_queries" TO "true"')
-    try:
+    with pytest.raises(mgclient.DatabaseError):
         # Division by zero on the second row: a genuine execution-time (Pull) failure.
         _run(conn, "UNWIND [1, 0] AS denom_marker RETURN 1 / denom_marker")
-    except mgclient.DatabaseError:
-        pass
 
-    content = _read_appended(log_path, start, expect=["[failed-query]", "denom_marker"])
+    content = _read_appended(log_path, start, expect=["[failed-query]", "denom_marker"], same_line=True)
     relevant = [line for line in content.splitlines() if "[failed-query]" in line and "denom_marker" in line]
     assert relevant, f"runtime failure must log a [failed-query] line carrying the query text; got: {content!r}"
 
@@ -251,12 +246,10 @@ def test_failed_query_logged_on_commit_failure():
 
     start = os.path.getsize(log_path)
     _run(conn, 'SET SESSION SETTING "log.failed_queries" TO "true"')
-    try:
+    with pytest.raises(mgclient.DatabaseError):
         _run(conn, "CREATE (:CommitFail {id: 'commit_dup_marker'})")
-    except mgclient.DatabaseError:
-        pass
 
-    content = _read_appended(log_path, start, expect=["[failed-query]"])
+    content = _read_appended(log_path, start, expect=["[failed-query]", "commit_dup_marker"], same_line=True)
     relevant = [line for line in content.splitlines() if "[failed-query]" in line and "commit_dup_marker" in line]
     assert relevant, f'commit-time failure must log the query text, not query=""; got: {content!r}'
 
@@ -269,12 +262,10 @@ def test_failed_query_with_newline_stays_single_line():
     conn = _connect()
     _run(conn, 'SET SESSION SETTING "log.failed_queries" TO "true"')
     multiline = "UNWIND [1, 0] AS denom_multiline_marker\nRETURN 1 / denom_multiline_marker"
-    try:
+    with pytest.raises(mgclient.DatabaseError):
         _run(conn, multiline)
-    except mgclient.DatabaseError:
-        pass
 
-    content = _read_appended(log_path, start, expect=["[failed-query]", "denom_multiline_marker"])
+    content = _read_appended(log_path, start, expect=["[failed-query]", "denom_multiline_marker"], same_line=True)
     relevant = [line for line in content.splitlines() if "[failed-query]" in line and "denom_multiline_marker" in line]
     assert relevant, f"expected one [failed-query] line carrying the query; got: {content!r}"
     line = relevant[0]
@@ -421,12 +412,10 @@ def test_global_failed_query_setting_applies_without_session_override():
 
         start = os.path.getsize(log_path)
         conn = _connect()
-        try:
+        with pytest.raises(mgclient.DatabaseError):
             _run(conn, "THIS IS NOT VALID CYPHER global_failed_marker")
-        except mgclient.DatabaseError:
-            pass
 
-        content = _read_appended(log_path, start, expect=["[failed-query]", "global_failed_marker"])
+        content = _read_appended(log_path, start, expect=["[failed-query]", "global_failed_marker"], same_line=True)
         relevant = [l for l in content.splitlines() if "[failed-query]" in l and "global_failed_marker" in l]
         assert (
             relevant

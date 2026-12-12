@@ -299,6 +299,31 @@ def _data_writer_worker(
 
 
 # ---------------------------------------------------------------------------
+# Tenant cold-state check helper
+# ---------------------------------------------------------------------------
+
+
+def _is_tenant_cold(endpoint: str, username: str, password: str, tenant_name: str) -> bool:
+    """Return True iff `tenant_name` is currently reported as COLD."""
+    drv = make_driver(endpoint, username, password)
+    try:
+        for _attempt in range(MAX_RETRIES):
+            try:
+                with drv.session() as sess:
+                    rows = run_query(sess, f"SHOW STORAGE INFO ON DATABASE {tenant_name}")
+                info = {r["storage info"]: r["value"] for r in rows}
+                return str(info.get("state", "")).upper() == "COLD"
+            except Exception as exc:
+                if is_transient(exc):
+                    time.sleep(RETRY_SLEEP)
+                    continue
+                raise
+        return False
+    finally:
+        drv.close()
+
+
+# ---------------------------------------------------------------------------
 # Main orchestration
 # ---------------------------------------------------------------------------
 
@@ -464,6 +489,24 @@ def main() -> None:
         print(f"\n  verifying {tname}...", flush=True)
         resumed = False
 
+        # Verify the tenant actually reached COLD before resuming it; otherwise
+        # its trigger may never have been unloaded and cannot count as restored.
+        was_cold = False
+        try:
+            was_cold = _is_tenant_cold(endpoint, username, password, tname)
+            if not was_cold:
+                suspend_tenant(endpoint, username, password, tname)
+                was_cold = _is_tenant_cold(endpoint, username, password, tname)
+        except Exception as exc:
+            mismatches.append((tname, -1, -1, f"cold-state check failed: {exc}"))
+            print(f"    FAIL cold-state check: {exc}", flush=True)
+        if not was_cold:
+            print(
+                f"    WARN: {tname} was not observed COLD before resume — "
+                "will not count toward trigger restoration tallies",
+                flush=True,
+            )
+
         # Resume with bounded retry (tolerates transient errors).
         reported = False
         last_exc = None
@@ -502,8 +545,15 @@ def main() -> None:
                     rows = run_query(sess, "SHOW TRIGGERS")
                 trigger_names = [r.get("trigger name", r.get("name", "")) for r in rows]
                 if _TRIGGER_NAME in trigger_names:
-                    triggers_restored += 1
-                    print(f"    trigger-persistence: OK ('{_TRIGGER_NAME}' present)", flush=True)
+                    if was_cold:
+                        triggers_restored += 1
+                        print(f"    trigger-persistence: OK ('{_TRIGGER_NAME}' present after COLD->HOT)", flush=True)
+                    else:
+                        print(
+                            f"    trigger-persistence: '{_TRIGGER_NAME}' present, but tenant was not COLD "
+                            "(not counted as restored)",
+                            flush=True,
+                        )
                 else:
                     mismatches.append(
                         (
@@ -545,8 +595,15 @@ def main() -> None:
                         probe_stamped = rows[0]["stamped"]
 
                 if probe_stamped is not None:
-                    triggers_fired_after_resume += 1
-                    print(f"    trigger-fires-after-resume: OK (stamped={probe_stamped})", flush=True)
+                    if was_cold:
+                        triggers_fired_after_resume += 1
+                        print(f"    trigger-fires-after-resume: OK (stamped={probe_stamped})", flush=True)
+                    else:
+                        print(
+                            f"    trigger-fires-after-resume: stamped={probe_stamped}, but tenant was not COLD "
+                            "(not counted as post-resume firing)",
+                            flush=True,
+                        )
                 else:
                     mismatches.append(
                         (

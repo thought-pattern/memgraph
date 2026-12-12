@@ -99,6 +99,7 @@ def test_value_type_on_path_type(memgraph):
 
 
 def test_value_type_on_graph_type(memgraph):
+    memgraph.execute("CREATE (n)-[r:TYPE]->(m)")
     result = next(memgraph.execute_and_fetch("MATCH p=(n)-[r]->(m) WITH project(p) AS g RETURN valuetype(g) AS type"))[
         TYPE
     ]

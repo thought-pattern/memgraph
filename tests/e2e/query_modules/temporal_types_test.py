@@ -56,6 +56,9 @@ def test_retrieve_zoneddatetime_with_zoneinfo():
     cursor = connect().cursor()
     result = execute_and_fetch_all(cursor, "RETURN temporal.make_zdt_with_zoneinfo(2024, 1, 15, 10, 30, 45, 'Etc/UTC')")
     assert result == [(datetime.datetime(2024, 1, 15, 10, 30, 45, tzinfo=zoneinfo.ZoneInfo("Etc/UTC")),)]
+    dt = result[0][0]
+    zone_name = getattr(dt.tzinfo, "key", getattr(dt.tzinfo, "zone", None))
+    assert zone_name == "Etc/UTC", f"Expected named timezone 'Etc/UTC', got {dt.tzinfo!r}"
 
 
 def test_datetime_without_timezone():

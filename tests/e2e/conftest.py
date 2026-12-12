@@ -55,14 +55,19 @@ def _find_project_root(start_path: Path) -> Path | None:
     return None
 
 
+def is_executable_file(path: Path | str) -> bool:
+    """Return True if path points to an executable regular file (not a directory)."""
+    return bool(path) and os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def _find_build_dir(project_root: Path) -> Path:
     """Find the build directory."""
     # Standard build location
     build_dir = project_root / "build"
-    if (build_dir / "memgraph").exists():
+    if is_executable_file(build_dir / "memgraph"):
         return build_dir
     # Maybe we're already in the build tree
-    if (project_root / "memgraph").exists():
+    if is_executable_file(project_root / "memgraph"):
         return project_root
     return build_dir
 
@@ -76,7 +81,7 @@ def _setup_interactive_mg_runner():
 
     # Check if current MEMGRAPH_BINARY path is valid
     current_binary = getattr(interactive_mg_runner, "MEMGRAPH_BINARY", "")
-    if os.path.exists(current_binary):
+    if is_executable_file(current_binary):
         return  # Current config is valid, don't override
 
     # Find correct paths
@@ -87,7 +92,7 @@ def _setup_interactive_mg_runner():
     build_dir = _find_build_dir(project_root)
     memgraph_binary = build_dir / "memgraph"
 
-    if memgraph_binary.exists():
+    if is_executable_file(memgraph_binary):
         interactive_mg_runner.PROJECT_DIR = str(project_root)
         interactive_mg_runner.BUILD_DIR = str(build_dir)
         interactive_mg_runner.MEMGRAPH_BINARY = str(memgraph_binary)

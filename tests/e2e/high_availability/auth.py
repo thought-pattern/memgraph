@@ -22,6 +22,7 @@ import interactive_mg_runner
 from mg_utils import mg_sleep_and_assert
 import mgclient
 from neo4j import Auth, GraphDatabase
+from neo4j.exceptions import Neo4jError
 import pytest
 
 interactive_mg_runner.SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -124,34 +125,38 @@ def cleanup_after_test():
 
 
 def test_coords_env(test_name):
-    # Env variable is used for all instances
+    # Env variable is used for data instances; preserve any pre-existing values even on failure.
+    saved_env = {var: os.environ.get(var) for var in ("MEMGRAPH_USER", "MEMGRAPH_PASSWORD")}
     os.environ["MEMGRAPH_USER"] = "user1"
     os.environ["MEMGRAPH_PASSWORD"] = "pass1"
-
-    inner_instances_description = get_instances_description_no_setup(test_name=test_name)
-    interactive_mg_runner.start_all(inner_instances_description, keep_directories=False)
-
-    # Test that when you set env variables, that SHOW USERS will show something on data instances
-    main_cursor = connect(host="localhost", port=7687, username="user1", password="pass1").cursor()
-    assert len(execute_and_fetch_all(main_cursor, "show users")) == 1
-
-    # Test that you can connect without auth on coordinators
-    leader_cursor = connect(host="localhost", port=7692).cursor()
     try:
-        execute_and_fetch_all(leader_cursor, "show users")
-        assert False
-    except Exception as e:
-        print(f"Error: {str(e)}")
+        inner_instances_description = get_instances_description_no_setup(test_name=test_name)
+        interactive_mg_runner.start_all(inner_instances_description, keep_directories=False)
 
-    # Test that you cannot connect with auth on coordinators
-    try:
-        connect(host="localhost", port=7692, username="user1", password="pass1").cursor()
-        assert False
-    except Exception as e:
-        print(f"Error: {str(e)}")
+        # Test that when you set env variables, SHOW USERS shows the created user on data instances
+        # and unauthenticated connections to data instances are rejected.
+        main_cursor = connect(host="localhost", port=7687, username="user1", password="pass1").cursor()
+        assert len(execute_and_fetch_all(main_cursor, "show users")) == 1
+        with pytest.raises(mgclient.DatabaseError):
+            connect(host="localhost", port=7687)
 
-    del os.environ["MEMGRAPH_USER"]
-    del os.environ["MEMGRAPH_PASSWORD"]
+        # Test that you can connect without auth on coordinators, and non-coordinator auth queries are rejected.
+        leader_cursor = connect(host="localhost", port=7692).cursor()
+        with pytest.raises(mgclient.DatabaseError, match="Coordinator can run only coordinator queries!"):
+            execute_and_fetch_all(leader_cursor, "show users")
+
+        # Coordinators ignore MEMGRAPH_USER/MEMGRAPH_PASSWORD and accept basic credentials as passthrough
+        # without authenticating a user; non-coordinator auth queries are still rejected.
+        auth_leader_cursor = connect(host="localhost", port=7692, username="user1", password="pass1").cursor()
+        assert show_current_user(auth_leader_cursor) == [None]
+        with pytest.raises(mgclient.DatabaseError, match="Coordinator can run only coordinator queries!"):
+            execute_and_fetch_all(auth_leader_cursor, "show users")
+    finally:
+        for var, value in saved_env.items():
+            if value is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = value
 
 
 def test_routing_connection(test_name):
@@ -187,29 +192,29 @@ def test_routing_connection(test_name):
 
     # Create a new driver and check that you cannot send a routing request anymore
     driver = GraphDatabase.driver("neo4j://localhost:7692")
-    with driver.session() as session:
-        try:
-            session.run("show users")
-            assert False
-        except Exception as e:
-            print(f"Error: {str(e)}")
-    driver.close()
+    try:
+        with driver.session() as session:
+            with pytest.raises(Neo4jError):
+                session.run("show users").consume()
+    finally:
+        driver.close()
 
     # Coordinators don't care about authentication details you specified
     driver = GraphDatabase.driver("neo4j://localhost:7692", auth=("user1", "123"))
-    with driver.session() as session:
-        session.run("show users")
-    driver.close()
+    try:
+        with driver.session() as session:
+            session.run("show users").consume()
+    finally:
+        driver.close()
 
     # Coordinators don't care about authentication details you specified but data instances do
     driver = GraphDatabase.driver("neo4j://localhost:7692", auth=("not_exists", "123"))
-    with driver.session() as session:
-        try:
-            session.run("show users")
-            assert False
-        except Exception as e:
-            print(f"Error: {str(e)}")
-    driver.close()
+    try:
+        with driver.session() as session:
+            with pytest.raises(Neo4jError):
+                session.run("show users").consume()
+    finally:
+        driver.close()
 
 
 def test_multi_database_no_auth(test_name):
@@ -449,6 +454,14 @@ def test_ha_mt_auth_scenario(test_name):
         session.run("USE DATABASE sales")
         result = session.run("MATCH (n:AdminNode) RETURN n.name as name").single()
         assert result["name"] == "admin_sales"
+
+        session.run("USE DATABASE analytics")
+        result = session.run("MATCH (n:AdminNode) RETURN n.name as name").single()
+        assert result["name"] == "admin_analytics"
+
+        session.run("USE DATABASE reports")
+        result = session.run("MATCH (n:AdminNode) RETURN n.name as name").single()
+        assert result["name"] == "admin_reports"
     admin_driver.close()
 
     # Test sales_user can only access sales database
@@ -463,18 +476,12 @@ def test_ha_mt_auth_scenario(test_name):
         session.run("MATCH (n:SalesData) SET n.processed = true")
 
         # Cannot access memgraph database
-        try:
-            session.run("USE DATABASE memgraph")
-            assert False, "sales_user should not access memgraph database"
-        except Exception:
-            pass
+        with pytest.raises(Neo4jError):
+            session.run("USE DATABASE memgraph").consume()
 
         # Cannot access analytics database
-        try:
-            session.run("USE DATABASE analytics")
-            assert False, "sales_user should not access analytics database"
-        except Exception:
-            pass
+        with pytest.raises(Neo4jError):
+            session.run("USE DATABASE analytics").consume()
     sales_driver.close()
 
     # Test analytics_user can only access analytics database
@@ -489,18 +496,12 @@ def test_ha_mt_auth_scenario(test_name):
         session.run("MATCH (n:Metrics) SET n.calculated = true")
 
         # Cannot access sales database
-        try:
-            session.run("USE DATABASE sales")
-            assert False, "analytics_user should not access sales database"
-        except Exception:
-            pass
+        with pytest.raises(Neo4jError):
+            session.run("USE DATABASE sales").consume()
 
         # Cannot access reports database
-        try:
-            session.run("USE DATABASE reports")
-            assert False, "analytics_user should not access reports database"
-        except Exception:
-            pass
+        with pytest.raises(Neo4jError):
+            session.run("USE DATABASE reports").consume()
     analytics_driver.close()
 
     # Test reports_user has read-only access to reports database
@@ -514,25 +515,16 @@ def test_ha_mt_auth_scenario(test_name):
         session.run("MATCH (n) RETURN n")
 
         # Cannot create data (read-only)
-        try:
-            session.run("CREATE (n:Report {name: 'test'})")
-            assert False, "reports_user should not be able to create data"
-        except Exception:
-            pass
+        with pytest.raises(Neo4jError):
+            session.run("CREATE (n:Report {name: 'test'})").consume()
 
         # Cannot modify data (read-only)
-        try:
-            session.run("MATCH (n) SET n.updated = true")
-            assert False, "reports_user should not be able to modify data"
-        except Exception:
-            pass
+        with pytest.raises(Neo4jError):
+            session.run("MATCH (n) SET n.updated = true").consume()
 
         # Cannot access other databases
-        try:
-            session.run("USE DATABASE memgraph")
-            assert False, "reports_user should not access memgraph database"
-        except Exception:
-            pass
+        with pytest.raises(Neo4jError):
+            session.run("USE DATABASE memgraph").consume()
     reports_driver.close()
 
     # Test cross-database data isolation
@@ -548,10 +540,13 @@ def test_ha_mt_auth_scenario(test_name):
         result = session.run("MATCH (n) RETURN count(n) as cnt").single()
         assert result["cnt"] == 2  # AdminNode + Metrics
 
-        # Check reports database has only admin data
+        # Check reports database has only unmodified admin data
         session.run("USE DATABASE reports")
         result = session.run("MATCH (n) RETURN count(n) as cnt").single()
         assert result["cnt"] == 1  # Only AdminNode
+        admin_node = session.run("MATCH (n:AdminNode) RETURN n.name AS name, n.updated AS updated").single()
+        assert admin_node["name"] == "admin_reports"
+        assert admin_node["updated"] is None
     admin_driver.close()
 
 
@@ -854,11 +849,13 @@ def test_privilege_grant_revoke_show_on_leader(test_name):
     assert show_privileges(cursor, "writer") == []
 
     # GRANT/REVOKE/SHOW PRIVILEGES on a non-existent role errors.
-    try:
-        execute_and_fetch_all(cursor, "GRANT COORDINATOR_READ TO missing_role")
-        assert False, "GRANT on a missing role should error"
-    except Exception as e:
-        assert "doesn't exist" in str(e)
+    for query in [
+        "GRANT COORDINATOR_READ TO missing_role",
+        "REVOKE COORDINATOR_READ FROM missing_role",
+        "SHOW PRIVILEGES FOR ROLE missing_role",
+    ]:
+        with pytest.raises(mgclient.DatabaseError, match="doesn't exist"):
+            execute_and_fetch_all(cursor, query)
 
 
 def test_privilege_queries_rejected_for_non_role_targets(test_name):
@@ -955,9 +952,31 @@ def test_roles_survive_full_cluster_restart(test_name):
 PORT_TO_NAME = {7690: "coordinator_1", 7691: "coordinator_2", 7692: "coordinator_3"}
 
 
-def find_follower_ports(leader_port):
-    """Bolt ports of the (up) coordinators that are not the current leader."""
-    return [port for port in COORD_PORTS if port != leader_port]
+def find_follower_ports(leader_port, scheme=None, token=None, timeout=10):
+    """Bolt ports of the up follower coordinators reported by the leader."""
+    deadline = time.time() + timeout
+    while True:
+        try:
+            if scheme is not None:
+                ports = sorted(
+                    int(record["bolt_server"].split(":")[1])
+                    for record in sso_run(leader_port, scheme, token, "SHOW INSTANCES")
+                    if record["role"] == "follower" and record["health"] == "up"
+                )
+            else:
+                cursor = connect(host="localhost", port=leader_port).cursor()
+                ports = sorted(
+                    int(row[1].split(":")[1])
+                    for row in show_instances(cursor)
+                    if row[-1] == "follower" and row[-2] == "up"
+                )
+            if ports:
+                return ports
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            return []
+        time.sleep(0.5)
 
 
 def get_cursor(port):
@@ -1076,8 +1095,11 @@ def test_lagging_follower_catch_up(test_name):
     execute_and_fetch_all(leader_cursor, "GRANT COORDINATOR_READ TO stable")
 
     # Take one follower down.
-    lagging_port = find_follower_ports(leader_port)[0]
+    follower_ports = find_follower_ports(leader_port)
+    assert len(follower_ports) == 2
+    lagging_port, other_follower_port = follower_ports[0], follower_ports[1]
     lagging_name = PORT_TO_NAME[lagging_port]
+    other_follower_name = PORT_TO_NAME[other_follower_port]
     interactive_mg_runner.kill(inner_instances_description, lagging_name)
 
     # Mutate roles/privileges while the follower is down (committed by the leader + the remaining follower).
@@ -1092,17 +1114,36 @@ def test_lagging_follower_catch_up(test_name):
     inner_instances_description[lagging_name]["setup_queries"] = []
     interactive_mg_runner.start(inner_instances_description, lagging_name)
 
-    # Once it rejoins, the rejoined coordinator agrees on the exact role set (its Bolt server may take a moment to come
-    # up, so poll through a fresh connection).
-    def roles_from_rejoined():
+    # Wait until the rejoined coordinator is reported up by the leader, then remove the other follower
+    # and yield leadership so the rejoined coordinator itself becomes leader. Serving SHOW ROLES and
+    # SHOW PRIVILEGES as leader reads its own local Raft state machine instead of forwarding.
+    def lagging_is_up():
+        return lagging_port in find_follower_ports(leader_port, timeout=1)
+
+    mg_sleep_and_assert(True, lagging_is_up)
+
+    inner_instances_description[other_follower_name]["setup_queries"] = []
+    interactive_mg_runner.kill(inner_instances_description, other_follower_name)
+
+    def roles_from_rejoined_as_leader():
+        current_leader = try_find_leader_port()
+        if current_leader == leader_port:
+            try:
+                execute_and_fetch_all(get_cursor(leader_port), "YIELD LEADERSHIP")
+            except Exception:
+                pass
+            return None
+        if current_leader != lagging_port:
+            return None
         try:
             return show_roles(get_cursor(lagging_port))
         except Exception:
             return None
 
-    mg_sleep_and_assert(expected_roles, roles_from_rejoined)
+    mg_sleep_and_assert(expected_roles, roles_from_rejoined_as_leader)
 
-    # Each role's mask survived too.
+    # Each role's mask survived locally on the newly elected leader too.
+    assert try_find_leader_port() == lagging_port
     rejoined_cursor = get_cursor(lagging_port)
     assert show_privileges(rejoined_cursor, "stable") == ["COORDINATOR_READ", "COORDINATOR_WRITE"]
     assert show_privileges(rejoined_cursor, "added_while_down") == ["COORDINATOR_WRITE"]
@@ -1276,8 +1317,14 @@ def sso_connect_error(port, scheme, token):
         with sso_driver(port, scheme, token) as driver:
             driver.verify_connectivity()
         return None
-    except Exception as e:
+    except Neo4jError as e:
         return str(e)
+
+
+def assert_sso_auth_rejected(port, scheme, token):
+    """Assert that an SSO login is explicitly rejected by the server's SSO authentication check."""
+    error = sso_connect_error(port, scheme, token)
+    assert error is not None and "sso authentication failed" in error.lower(), f"Expected SSO auth rejection, got: {error}"
 
 
 def sso_route_denied(port, scheme, token):
@@ -1298,12 +1345,27 @@ def sso_route_denied(port, scheme, token):
     try:
         pool = driver._pool
         # (address, database, imp_user, bookmarks, auth, acquisition_timeout); auth=None reuses the driver's SSO auth.
-        pool.fetch_routing_info(pool.address, None, None, None, None, None)
+        routing_info = pool.fetch_routing_info(pool.address, None, None, None, None, None)
+        if not routing_info:
+            raise AssertionError("Expected routing table records from permitted ROUTE")
         return False
-    except Exception as e:
-        return "routing table" in str(e)
+    except Neo4jError as e:
+        if "routing table" in str(e):
+            return True
+        raise
     finally:
         driver.close()
+
+
+def basic_auth_denied(port):
+    """Whether the coordinator explicitly rejects basic auth because SSO is configured."""
+    try:
+        connect(host="localhost", port=port, username="whoever", password="whatever")
+        return False
+    except mgclient.DatabaseError as e:
+        if "basic authentication is disabled" in str(e).lower():
+            return True
+        raise
 
 
 def create_role_with_privilege(cursor, role, grant=None):
@@ -1340,7 +1402,7 @@ def test_sso_multi_role(test_name):
     assert sso_connects(leader_port, "oidc", "architect,reader")
 
     # One of the roles doesn't exist -> the whole multi-role login is rejected.
-    assert not sso_connects(leader_port, "oidc", "architect,ghost_role")
+    assert_sso_auth_rejected(leader_port, "oidc", "architect,ghost_role")
 
 
 def test_sso_role_provisioning(test_name):
@@ -1349,7 +1411,7 @@ def test_sso_role_provisioning(test_name):
     leader_port = sso_wait_for_ready_leader_port()
 
     # Before CREATE ROLE: the module returns "late_role", which does not exist -> rejected.
-    assert not sso_connects(leader_port, "oidc", "late_role")
+    assert_sso_auth_rejected(leader_port, "oidc", "late_role")
 
     # Provision the role over an SSO admin session (basic/none is denied now that SSO is on): the same login succeeds.
     sso_run(leader_port, "oidc", ADMIN_TOKEN, "CREATE ROLE late_role")
@@ -1397,7 +1459,7 @@ def test_sso_privilege_enforcement(test_name):
 
     # Bare-role session: a role with neither COORDINATOR_READ nor COORDINATOR_WRITE could not run any coordinator query
     # (not even the routing table), so the login itself is rejected rather than admitting a session denied everything.
-    assert not sso_connects(leader_port, "oidc", "bare")
+    assert_sso_auth_rejected(leader_port, "oidc", "bare")
 
 
 def test_sso_privilege_revocation_applies_to_connected_session(test_name):
@@ -1547,13 +1609,6 @@ def test_basic_auth_break_glass_when_license_invalid(test_name):
         execute_and_fetch_all(cursor, f'SET DATABASE SETTING "organization.name" TO "{organization}"')
         execute_and_fetch_all(cursor, f'SET DATABASE SETTING "enterprise.license" TO "{license_key}"')
 
-    def basic_auth_denied(port):
-        try:
-            connect(host="localhost", port=port, username="whoever", password="whatever")
-            return False
-        except Exception:
-            return True
-
     try:
         # Form the cluster with the license installed through settings only. The ADD COORDINATOR bootstrap is a
         # coordinator query and needs the license, so it is run manually after the settings are in place instead of
@@ -1579,7 +1634,7 @@ def test_basic_auth_break_glass_when_license_invalid(test_name):
         sso_run(leader_port, ADMIN_SCHEME, ADMIN_TOKEN, 'SET DATABASE SETTING "enterprise.license" TO ""')
 
         # SSO logins are now rejected on the leader...
-        assert not sso_connects(leader_port, ADMIN_SCHEME, ADMIN_TOKEN)
+        assert_sso_auth_rejected(leader_port, ADMIN_SCHEME, ADMIN_TOKEN)
 
         # ...but basic auth falls back to the passthrough instead of locking the coordinator out entirely, and the
         # break-glass session has full COORDINATOR_WRITE: it can re-install the license over Bolt.
@@ -1605,12 +1660,6 @@ def test_basic_auth_break_glass_when_no_writable_role(test_name):
     # privilege, and only a COORDINATOR_WRITE role can create the first administrator, so denying basic too would be a
     # permanent lockout. Basic/none must stay open as break-glass while no writable role exists and be denied again once
     # one does -- then reopen if the last writable role is later dropped.
-    def basic_auth_denied(port):
-        try:
-            connect(host="localhost", port=port, username="whoever", password="whatever")
-            return False
-        except Exception:
-            return True
 
     # Form the cluster through basic passthrough but create no roles, then enable SSO on top of the role-less cluster.
     description = get_coords_only_description(test_name=test_name)
@@ -1621,7 +1670,7 @@ def test_basic_auth_break_glass_when_no_writable_role(test_name):
     # No COORDINATOR_WRITE role exists, so SSO can admit nobody -- basic/none stays open as break-glass. The leader is
     # discovered over that basic session, since SSO cannot authenticate yet.
     leader_port = wait_for_ready_leader_port()
-    assert not sso_connects(leader_port, ADMIN_SCHEME, ADMIN_TOKEN)
+    assert_sso_auth_rejected(leader_port, ADMIN_SCHEME, ADMIN_TOKEN)
     break_glass_cursor = connect(host="localhost", port=leader_port, username="whoever", password="whatever").cursor()
     assert show_roles(break_glass_cursor) == []
     # A scheme the mappings don't list takes the same passthrough path, so it is admitted as break-glass too.
@@ -1637,7 +1686,7 @@ def test_basic_auth_break_glass_when_no_writable_role(test_name):
 
     # Dropping the last COORDINATOR_WRITE role reopens the break-glass path so an admin is never locked out for good.
     sso_run(leader_port, ADMIN_SCHEME, ADMIN_TOKEN, f"DROP ROLE {ADMIN_TOKEN}")
-    assert not sso_connects(leader_port, ADMIN_SCHEME, ADMIN_TOKEN)
+    assert_sso_auth_rejected(leader_port, ADMIN_SCHEME, ADMIN_TOKEN)
     reopened_cursor = connect(host="localhost", port=leader_port, username="whoever", password="whatever").cursor()
     assert show_roles(reopened_cursor) == []
 
@@ -1658,7 +1707,7 @@ def test_sso_authenticates_through_follower(test_name):
     start_sso_cluster(test_name, lambda cursor: create_role_with_privilege(cursor, "reader", grant="COORDINATOR_READ"))
     leader_port = sso_wait_for_ready_leader_port()
 
-    follower_port = find_follower_ports(leader_port)[0]
+    follower_port = find_follower_ports(leader_port, scheme=ADMIN_SCHEME, token=ADMIN_TOKEN)[0]
     assert sorted(name for (name,) in sso_run(follower_port, "saml", "reader", "SHOW ROLES")) == ["architect", "reader"]
 
 
@@ -1794,15 +1843,29 @@ def test_internal_system_user_on_data_instance_without_users(test_name, tmp_path
     assert connect_error(STANDALONE_DATA_PORT, username=INTERNAL_SYSTEM_USER.upper(), password="wrong") is not None
 
 
-def failed_query_log_users(test_name):
-    """The user= field of every [failed-query] line instance_1 has logged."""
+def _failed_query_log_paths(test_name):
     # The log is a daily file, so its name carries the date: instance_1.log is written as instance_1_<date>.log.
     stem = os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "logs", get_logs_path(file, test_name), "instance_1")
+    return sorted(glob.glob(f"{glob.escape(stem)}*.log"))
+
+
+def failed_query_log_offsets(test_name):
+    """Current byte offsets of instance_1's log files so prior-run records are excluded."""
+    return {path: os.path.getsize(path) for path in _failed_query_log_paths(test_name)}
+
+
+def failed_query_log_users(test_name, offsets=None):
+    """The user= field of every [failed-query] line instance_1 has logged after `offsets`."""
     marker = "[failed-query] user="
+    offsets = offsets or {}
     users = []
-    for path in glob.glob(f"{glob.escape(stem)}*.log"):
-        with open(path) as f:
-            users += [line.split(marker, 1)[1].split(" ", 1)[0] for line in f if marker in line]
+    for path in _failed_query_log_paths(test_name):
+        with open(path, "rb") as f:
+            f.seek(offsets.get(path, 0))
+            for raw_line in f:
+                line = raw_line.decode("utf-8", errors="replace")
+                if marker in line:
+                    users.append(line.split(marker, 1)[1].split(" ", 1)[0])
     return users
 
 
@@ -1813,9 +1876,10 @@ def test_internal_system_user_named_in_failed_query_log(test_name, tmp_path):
     cursor = internal_system_user_cursor(STANDALONE_DATA_PORT)
     # Every RUN reconfigures the session's principal, which has no username; the logged name must survive it.
     execute_and_fetch_all(cursor, 'SET SESSION SETTING "log.failed_queries" TO "true"')
+    baseline_offsets = failed_query_log_offsets(test_name)
     assert query_error(cursor, "THIS IS NOT VALID CYPHER") is not None
 
-    mg_sleep_and_assert([INTERNAL_SYSTEM_USER], lambda: failed_query_log_users(test_name))
+    mg_sleep_and_assert([INTERNAL_SYSTEM_USER], lambda: failed_query_log_users(test_name, baseline_offsets))
 
 
 def test_internal_system_user_on_data_instance_with_users(test_name, tmp_path):
@@ -2058,6 +2122,19 @@ def test_profile_mixed_case_replicates(test_name):
     # The membership is stored folded; lookups fold the spelling, so both resolve once the replica applied it.
     mg_sleep_and_assert([("mixed_one",)], profile_at(7688, "TestUser"))
     assert profile_at(7688, "testuser")() == [("mixed_one",)], "the replica does not resolve the folded spelling"
+
+    # Verify the replica actually enforces the replicated one-session limit across both spellings.
+    first_conn = connect(host="localhost", port=7688, username="TestUser", password="pw")
+    try:
+        assert execute_and_fetch_all(first_conn.cursor(), "RETURN 1") == [(1,)]
+        for spelling in ("TestUser", "testuser"):
+            with pytest.raises(mgclient.DatabaseError) as exc_info:
+                connect(host="localhost", port=7688, username=spelling, password="pw")
+            assert "sessions" in str(exc_info.value).lower(), f"Unexpected refusal for {spelling}: {exc_info.value}"
+    finally:
+        first_conn.close()
+
+    mg_sleep_and_assert(None, lambda: connect_error(7688, username="testuser", password="pw"))
 
 
 if __name__ == "__main__":

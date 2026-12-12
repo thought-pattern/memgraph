@@ -116,7 +116,10 @@ if __name__ == "__main__":
     input_stream = io.FileIO(1000, mode="r")
     output_stream = io.FileIO(1001, mode="w")
     while True:
-        params = json.loads(input_stream.readline().decode("ascii"))
+        line = input_stream.readline()
+        if not line:
+            break
+        params = json.loads(line.decode("ascii"))
         call_id = pop_call_id(params)
         ret = authenticate(**params)
         ret = add_call_id_to_response(ret, call_id)

@@ -73,60 +73,65 @@ class _QuerySuite:
         # consistently slow and with this hack we get a good median
         for rerun_cnt in range(3):
             runner.start()
-            execute("setup")
+            try:
+                execute("setup")
 
-            # warmup phase
-            for _ in range(min(scenario_config.get("iterations", 1),
-                               scenario_config.get("warmup", 2))):
-                execute("itersetup")
-                execute("run")
-                execute("iterteardown")
+                # warmup phase
+                for _ in range(min(scenario_config.get("iterations", 1),
+                                   scenario_config.get("warmup", 2))):
+                    execute("itersetup")
+                    execute("run")
+                    execute("iterteardown")
 
-            # TODO per scenario/run runner configuration
-            num_iterations = scenario_config.get("iterations", 1)
-            for iteration in range(num_iterations):
-                # TODO if we didn't have the itersetup it would be trivial
-                # to move iteration to the bolt_client script, so we would not
-                # have to start and stop the client for each iteration, it would
-                # most likely run faster
-                execute("itersetup")
+                # TODO per scenario/run runner configuration
+                num_iterations = scenario_config.get("iterations", 1)
+                for iteration in range(num_iterations):
+                    # TODO if we didn't have the itersetup it would be trivial
+                    # to move iteration to the bolt_client script, so we would not
+                    # have to start and stop the client for each iteration, it would
+                    # most likely run faster
+                    execute("itersetup")
 
-                if self.args.perf:
-                    file_directory = './perf_results/run_%d/%s/%s/' \
-                                      % (rerun_cnt, group_name, scenario_name)
-                    os.makedirs(file_directory, exist_ok=True)
-                    file_name = '%d.perf.data' % iteration
-                    path = file_directory + file_name
-                    database_pid = str(runner.database.database_bin._proc.pid)
-                    self.perf_proc = subprocess.Popen(
-                        ["perf", "record", "-F", "999", "-g", "-o", path, "-p",
-                        database_pid])
+                    perf_proc = None
+                    if self.args.perf:
+                        file_directory = './perf_results/run_%d/%s/%s/' \
+                                          % (rerun_cnt, group_name, scenario_name)
+                        os.makedirs(file_directory, exist_ok=True)
+                        file_name = '%d.perf.data' % iteration
+                        path = file_directory + file_name
+                        database_pid = str(runner.database.database_bin._proc.pid)
+                        perf_proc = subprocess.Popen(
+                            ["perf", "record", "-F", "999", "-g", "-o", path, "-p",
+                            database_pid])
+                        self.perf_proc = perf_proc
 
-                run_result = execute("run")
+                    try:
+                        run_result = execute("run")
+                    finally:
+                        if perf_proc is not None:
+                            perf_proc.terminate()
+                            perf_proc.wait()
 
-                if self.args.perf:
-                    self.perf_proc.terminate()
-                    self.perf_proc.wait()
+                    measurements["cpu_time"].append(run_result["cpu_time"])
+                    measurements["max_memory"].append(run_result["max_memory"])
 
-                measurements["cpu_time"].append(run_result["cpu_time"])
-                measurements["max_memory"].append(run_result["max_memory"])
+                    assert len(run_result["groups"]) == 1, \
+                            "Multiple groups in run step not yet supported"
 
-                assert len(run_result["groups"]) == 1, \
-                        "Multiple groups in run step not yet supported"
+                    group = run_result["groups"][0]
+                    measurements["wall_time"].append(group["wall_time"])
 
-                group = run_result["groups"][0]
-                measurements["wall_time"].append(group["wall_time"])
+                    for key in ["parsing_time", "plan_execution_time",
+                                "planning_time"]:
+                        for i in range(len(group.get("metadatas", []))):
+                            if not key in group["metadatas"][i]: continue
+                            measurements[key].append(group["metadatas"][i][key])
 
-                for key in ["parsing_time", "plan_execution_time",
-                            "planning_time"]:
-                    for i in range(len(group.get("metadatas", []))):
-                        if not key in group["metadatas"][i]: continue
-                        measurements[key].append(group["metadatas"][i][key])
+                    execute("iterteardown")
 
-                execute("iterteardown")
-
-            execute("teardown")
-            runner.stop()
+                execute("teardown")
+            finally:
+                runner.stop()
 
         self.append_scenario_summary(group_name, scenario_name,
                                      measurements, num_iterations)

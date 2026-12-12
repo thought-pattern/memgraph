@@ -234,15 +234,24 @@ def test_show_routing_table_after_failover(test_name):
 
     interactive_mg_runner.kill(instances_description, "instance_3")
 
-    def promoted_survivor_is_the_only_writer(routing_table):
-        writers = routing_table.get("WRITE", [])
-        return len(writers) == 1 and writers[0] in (INSTANCE_1_BOLT, INSTANCE_2_BOLT)
-
-    routing_table = mg_sleep_and_assert_eval_function(
-        promoted_survivor_is_the_only_writer, partial(show_routing_table, leader_cursor)
+    expected_routing_tables = (
+        {
+            "WRITE": [INSTANCE_1_BOLT],
+            "READ": [INSTANCE_2_BOLT],
+            "ROUTE": ALL_COORD_BOLT,
+        },
+        {
+            "WRITE": [INSTANCE_2_BOLT],
+            "READ": [INSTANCE_1_BOLT],
+            "ROUTE": ALL_COORD_BOLT,
+        },
     )
 
-    assert routing_table["WRITE"][0] not in routing_table.get("READ", [])
+    routing_table = mg_sleep_and_assert_eval_function(
+        lambda table: table in expected_routing_tables, partial(show_routing_table, leader_cursor)
+    )
+
+    assert routing_table["WRITE"][0] not in routing_table["READ"]
     assert routing_table["ROUTE"] == ALL_COORD_BOLT
 
 

@@ -119,8 +119,7 @@ def test_fetch_results_nodes_rels(connection):
 
     assert len(result) == 10
 
-    values = result[0]
-    for result_map in values:
+    for (result_map,) in result:
         assert "n" in result_map and "r" in result_map and "m" in result_map
         assert isinstance(result_map["n"], Node)
         assert isinstance(result_map["r"], Relationship)

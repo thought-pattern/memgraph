@@ -234,6 +234,11 @@ def process_tokens(tokens: tuple, config: dict, scheme: str):
     roles = []
     idp_roles = access_token[roles_field]
     if isinstance(idp_roles, list):
+        if not all(isinstance(idp_role, str) for idp_role in idp_roles):
+            return {
+                "authenticated": False,
+                "errors": f"Invalid roles field named {roles_field}: expected a string or a list of strings",
+            }
         matching_roles = set()
 
         for idp_role in idp_roles:
@@ -250,6 +255,11 @@ def process_tokens(tokens: tuple, config: dict, scheme: str):
         if idp_roles not in config["role_mapping"]:
             return {"authenticated": False, "errors": f"Cannot map role {idp_roles} to Memgraph role"}
         roles = config["role_mapping"][idp_roles]
+    else:
+        return {
+            "authenticated": False,
+            "errors": f"Invalid roles field named {roles_field}: expected a string or a list of strings",
+        }
 
     try:
         token_type, field = config["username"].split(":")

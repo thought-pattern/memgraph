@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from enum import Enum
 import math
 import multiprocessing
+import queue
 import random
 import sys
 import time
@@ -626,7 +627,7 @@ def run_stress_test(
         p = multiprocessing.Process(
             target=parallel_reader_worker, args=(worker_id, host, port, iterations, duration_seconds, result_queue)
         )
-        processes.append((p, "PARALLEL"))
+        processes.append((worker_id, p, "PARALLEL"))
         p.start()
         worker_id += 1
 
@@ -635,7 +636,7 @@ def run_stress_test(
         p = multiprocessing.Process(
             target=serial_reader_worker, args=(worker_id, host, port, iterations, duration_seconds, result_queue)
         )
-        processes.append((p, "SERIAL"))
+        processes.append((worker_id, p, "SERIAL"))
         p.start()
         worker_id += 1
 
@@ -644,7 +645,7 @@ def run_stress_test(
         p = multiprocessing.Process(
             target=verification_reader_worker, args=(worker_id, host, port, iterations, duration_seconds, result_queue)
         )
-        processes.append((p, "VERIFICATION"))
+        processes.append((worker_id, p, "VERIFICATION"))
         p.start()
         worker_id += 1
 
@@ -653,18 +654,46 @@ def run_stress_test(
         p = multiprocessing.Process(
             target=writer_worker, args=(worker_id, host, port, iterations // 5, duration_seconds, result_queue)
         )
-        processes.append((p, "WRITER"))
+        processes.append((worker_id, p, "WRITER"))
         p.start()
         worker_id += 1
 
-    # Wait for all workers to complete
-    for p, worker_type in processes:
-        p.join()
-
-    # Collect results
+    # Drain result_queue while workers are running so large reports cannot fill the
+    # queue pipe and deadlock a worker's feeder thread while the parent waits in join().
     all_stats: List[WorkerStats] = []
-    while not result_queue.empty():
-        all_stats.append(result_queue.get())
+    while True:
+        try:
+            all_stats.append(result_queue.get(timeout=0.1))
+            continue
+        except queue.Empty:
+            pass
+        if not any(p.is_alive() for _, p, _ in processes):
+            break
+
+    # Join all worker processes and verify clean exit codes.
+    worker_errors: List[str] = []
+    for wid, p, worker_type in processes:
+        p.join()
+        if p.exitcode != 0:
+            worker_errors.append(f"[WORKER {wid} ({worker_type})] exited with non-zero status {p.exitcode}")
+
+    # Drain any remaining reports flushed just before worker exit.
+    while True:
+        try:
+            all_stats.append(result_queue.get(timeout=0.1))
+        except queue.Empty:
+            break
+
+    expected_worker_ids = {wid for wid, _, _ in processes}
+    reported_worker_ids = [s.worker_id for s in all_stats]
+    missing_worker_ids = sorted(expected_worker_ids - set(reported_worker_ids))
+    if missing_worker_ids:
+        worker_errors.append(
+            f"Missing worker report(s) for worker_id(s): {missing_worker_ids} "
+            f"(received {len(all_stats)}/{len(processes)})"
+        )
+    if len(reported_worker_ids) != len(set(reported_worker_ids)):
+        worker_errors.append(f"Duplicate worker report(s) received: {reported_worker_ids}")
 
     # Cleanup temporary data
     try:
@@ -684,7 +713,7 @@ def run_stress_test(
     total_failed = sum(s.queries_failed for s in all_stats)
     total_serial_time = sum(s.total_serial_time_ms for s in all_stats)
     total_parallel_time = sum(s.total_parallel_time_ms for s in all_stats)
-    all_errors = []
+    all_errors = list(worker_errors)
 
     for stats in all_stats:
         print(f"\nWorker {stats.worker_id}:")
@@ -717,8 +746,8 @@ def run_stress_test(
 
     print("=" * 70)
 
-    # Success if no failures (verification workers are the key - they check correctness)
-    success = total_failed == 0
+    # Success requires zero query failures, zero worker/exit errors, and complete worker reports
+    success = total_failed == 0 and not all_errors
     if success:
         print("STRESS TEST PASSED!")
     else:

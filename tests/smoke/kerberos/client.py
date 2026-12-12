@@ -26,7 +26,7 @@ import gssapi
 from gssapi.exceptions import GSSError
 from gssapi.raw import acquire_cred_with_password
 from neo4j import GraphDatabase, kerberos_auth
-from neo4j.exceptions import Neo4jError
+from neo4j.exceptions import AuthError, ClientError, DriverError, Neo4jError
 
 
 def service_ticket(client_principal: str, password: str, service_principal: str) -> str:
@@ -75,9 +75,12 @@ def check_bogus_ticket_refused(uri: str) -> None:
     try:
         with GraphDatabase.driver(uri, auth=kerberos_auth(bogus)) as driver:
             driver.verify_connectivity()
-    except Exception as error:  # noqa: BLE001 - any refusal is a pass
-        print(f"Bogus ticket refused, as expected: {type(error).__name__}")
-        return
+    except ClientError as error:
+        code = error.code or ""
+        if isinstance(error, AuthError) or code.endswith((".Security.Unauthenticated", ".Security.Unauthorized")):
+            print(f"Bogus ticket refused, as expected: {type(error).__name__} ({code})")
+            return
+        raise AssertionError(f"unexpected ClientError while refusing bogus Kerberos ticket ({code}): {error}") from error
     raise AssertionError("a bogus Kerberos ticket was accepted")
 
 
@@ -101,6 +104,6 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         sys.exit(main())
-    except (AssertionError, Neo4jError, RuntimeError, GSSError) as error:
+    except (AssertionError, Neo4jError, DriverError, RuntimeError, GSSError) as error:
         print(f"Kerberos authentication FAILED: {error}", file=sys.stderr)
         sys.exit(1)

@@ -32,6 +32,7 @@ from mg_utils import (
     mg_sleep_and_assert_until_role_change,
     wait_for_status_change,
 )
+import mgclient
 import pytest
 
 interactive_mg_runner.SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -322,6 +323,15 @@ def test_add_coordinator_update_config_fwd(test_name):
 
     execute_and_fetch_all(follower_cursor, "UPDATE CONFIG FOR COORDINATOR 3 {'bolt_server': '127.0.0.1:7692'}")
 
+    updated_data = [
+        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "leader"),
+        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
+        ("coordinator_3", "127.0.0.1:7692", "localhost:10113", "localhost:10123", "up", "follower"),
+    ]
+    mg_sleep_and_assert(updated_data, partial(show_instances, leader_cursor))
+    mg_sleep_and_assert(updated_data, partial(show_instances, follower_cursor))
+    mg_sleep_and_assert(updated_data, partial(show_instances, follower2_cursor))
+
 
 def test_remove_coordinator_fwd(test_name):
     inner_instances_description = get_instances_description_no_setup(test_name=test_name)
@@ -360,11 +370,9 @@ def test_remove_coordinator_fwd(test_name):
     mg_sleep_and_assert(leader_data, partial(show_instances, leader_cursor))
 
     # Follower cannot remove the current leader
-    try:
+    with pytest.raises(mgclient.DatabaseError) as e:
         execute_and_fetch_all(follower_cursor, "remove coordinator 1")
-        assert False
-    except:
-        pass
+    assert "Request for removing coordinator 1 failed because the current leader cannot be removed!" in str(e.value)
 
     # Follower can send the request to remove itself
     execute_and_fetch_all(follower_cursor, "remove coordinator 2")

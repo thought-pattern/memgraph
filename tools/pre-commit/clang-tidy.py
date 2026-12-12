@@ -24,9 +24,9 @@ def check_clang_tidy():
 
 
 def run_clang_tidy_on_files(compile_commands_path):
-    process1 = subprocess.Popen("git diff -U0 HEAD".split(), stdout=subprocess.PIPE)
+    process1 = subprocess.Popen(["git", "diff", "-U0", "HEAD"], stdout=subprocess.PIPE)
     process2 = subprocess.Popen(
-        f"{CLANG_TIDY_DIFF} -p1 -j 8 -path {compile_commands_path}".split(),
+        [CLANG_TIDY_DIFF, "-p1", "-j", "8", "-path", compile_commands_path],
         stdin=process1.stdout,
         stdout=subprocess.PIPE,
     )

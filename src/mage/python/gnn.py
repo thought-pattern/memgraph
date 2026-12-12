@@ -140,6 +140,20 @@ def _collect_feature_values(
 # ---- PyG helpers ---------------------------------------------------
 
 
+_PYG_STRUCTURAL_KEYS = {
+    "edge_index",
+    "num_nodes",
+    "x",
+    "node_feature_spec",
+    "edge_attr",
+    "edge_feature_spec",
+    "node_id_mapping",
+    "idx_to_node_id",
+    "labels",
+    "edge_types",
+}
+
+
 def _resolve_named_props(
     pyg_dict: Dict[str, Any],
     property_names: List[str],
@@ -148,10 +162,31 @@ def _resolve_named_props(
     """Pick property values from top-level JSON keys for a given index."""
     props: Dict[str, Any] = {}
     for name in property_names:
+        if name in _PYG_STRUCTURAL_KEYS:
+            continue
         if name in pyg_dict:
             vals = pyg_dict[name]
             if isinstance(vals, list) and idx < len(vals):
                 props[name] = vals[idx]
+    return props
+
+
+def _resolve_pyg_item_props(
+    pyg_dict: Dict[str, Any],
+    feats_matrix: Optional[List[Any]],
+    feature_spec: Optional[List[Dict[str, Any]]],
+    property_names: Optional[List[str]],
+    idx: int,
+) -> Dict[str, Any]:
+    props: Dict[str, Any] = {}
+    if feature_spec and feats_matrix is not None and idx < len(feats_matrix):
+        props = _resolve_feature_fallback(props, feats_matrix[idx], property_names, feature_spec)
+    if property_names:
+        for k, v in _resolve_named_props(pyg_dict, property_names, idx).items():
+            if k not in props:
+                props[k] = v
+    if not feature_spec and feats_matrix is not None and idx < len(feats_matrix):
+        props = _resolve_feature_fallback(props, feats_matrix[idx], property_names, None)
     return props
 
 
@@ -276,12 +311,8 @@ def _pyg_import_data(
         else:
             nd["labels"] = [default_node_label]
 
-        props: Dict[str, Any] = {}
-        if node_property_names:
-            props = _resolve_named_props(pyg_dict, node_property_names, idx)
-        if x is not None and idx < len(x):
-            props = _resolve_feature_fallback(props, x[idx], node_property_names, node_feature_spec)
-        if y is not None and idx < len(y) and y[idx] is not None:
+        props = _resolve_pyg_item_props(pyg_dict, x, node_feature_spec, node_property_names, idx)
+        if y is not None and idx < len(y) and y[idx] is not None and "y" not in props:
             props["y"] = y[idx]
         if idx_to_node_id:
             orig_id = idx_to_node_id.get(str(idx))
@@ -302,11 +333,7 @@ def _pyg_import_data(
             "target_idx": di,
             "type": (edge_types[ei] if edge_types and ei < len(edge_types) else default_edge_type),
         }
-        props = {}
-        if edge_property_names:
-            props = _resolve_named_props(pyg_dict, edge_property_names, ei)
-        if edge_attr is not None and ei < len(edge_attr):
-            props = _resolve_feature_fallback(props, edge_attr[ei], edge_property_names, edge_feature_spec)
+        props = _resolve_pyg_item_props(pyg_dict, edge_attr, edge_feature_spec, edge_property_names, ei)
 
         ed["properties"] = props
         edges_data.append(ed)
@@ -594,11 +621,9 @@ def pyg_import(
             except IndexError:
                 continue
 
-            props: Dict[str, Any] = {}
-            if node_props:
-                props = _resolve_named_props(pyg_dict, node_props, idx)
-            if x is not None and idx < len(x):
-                props = _resolve_feature_fallback(props, x[idx], node_props, node_feature_spec)
+            props = _resolve_pyg_item_props(pyg_dict, x, node_feature_spec, node_props, idx)
+            if not props:
+                continue
             for k, v in props.items():
                 vertex.properties.set(k, v)
 

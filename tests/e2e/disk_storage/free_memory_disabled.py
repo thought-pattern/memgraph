@@ -12,17 +12,18 @@
 import sys
 
 from common import connect, execute_and_fetch_all
+import mgclient
 import pytest
 
 
 def test_free_memory_is_disabled(connect):
     cursor = connect.cursor()
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
-    try:
+    with pytest.raises(
+        mgclient.DatabaseError,
+        match="Free memory query is not supported for the OnDisk storage mode",
+    ):
         execute_and_fetch_all(cursor, "FREE MEMORY")
-        assert False
-    except:
-        assert True
 
 
 if __name__ == "__main__":

@@ -110,6 +110,13 @@ def main():
     if not cmd:
         sys.exit("step.py: empty command")
 
+    try:
+        sample_ms = int(opts["sample_ms"] or 0)
+    except ValueError:
+        sys.exit(f"step.py: invalid --sample-ms value {opts['sample_ms']!r}")
+    if sample_ms < 0:
+        sys.exit(f"step.py: --sample-ms must be non-negative, got {sample_ms}")
+
     started = time.time()
     mono0 = time.monotonic()
     pid = os.fork()
@@ -132,7 +139,6 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: os.kill(pid, signal.SIGTERM))
 
     sampler = None
-    sample_ms = int(opts["sample_ms"] or 0)
     if sample_ms > 0:
         sampler = TreeSampler(pid, sample_ms / 1000.0)
         sampler.start()

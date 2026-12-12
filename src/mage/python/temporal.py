@@ -3,6 +3,7 @@ import datetime
 import mgp
 
 from mage.date.constants import Epoch
+from mage.export_import_util.duration import to_duration_iso_format
 
 
 @mgp.read_proc
@@ -24,11 +25,9 @@ def format(
             '%Z' in format is not supported."
         )
 
-    if format == "ISO" and (
-        isinstance(temporal, datetime.datetime)
-        or isinstance(temporal, datetime.date)
-        or isinstance(temporal, datetime.time)
-    ):
+    if format == "ISO":
+        if isinstance(temporal, datetime.timedelta):
+            return mgp.Record(formatted=to_duration_iso_format(temporal))
         return mgp.Record(formatted=temporal.isoformat())
 
     if isinstance(temporal, datetime.timedelta):

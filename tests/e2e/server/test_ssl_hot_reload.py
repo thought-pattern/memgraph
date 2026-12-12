@@ -183,38 +183,50 @@ def test_ssl_hot_reload_invalid_cert_keeps_old():
 
     original_fingerprint = get_server_cert_fingerprint()
 
-    # Overwrite cert with garbage
-    with open(CERT_FILE, "w") as f:
-        f.write("this is not a valid certificate")
-    with open(KEY_FILE, "w") as f:
-        f.write("this is not a valid key")
-
-    # Reload should fail gracefully
+    restored = False
     try:
-        execute_and_fetch_all(conn.cursor(), "RELOAD BOLT_SERVER TLS;")
-    except Exception:
-        pass  # Expected to fail or return error
+        # Overwrite cert with garbage
+        with open(CERT_FILE, "w") as f:
+            f.write("this is not a valid certificate")
+        with open(KEY_FILE, "w") as f:
+            f.write("this is not a valid key")
 
-    # Old cert should still be served
-    still_same_fingerprint = get_server_cert_fingerprint()
-    assert (
-        still_same_fingerprint == original_fingerprint
-    ), "After failed reload, server should still use the old certificate"
-    verify_conn = connect_ssl()
-    execute_and_fetch_all(verify_conn.cursor(), "RETURN 1 AS n")
-    verify_conn.close()
+        # Reload should fail gracefully
+        try:
+            execute_and_fetch_all(conn.cursor(), "RELOAD BOLT_SERVER TLS;")
+        except Exception:
+            pass  # Expected to fail or return error
 
-    # Now restore with a new valid cert — should recover
-    generate_self_signed_cert(CERT_FILE, KEY_FILE, cn="valid-after-bad")
-    reload_ssl(conn)
+        # Old cert should still be served
+        still_same_fingerprint = get_server_cert_fingerprint()
+        assert (
+            still_same_fingerprint == original_fingerprint
+        ), "After failed reload, server should still use the old certificate"
+        verify_conn = connect_ssl()
+        try:
+            execute_and_fetch_all(verify_conn.cursor(), "RETURN 1 AS n")
+        finally:
+            verify_conn.close()
 
-    recovered_fingerprint = get_server_cert_fingerprint()
-    assert recovered_fingerprint != original_fingerprint, "After recovery reload, server should use the new certificate"
+        # Now restore with a new valid cert — should recover
+        generate_self_signed_cert(CERT_FILE, KEY_FILE, cn="valid-after-bad")
+        restored = True
+        reload_ssl(conn)
 
-    recovery_conn = connect_ssl()
-    execute_and_fetch_all(recovery_conn.cursor(), "RETURN 1 AS n")
-    recovery_conn.close()
-    conn.close()
+        recovered_fingerprint = get_server_cert_fingerprint()
+        assert (
+            recovered_fingerprint != original_fingerprint
+        ), "After recovery reload, server should use the new certificate"
+
+        recovery_conn = connect_ssl()
+        try:
+            execute_and_fetch_all(recovery_conn.cursor(), "RETURN 1 AS n")
+        finally:
+            recovery_conn.close()
+    finally:
+        if not restored:
+            generate_self_signed_cert(CERT_FILE, KEY_FILE, cn="valid-after-bad")
+        conn.close()
 
 
 if __name__ == "__main__":

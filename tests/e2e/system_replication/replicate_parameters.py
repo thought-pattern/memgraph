@@ -184,11 +184,13 @@ def test_set_parameter_replication(connection, test_name, clean_dirs):
     # REGISTER REPLICA and SET PARAMETER both use system tx: 2 REGISTER (ts 1,2) + 1 SET (ts 3)
     mg_sleep_and_assert_collection(_expected_replicas_ts(3), show_replicas_func(cursor))
 
+    main_params = sorted(_show_parameters(cursor))
+    assert [(r[0], r[1], r[2]) for r in main_params] == [("x", '"value"', "global")]
+
     for port in (BOLT_PORTS["replica_1"], BOLT_PORTS["replica_2"]):
         repl_cursor = connection(port, "replica").cursor()
-        rows = _show_parameters(repl_cursor)
-        assert len(rows) == 1
-        assert rows[0][0] == "x"
+        rows = sorted(_show_parameters(repl_cursor))
+        assert rows == main_params, f"Expected parameters {main_params}, got {rows}"
 
 
 def test_set_database_parameter_replication(connection, test_name, clean_dirs):
@@ -202,16 +204,16 @@ def test_set_database_parameter_replication(connection, test_name, clean_dirs):
     # 2 REGISTER + 1 SET GLOBAL + 1 SET PARAMETER (database) → ts 4
     mg_sleep_and_assert_collection(_expected_replicas_ts(4), show_replicas_func(cursor))
 
+    main_params = sorted(_show_parameters(cursor))
+    assert {r[0]: (r[1], r[2]) for r in main_params} == {
+        "x": ('"global_val"', "global"),
+        "y": ('"db_val"', "database"),
+    }
+
     for port in (BOLT_PORTS["replica_1"], BOLT_PORTS["replica_2"]):
         repl_cursor = connection(port, "replica").cursor()
-        rows = _show_parameters(repl_cursor)
-        assert len(rows) == 2, f"Expected 2 parameters, got {rows}"
-        names = {r[0] for r in rows}
-        assert names == {"x", "y"}, f"Expected names {{x, y}}, got {names}"
-        # scope: row[2]; x is global, y is database
-        scopes = {r[0]: r[2] for r in rows}
-        assert scopes["x"] == "global"
-        assert scopes["y"] == "database"
+        rows = sorted(_show_parameters(repl_cursor))
+        assert rows == main_params, f"Expected parameters {main_params}, got {rows}"
 
 
 def test_unset_parameter_replication(connection, test_name, clean_dirs):

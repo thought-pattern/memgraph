@@ -22,8 +22,8 @@ MEMGRAPH_PORT = int(os.environ.get("MAGE_E2E_MEMGRAPH_PORT", "7687"))
 MODEL = os.environ.get("MAGE_E2E_OPENAI_MODEL", "openai/text-embedding-3-small")
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("MAGE_E2E_OPENAI"),
-    reason="MAGE_E2E_OPENAI not set — skipping opt-in OpenAI e2e test",
+    os.environ.get("MAGE_E2E_OPENAI") != "1",
+    reason="MAGE_E2E_OPENAI not set to '1' — skipping opt-in OpenAI e2e test",
 )
 
 
@@ -37,10 +37,12 @@ def _connect():
 def db():
     try:
         conn = _connect()
-        cur = conn.cursor()
-        cur.execute("CALL mg.procedures() YIELD name RETURN name")
-        names = {row[0] for row in cur.fetchall()}
-        conn.close()
+        try:
+            cur = conn.cursor()
+            cur.execute("CALL mg.procedures() YIELD name RETURN name")
+            names = {row[0] for row in cur.fetchall()}
+        finally:
+            conn.close()
         if "embeddings.text" not in names:
             pytest.skip("embeddings module not loaded in Memgraph")
     except Exception as e:
@@ -63,17 +65,20 @@ def db():
     yield
     # cleanup any fixture data the tests created
     c = _connect()
-    c.cursor().execute("MATCH (n:E2ETestOpenAI) DETACH DELETE n")
-    c.close()
+    try:
+        c.cursor().execute("MATCH (n:E2ETestOpenAI) DETACH DELETE n")
+    finally:
+        c.close()
 
 
 def _run(cypher, params=None):
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(cypher, params or {})
-    rows = cur.fetchall()
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        cur.execute(cypher, params or {})
+        return cur.fetchall()
+    finally:
+        conn.close()
 
 
 def test_text_returns_normalized_embeddings(db):

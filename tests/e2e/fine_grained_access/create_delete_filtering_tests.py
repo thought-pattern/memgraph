@@ -200,12 +200,12 @@ def test_create_edge_all_labels_denied_all_edge_types_granted(switch):
     reset_and_prepare(admin_connection.cursor())
     common.create_multi_db(admin_connection.cursor(), switch, reset_and_prepare)
     common.execute_and_fetch_all(admin_connection.cursor(), "GRANT UPDATE ON NODES CONTAINING LABELS * TO user;")
-    common.execute_and_fetch_all(admin_connection.cursor(), "GRANT UPDATE ON EDGES OF TYPE * TO user;")
+    common.execute_and_fetch_all(admin_connection.cursor(), "GRANT CREATE ON EDGES OF TYPE * TO user;")
     user_connection = common.connect(username="user", password="test")
 
     if switch:
         common.switch_db(user_connection.cursor())
-    with pytest.raises(DatabaseError):
+    with pytest.raises(DatabaseError, match="missing CREATE permission on labels"):
         common.execute_and_fetch_all(
             user_connection.cursor(),
             "CREATE (n:label1)-[r:edge_type]->(m:label2) RETURN n,r,m;",
@@ -218,12 +218,15 @@ def test_create_edge_all_labels_granted_all_edge_types_denied(switch):
     reset_and_prepare(admin_connection.cursor())
     common.create_multi_db(admin_connection.cursor(), switch, reset_and_prepare)
     common.execute_and_fetch_all(admin_connection.cursor(), "GRANT READ ON NODES CONTAINING LABELS * TO user;")
+    common.execute_and_fetch_all(
+        admin_connection.cursor(), "GRANT CREATE, CREATE EDGE ON NODES CONTAINING LABELS * TO user;"
+    )
     common.execute_and_fetch_all(admin_connection.cursor(), "GRANT UPDATE ON EDGES OF TYPE * TO user;")
     user_connection = common.connect(username="user", password="test")
 
     if switch:
         common.switch_db(user_connection.cursor())
-    with pytest.raises(DatabaseError):
+    with pytest.raises(DatabaseError, match="missing CREATE permission on edge type"):
         common.execute_and_fetch_all(
             user_connection.cursor(),
             "CREATE (n:label1)-[r:edge_type]->(m:label2) RETURN n,r,m;",
@@ -466,13 +469,29 @@ def test_set_label_when_label_granted(switch):
     common.create_multi_db(admin_connection.cursor(), switch, reset_and_prepare)
     common.execute_and_fetch_all(
         admin_connection.cursor(),
-        "GRANT READ ON NODES CONTAINING LABELS :update_label_2, UPDATE ON NODES CONTAINING LABELS :update_label_2 TO user;",
+        "GRANT READ, UPDATE ON NODES CONTAINING LABELS :test_delete TO user;",
+    )
+    common.execute_and_fetch_all(
+        admin_connection.cursor(),
+        "GRANT CREATE ON NODES CONTAINING LABELS :update_label_2 TO user;",
     )
     user_connection = common.connect(username="user", password="test")
 
     if switch:
         common.switch_db(user_connection.cursor())
-    common.execute_and_fetch_all(user_connection.cursor(), "MATCH (p:test_delete) SET p:update_label_2;")
+    results = common.execute_and_fetch_all(
+        user_connection.cursor(), "MATCH (p:test_delete) SET p:update_label_2 RETURN labels(p);"
+    )
+    assert len(results) == 1
+    assert set(results[0][0]) == {"test_delete", "update_label_2"}
+
+    if switch:
+        common.switch_db(admin_connection.cursor())
+    admin_results = common.execute_and_fetch_all(
+        admin_connection.cursor(), "MATCH (p:test_delete:update_label_2) RETURN labels(p);"
+    )
+    assert len(admin_results) == 1
+    assert set(admin_results[0][0]) == {"test_delete", "update_label_2"}
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -508,7 +527,21 @@ def test_remove_label_when_label_granted(switch):
 
     if switch:
         common.switch_db(user_connection.cursor())
-    common.execute_and_fetch_all(user_connection.cursor(), "MATCH (p:test_delete) REMOVE p:test_delete;")
+    results = common.execute_and_fetch_all(
+        user_connection.cursor(), "MATCH (p:test_delete) REMOVE p:test_delete RETURN labels(p);"
+    )
+    assert len(results) == 1
+    assert results[0][0] == []
+
+    if switch:
+        common.switch_db(admin_connection.cursor())
+    remaining = common.execute_and_fetch_all(admin_connection.cursor(), "MATCH (p:test_delete) RETURN p;")
+    assert len(remaining) == 0
+    node_labels = common.execute_and_fetch_all(
+        admin_connection.cursor(), "MATCH (p {name: 'test1'}) RETURN labels(p);"
+    )
+    assert len(node_labels) == 1
+    assert node_labels[0][0] == []
 
 
 @pytest.mark.parametrize("switch", [False, True])

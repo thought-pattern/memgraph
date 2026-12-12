@@ -97,10 +97,8 @@ def mg_sleep_and_assert_any_function(
     This function will keep calling the functions in functions_to_retrieve_data until one of them returns the expected value.
     """
     result = [f() for f in functions_to_retrieve_data]
-    if any((x == expected_value for x in result)):
-        return result
     start_time = time.time()
-    while result != expected_value:
+    while not any((x == expected_value for x in result)):
         duration = time.time() - start_time
         if duration > max_duration:
             assert (
@@ -109,10 +107,22 @@ def mg_sleep_and_assert_any_function(
 
         time.sleep(time_between_attempt)
         result = [f() for f in functions_to_retrieve_data]
-        if any((x == expected_value for x in result)):
-            return result
 
     return result
+
+
+def _collections_match(expected, actual):
+    if len(expected) != len(actual):
+        return False
+    unmatched = list(actual)
+    for item in expected:
+        for idx, candidate in enumerate(unmatched):
+            if candidate == item:
+                unmatched.pop(idx)
+                break
+        else:
+            return False
+    return True
 
 
 def mg_sleep_and_assert_collection(
@@ -123,7 +133,7 @@ def mg_sleep_and_assert_collection(
     """
     result = function_to_retrieve_data()
     start_time = time.time()
-    while len(result) != len(expected_value) or any((x not in result for x in expected_value)):
+    while not _collections_match(expected_value, result):
         duration = time.time() - start_time
         if duration > max_duration:
             assert (

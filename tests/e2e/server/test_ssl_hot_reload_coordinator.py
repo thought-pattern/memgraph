@@ -66,6 +66,13 @@ def generate_self_signed_cert(cert_path, key_path, cn="test-cert"):
     )
 
 
+def get_cert_file_fingerprint(cert_path):
+    """Return the SHA256 fingerprint of a PEM certificate file."""
+    with open(cert_path, "r") as f:
+        der_cert = ssl.PEM_cert_to_DER_cert(f.read())
+    return hashlib.sha256(der_cert).hexdigest()
+
+
 def get_server_cert_fingerprint(host="127.0.0.1", port=7690):
     """Connect via raw SSL and return the SHA256 fingerprint of the server certificate."""
     ctx = ssl.create_default_context()
@@ -225,12 +232,17 @@ def test_ssl_hot_reload_coordinator():
         generate_self_signed_cert(
             COORD_CERT_FILES[coord_id], COORD_KEY_FILES[coord_id], cn=f"reloaded-coord-{coord_id}"
         )
+        expected_fingerprint = get_cert_file_fingerprint(COORD_CERT_FILES[coord_id])
         reload_ssl(old_conn, port)
 
         new_fingerprint = get_server_cert_fingerprint(port=port)
         assert new_fingerprint != initial_fingerprint, (
             f"Coordinator {coord_id}: new connections should use the new certificate after reload, "
             f"but fingerprint is still {initial_fingerprint}"
+        )
+        assert new_fingerprint == expected_fingerprint, (
+            f"Coordinator {coord_id}: expected certificate fingerprint {expected_fingerprint}, "
+            f"got {new_fingerprint}"
         )
 
         new_conn = connect_ssl(port)
@@ -261,6 +273,7 @@ def test_ssl_concurrent_connections_during_reload_coordinator():
         generate_self_signed_cert(
             COORD_CERT_FILES[coord_id], COORD_KEY_FILES[coord_id], cn=f"concurrent-reload-coord{coord_id}"
         )
+        expected_fingerprint = get_cert_file_fingerprint(COORD_CERT_FILES[coord_id])
         reload_ssl(old_connections[0], port)
 
         for i, conn in enumerate(old_connections):
@@ -270,6 +283,10 @@ def test_ssl_concurrent_connections_during_reload_coordinator():
         assert (
             new_fingerprint != initial_fingerprint
         ), f"Coordinator {coord_id}: new connections should use the new certificate"
+        assert new_fingerprint == expected_fingerprint, (
+            f"Coordinator {coord_id}: expected certificate fingerprint {expected_fingerprint}, "
+            f"got {new_fingerprint}"
+        )
 
         new_conn = connect_ssl(port)
         execute_and_fetch_all(new_conn.cursor(), "show instance")
@@ -321,12 +338,17 @@ def test_ssl_hot_reload_invalid_cert_keeps_old_coordinator():
         generate_self_signed_cert(
             COORD_CERT_FILES[coord_id], COORD_KEY_FILES[coord_id], cn=f"valid-after-bad-{coord_id}"
         )
+        expected_fingerprint = get_cert_file_fingerprint(COORD_CERT_FILES[coord_id])
         reload_ssl(conn, port)
 
         recovered_fingerprint = get_server_cert_fingerprint(port=port)
         assert (
             recovered_fingerprint != original_fingerprint
         ), f"Coordinator {coord_id}: after recovery reload, server should use the new certificate"
+        assert recovered_fingerprint == expected_fingerprint, (
+            f"Coordinator {coord_id}: expected recovery certificate fingerprint {expected_fingerprint}, "
+            f"got {recovered_fingerprint}"
+        )
 
         recovery_conn = connect_ssl(port)
         execute_and_fetch_all(recovery_conn.cursor(), "show instance")

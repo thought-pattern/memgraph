@@ -251,9 +251,8 @@ class Memgraph(ConanFile):
         tc.cache_variables["TSAN"] = "ON" if self.settings.get_safe("compiler.tsan") else "OFF"
         tc.cache_variables["MG_CAN_RUN_TARGET"] = "ON" if can_run(self) else "OFF"
 
-        if self.options.mage_only:
-            tc.cache_variables["MG_BUILD_MEMGRAPH"] = "OFF"
-            tc.cache_variables["MG_BUILD_MAGE"] = "ON"
+        tc.cache_variables["MG_BUILD_MEMGRAPH"] = "OFF" if self.options.mage_only else "ON"
+        tc.cache_variables["MG_BUILD_MAGE"] = "ON" if self.options.mage_only else "OFF"
 
         tc.cache_variables["MG_BUNDLED_TOOLCHAIN"] = "ON" if self.options.bundled_toolchain else "OFF"
 

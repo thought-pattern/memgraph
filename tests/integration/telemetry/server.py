@@ -132,6 +132,9 @@ def drop_resends(storage):
 
 
 def verify_storage(storage, args):
+    assert len(storage) >= 2, (
+        f"Expected at least startup and shutdown events, got {len(storage)} item(s)"
+    )
     rid = storage[0]["run_id"]
     version = storage[0]["version"]
     assert version != ""

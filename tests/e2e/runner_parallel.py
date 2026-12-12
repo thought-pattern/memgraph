@@ -380,10 +380,23 @@ def _build_port_map(workload, worker_slot, port_offset_step):
     return port_map, namespace_start
 
 
+def _has_explicit_bolt_port(args, bolt_ports):
+    if _has_port_flag(args, "--bolt-port", "--bolt_port"):
+        return True
+    for arg in args or []:
+        if isinstance(arg, str) and any(int(m.group(2)) in bolt_ports for m in ENDPOINT_RE.finditer(arg)):
+            return True
+    return False
+
+
 def prepare_workload_for_worker(workload, worker_slot, port_offset_step):
     prepared = copy.deepcopy(workload)
     for config in prepared.get("cluster", {}).values():
         config["args"] = _ensure_default_listener_ports(config.get("args", []))
+    cluster_bolt_ports = {
+        _extract_bolt_port_from_args(config.get("args", []))
+        for config in prepared.get("cluster", {}).values()
+    } or {DEFAULT_BOLT_PORT}
 
     port_map, namespace_start = _build_port_map(prepared, worker_slot, port_offset_step)
     suffix = f"-w{worker_slot}"
@@ -401,9 +414,13 @@ def prepare_workload_for_worker(workload, worker_slot, port_offset_step):
             config["data_directory"] = _append_suffix(config["data_directory"], suffix)
 
     prepared["args"] = _remap_ports_in_args(prepared.get("args", []), port_map)
-    # C++ e2e binaries default to --bolt-port 7687 when the workload passes no port at all.
+    # C++ e2e binaries default to --bolt-port 7687 when the workload passes no Bolt port or Bolt endpoint.
     is_cpp_binary = not prepared["binary"].endswith(".sh")
-    if is_cpp_binary and not _extract_ports_from_args(workload.get("args", [])) and DEFAULT_BOLT_PORT in port_map:
+    if (
+        is_cpp_binary
+        and not _has_explicit_bolt_port(workload.get("args", []), cluster_bolt_ports)
+        and DEFAULT_BOLT_PORT in port_map
+    ):
         prepared["args"] = prepared["args"] + ["--bolt-port", str(port_map[DEFAULT_BOLT_PORT])]
     return prepared, namespace_start, port_map
 
@@ -566,13 +583,19 @@ def run_single_workload(workload, worker_slot, exclusive, args_dict):
             error = str(e)
             log.error("%s FAILED. %s", workload_name, e)
         finally:
+            cleanup_failed = False
             try:
                 cleanup(prepared, keep_directories=args_save_data_dir)
-            except Exception:
+            except Exception as e:
                 traceback.print_exc()
-            if not success and not exclusive:
-                # A test that died mid-way may have left instances in this worker's window; the next workload here
-                # would trip over them.
+                cleanup_failed = True
+                if success:
+                    success = False
+                    error = f"Cleanup failed: {e}"
+                    log.error("%s FAILED during cleanup. %s", workload_name, e)
+            if (not success or cleanup_failed) and not exclusive:
+                # A test that died mid-way or failed cleanup may have left instances in this worker's window;
+                # the next workload here would trip over them.
                 leftovers = find_leftover_processes(window=(port_namespace_start, args_dict["port_offset_step"]))
                 if leftovers:
                     log.warning("Stopping %d instance(s) the failed workload left behind.", len(leftovers))
@@ -689,6 +712,18 @@ def run(args):
             nonlocal exclusive_busy
             if stop_scheduling:
                 return
+            # Exclusive workloads still participate in group serialization so they never overlap with a parallel
+            # workload sharing a query-module directory or on-disk test files.
+            if exclusive_queue and not exclusive_busy:
+                entry = pop_schedulable(exclusive_queue)
+                if entry is not None:
+                    exclusive_busy = True
+                    running_groups.add(entry.group)
+                    futures[pool.submit(run_single_workload, entry.workload, 0, True, args_dict)] = (0, entry)
+            elif not exclusive_queue and not exclusive_busy and not slot0_released[0]:
+                # The exclusive lane is done, its worker joins the parallel lane (window 0 is unused otherwise).
+                slot0_released[0] = True
+                free_parallel_slots.append(0)
             while free_parallel_slots and parallel_queue:
                 entry = pop_schedulable(parallel_queue)
                 if entry is None:
@@ -696,27 +731,16 @@ def run(args):
                 slot = free_parallel_slots.pop(0)
                 running_groups.add(entry.group)
                 futures[pool.submit(run_single_workload, entry.workload, slot, False, args_dict)] = (slot, entry)
-            # Exclusive workloads keep their fixed ports and own data directories, so they don't take part in group
-            # serialization; that only guards parallel workloads sharing files from the same workloads.yaml.
-            if exclusive_queue and not exclusive_busy:
-                entry = exclusive_queue.pop(0)
-                exclusive_busy = True
-                futures[pool.submit(run_single_workload, entry.workload, 0, True, args_dict)] = (0, entry)
-            elif not exclusive_queue and not exclusive_busy and not slot0_released[0]:
-                # The exclusive lane is done, its worker joins the parallel lane (window 0 is unused otherwise).
-                slot0_released[0] = True
-                free_parallel_slots.append(0)
-                schedule()
 
         schedule()
         while futures:
             done, _ = wait(list(futures.keys()), return_when=FIRST_COMPLETED)
             for finished in done:
                 slot, entry = futures.pop(finished)
+                running_groups.discard(entry.group)
                 if slot == 0 and entry.exclusive:
                     exclusive_busy = False
                 else:
-                    running_groups.discard(entry.group)
                     free_parallel_slots.append(slot)
                 try:
                     result = finished.result()

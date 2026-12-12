@@ -9,17 +9,32 @@
 # by the Apache License, Version 2.0, included in the file
 # licenses/APL.txt.
 
+import os
+import shutil
+import tempfile
 import typing
 
 import mgclient
 import pytest
 
 
-@pytest.fixture(scope="module")
-def cursor(**kwargs) -> mgclient.Connection:
+def reset_database(cursor: mgclient.Cursor) -> None:
+    execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n")
+    snapshot_path = execute_and_fetch_all(cursor, "CREATE SNAPSHOT;")[0][0]
+    with tempfile.TemporaryDirectory() as tmpdir:
+        copied_path = os.path.join(tmpdir, "empty.snapshot")
+        shutil.copy2(snapshot_path, copied_path)
+        execute_and_fetch_all(cursor, f'RECOVER SNAPSHOT "{copied_path}" FORCE')
+
+
+@pytest.fixture(scope="function")
+def cursor(**kwargs) -> mgclient.Cursor:
     connection = mgclient.connect(host="localhost", port=7687, **kwargs)
     connection.autocommit = True
-    return connection.cursor()
+    cur = connection.cursor()
+    reset_database(cur)
+    yield cur
+    connection.close()
 
 
 def execute_and_fetch_all(cursor: mgclient.Cursor, query: str, params: dict = dict()) -> typing.List[tuple]:

@@ -44,10 +44,9 @@ def _convert_value_to_json_compatible(value: Any) -> Any:
     elif isinstance(value, time):
         return value.isoformat()
     elif isinstance(value, timedelta):
-        total_seconds = value.total_seconds()
-        hours = int(total_seconds // 3600)
-        minutes = int((total_seconds % 3600) // 60)
-        seconds = int(total_seconds % 60)
+        total_seconds = value.days * 86400 + value.seconds
+        hours, remainder = divmod(total_seconds, 3600)
+        minutes, seconds = divmod(remainder, 60)
         microseconds = value.microseconds
         return f"P0DT{hours}H{minutes}M{seconds}.{microseconds:06d}S"
     elif isinstance(value, (int, float, str, bool)) or value is None:

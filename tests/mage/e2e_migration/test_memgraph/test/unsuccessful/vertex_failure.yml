@@ -7,3 +7,4 @@ query: |
   RETURN row
 
 exception: true
+exception_contains: "Unsupported PyObject conversion"

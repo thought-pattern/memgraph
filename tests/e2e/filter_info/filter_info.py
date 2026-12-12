@@ -77,23 +77,23 @@ def test_range_w_index(memgraph):
 
     actual_result = [row["n.p"] for row in memgraph.execute_and_fetch("MATCH (n:l) WHERE 10 >= n.p > 3 RETURN n.p;")]
 
-    assert actual_result == actual_result
+    assert actual_result == expected_result
 
     actual_result = [row["n.p"] for row in memgraph.execute_and_fetch("MATCH (n:l) WHERE 3 < n.p <= 10 RETURN n.p;")]
 
-    assert actual_result == actual_result
+    assert actual_result == expected_result
 
     actual_result = [
         row["n.p"] for row in memgraph.execute_and_fetch("MATCH (n:l) WHERE 3 < n.p AND n.p <= 10 RETURN n.p;")
     ]
 
-    assert actual_result == actual_result
+    assert actual_result == expected_result
 
     actual_result = [
         row["n.p"] for row in memgraph.execute_and_fetch("MATCH (n:l) WHERE n.p > 3 AND n.p <= 10 RETURN n.p;")
     ]
 
-    assert actual_result == actual_result
+    assert actual_result == expected_result
 
     # Range AND compare
 
@@ -256,23 +256,23 @@ def test_range_wo_index(memgraph):
 
     actual_result = [row["n.p"] for row in memgraph.execute_and_fetch("MATCH (n:l) WHERE 10 >= n.p > 3 RETURN n.p;")]
 
-    assert actual_result == actual_result
+    assert actual_result == expected_result
 
     actual_result = [row["n.p"] for row in memgraph.execute_and_fetch("MATCH (n:l) WHERE 3 < n.p <= 10 RETURN n.p;")]
 
-    assert actual_result == actual_result
+    assert actual_result == expected_result
 
     actual_result = [
         row["n.p"] for row in memgraph.execute_and_fetch("MATCH (n:l) WHERE 3 < n.p AND n.p <= 10 RETURN n.p;")
     ]
 
-    assert actual_result == actual_result
+    assert actual_result == expected_result
 
     actual_result = [
         row["n.p"] for row in memgraph.execute_and_fetch("MATCH (n:l) WHERE n.p > 3 AND n.p <= 10 RETURN n.p;")
     ]
 
-    assert actual_result == actual_result
+    assert actual_result == expected_result
 
     # Range AND compare
 

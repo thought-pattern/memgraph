@@ -29,15 +29,21 @@ DIRECTIONS = {
         "setup": SETUP_FIVE_OUT,
         "write": "MATCH (v:S) WITH v UNWIND range(1, 3) AS i CREATE (v)-[:E]->(:W {i: 100 + i})",
         "count": "MATCH (v:S)-[r]->(w) RETURN count(*) AS c",
-        "bounded": "USING HOPS LIMIT 2 MATCH (v:S)-[r]->(w) RETURN count(*) AS c",
+        "bounded": "USING HOPS LIMIT 2 MATCH (v:S)-[r]->(w) RETURN w.i AS i",
     },
     "in": {
         "setup": "CREATE (v:S) WITH v UNWIND range(1, 5) AS i CREATE (:W {i: i})-[:E]->(v)",
         "write": "MATCH (v:S) WITH v UNWIND range(1, 3) AS i CREATE (:W {i: 100 + i})-[:E]->(v)",
         "count": "MATCH (v:S)<-[r]-(w) RETURN count(*) AS c",
-        "bounded": "USING HOPS LIMIT 2 MATCH (v:S)<-[r]-(w) RETURN count(*) AS c",
+        "bounded": "USING HOPS LIMIT 2 MATCH (v:S)<-[r]-(w) RETURN w.i AS i",
     },
 }
+
+
+def _assert_two_snapshot_visible_edges(rows, message):
+    assert rows is not None and len(rows) == 2, f"{message}: got {rows}"
+    ids = {row["i"] for row in rows}
+    assert len(ids) == 2 and ids.issubset({1, 2, 3, 4, 5}), f"{message}: got {rows}"
 
 
 def _new_driver():
@@ -91,7 +97,7 @@ def test_hops_limit_survives_concurrent_commit(direction):
             assert tx.run(q["count"]).single()["c"] == 5
             _write(driver, q["write"])
             rows, _ = _bounded_read(tx, q["bounded"])
-            assert rows == [{"c": 2}], "hops-limited expansion must return the 2 snapshot-visible edges"
+            _assert_two_snapshot_visible_edges(rows, "hops-limited expansion must return 2 snapshot-visible edges")
             tx.commit()
         assert _probe_alive(driver)
     finally:
@@ -108,8 +114,10 @@ def test_hops_limit_survives_concurrent_commit_typed():
             tx = session_a.begin_transaction()
             assert tx.run(q["count"]).single()["c"] == 5
             _write(driver, q["write"])
-            rows, metadata = _bounded_read(tx, "USING HOPS LIMIT 2 MATCH (v:S)-[:E]->(w) RETURN count(*) AS c")
-            assert rows == [{"c": 2}], "typed hops-limited out-expansion must return the 2 snapshot-visible edges"
+            rows, metadata = _bounded_read(tx, "USING HOPS LIMIT 2 MATCH (v:S)-[:E]->(w) RETURN w.i AS i")
+            _assert_two_snapshot_visible_edges(
+                rows, "typed hops-limited out-expansion must return 2 snapshot-visible edges"
+            )
             assert metadata is not None and metadata["number_of_hops"] == 2
             tx.commit()
         assert _probe_alive(driver)

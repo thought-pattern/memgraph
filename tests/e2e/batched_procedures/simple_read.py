@@ -98,10 +98,11 @@ def test_batching_vertices(connection):
     execute_and_fetch_all(cursor, f"CREATE () CREATE ()")
     assert has_n_result_row(cursor, "MATCH (n) RETURN n", 2)
 
-    with pytest.raises(DatabaseError):
-        result = list(
+    with pytest.raises(DatabaseError, match="InvalidContextError"):
+        list(
             execute_and_fetch_all(
-                cursor, f"CALL batch_py_read.batch_vertices() " "YIELD vertex, init_called RETURN vertex, init_called"
+                cursor,
+                "CALL batch_py_read.batch_vertices() YIELD vertex_id, init_called RETURN vertex_id, init_called",
             )
         )
 

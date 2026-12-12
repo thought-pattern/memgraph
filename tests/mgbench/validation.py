@@ -12,6 +12,7 @@
 # licenses/APL.txt.
 
 import argparse
+import collections
 import copy
 import multiprocessing
 import random
@@ -200,7 +201,7 @@ if __name__ == "__main__":
         if generated_queries:
             vendor_runner.start_db_init("import")
             client.execute(queries=generated_queries, num_workers=benchmark_context_db_2.num_workers_for_import)
-            vendor_runner.stop("import")
+            vendor_runner.stop_db_init("import")
         else:
             workload.prepare(cache.cache_directory("datasets", workload.NAME, workload.get_variant()))
             imported = workload.custom_import(client)
@@ -236,15 +237,11 @@ if __name__ == "__main__":
 
     validation = {}
     for key in results_db_1.keys():
-        if type(results_db_1[key]) is str:
+        if isinstance(results_db_1[key], str) or key not in results_db_2 or isinstance(results_db_2[key], str):
             validation[key] = "Query not executed properly."
         else:
-            db_1_values = set()
-            for index, value in results_db_1[key]:
-                db_1_values.add(value)
-            db_2_values = set()
-            for index, value in results_db_2[key]:
-                db_2_values.add(value)
+            db_1_values = collections.Counter(value for _, value in results_db_1[key])
+            db_2_values = collections.Counter(value for _, value in results_db_2[key])
 
             if db_1_values == db_2_values:
                 validation[key] = "Identical results"

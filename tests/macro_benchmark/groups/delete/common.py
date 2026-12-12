@@ -20,7 +20,7 @@ seed(0)
 def create_vertices(vertex_count):
     for vertex in range(vertex_count):
         print("CREATE (:Label {id: %d})" % vertex)
-        if (vertex != 0 and vertex % BATCH_SIZE == 0) or \
+        if ((vertex + 1) % BATCH_SIZE == 0) or \
                 (vertex + 1 == vertex_count):
             print(";")
 
@@ -34,7 +34,7 @@ def create_edges(edge_count, vertex_count):
             (edge, randint(0, vertex_count - 1),
              edge, randint(0, vertex_count - 1)))
         merges.append("CREATE (a%d)-[:Type]->(b%d)" % (edge, edge))
-        if (edge != 0 and edge % BATCH_SIZE == 0) or \
+        if ((edge + 1) % BATCH_SIZE == 0) or \
                 ((edge + 1) == edge_count):
             print(" ".join(matches + merges))
             print(";")

@@ -135,23 +135,26 @@ class Process:
     def _update_usage(self):
         if self._proc == None: return
         try:
-            f = open("/proc/{}/stat".format(self._proc.pid), "r")
-            data_stat = f.read().split()
-            f.close()
-            f = open("/proc/{}/statm".format(self._proc.pid), "r")
-            data_statm = f.read().split()
-            f.close()
-        except:
+            with open("/proc/{}/stat".format(self._proc.pid), "r") as f:
+                raw_stat = f.read()
+            with open("/proc/{}/statm".format(self._proc.pid), "r") as f:
+                data_statm = f.read().split()
+            comm_end = raw_stat.rfind(")")
+            if comm_end == -1:
+                return
+            data_stat = raw_stat[comm_end + 1:].split()
+            # for a description of these fields see: man proc; man times
+            utime, stime, cutime, cstime = map(
+                    lambda x: int(x) / self._ticks_per_sec, data_stat[11:15])
+            threads = int(data_stat[17])
+            mem_vm, mem_res, mem_shr = map(
+                    lambda x: int(x) * self._page_size // 1024, data_statm[:3])
+        except Exception:
             return
-        # for a description of these fields see: man proc; man times
-        utime, stime, cutime, cstime = map(
-                lambda x: int(x) / self._ticks_per_sec, data_stat[13:17])
         self._set_usage(utime + stime + cutime + cstime, "cpu", only_value=True)
         self._set_usage(utime + cutime, "cpu_user", only_value=True)
         self._set_usage(stime + cstime, "cpu_sys", only_value=True)
-        self._set_usage(int(data_stat[19]), "threads")
-        mem_vm, mem_res, mem_shr = map(
-                lambda x: int(x) * self._page_size // 1024, data_statm[:3])
+        self._set_usage(threads, "threads")
         self._set_usage(mem_res, "memory")
 
     def _watchdog(self):
@@ -175,7 +178,10 @@ _last_process = 0
 def _usage_updater():
     while True:
         for proc in _processes:
-            proc._do_background_tasks()
+            try:
+                proc._do_background_tasks()
+            except Exception:
+                pass
         time.sleep(0.1)
 
 _thread = threading.Thread(target=_usage_updater, daemon=True)

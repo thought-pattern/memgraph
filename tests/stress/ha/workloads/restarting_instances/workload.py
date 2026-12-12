@@ -198,10 +198,11 @@ def create_random_edges(worker_id: int, edges_per_worker: int, max_node_id: int)
 UNWIND $pairs AS p
 MATCH (a) WHERE ID(a) = p.src
 MATCH (b) WHERE ID(b) = p.dst
-CREATE (a)-[:STRESS_EDGE]->(b)"""
+CREATE (a)-[r:STRESS_EDGE]->(b)
+RETURN count(r) AS created"""
 
     t0 = time.time()
-    execute_query(
+    rows = execute_and_fetch(
         COORDINATOR,
         query,
         params={"pairs": pairs},
@@ -210,8 +211,20 @@ CREATE (a)-[:STRESS_EDGE]->(b)"""
         apply_retry_mechanism=True,
     )
     elapsed = time.time() - t0
-    print(f"  [Worker {worker_id}] Created {edges_per_worker} edges in {elapsed:.1f}s")
-    return {"worker_id": worker_id, "elapsed": elapsed}
+    created = rows[0]["created"] if rows else None
+    print(f"  [Worker {worker_id}] Created {created if created is not None else edges_per_worker} edges in {elapsed:.1f}s")
+    return {"worker_id": worker_id, "elapsed": elapsed, "created": created}
+
+
+def distribute_work(total: int, num_workers: int) -> list[tuple[int, int]]:
+    """Split total operations across up to num_workers, distributing any remainder."""
+    base, remainder = divmod(total, num_workers)
+    assignments = []
+    for worker_id in range(num_workers):
+        count = base + (1 if worker_id < remainder else 0)
+        if count > 0:
+            assignments.append((worker_id, count))
+    return assignments
 
 
 PYTHON_QUERIES = [
@@ -243,7 +256,7 @@ def run_python_functions(worker_id: int, calls_per_worker: int, iteration: int) 
         )
     elapsed = time.time() - t0
     print(f"  [Worker {worker_id}] Created {calls_per_worker} nodes + Python calls in {elapsed:.1f}s")
-    return {"worker_id": worker_id, "elapsed": elapsed}
+    return {"worker_id": worker_id, "elapsed": elapsed, "created": calls_per_worker}
 
 
 def wait_for_healthy_cluster(monitor: ClusterMonitor) -> None:
@@ -316,9 +329,10 @@ def main():
         max_node_id = node_count - 1
         print(f"Node count: {node_count:,} (max internal ID ≈ {max_node_id})")
 
-        ops_per_worker = EDGES_PER_ITERATION // NUM_WORKERS
         edge_iterations = 0
         python_iterations = 0
+        expected_edges = 0
+        expected_stress_nodes = 0
 
         for iteration in range(NUM_ITERATIONS):
             print(f"\n--- Iteration {iteration + 1}/{NUM_ITERATIONS} ---")
@@ -326,17 +340,33 @@ def main():
             if random.choice(["edges", "python"]) == "edges":
                 edge_iterations += 1
                 print(f"[MODE: edges] Creating {EDGES_PER_ITERATION} random edges...")
-                tasks = [(worker_id, ops_per_worker, max_node_id) for worker_id in range(NUM_WORKERS)]
+                tasks = [
+                    (worker_id, count, max_node_id)
+                    for worker_id, count in distribute_work(EDGES_PER_ITERATION, NUM_WORKERS)
+                ]
                 t0 = time.time()
-                run_parallel(create_random_edges, tasks, num_workers=NUM_WORKERS)
+                worker_results = run_parallel(create_random_edges, tasks, num_workers=len(tasks))
+                if all(r["created"] is not None for r in worker_results):
+                    expected_edges += sum(r["created"] for r in worker_results)
+                else:
+                    pre_restart = execute_and_fetch(
+                        COORDINATOR,
+                        "MATCH ()-[r:STRESS_EDGE]->() RETURN count(r) as cnt",
+                        protocol=Protocol.BOLT_ROUTING,
+                    )
+                    if pre_restart:
+                        expected_edges = max(expected_edges, pre_restart[0]["cnt"])
                 print(f"  Edge creation complete in {time.time() - t0:.1f}s")
             else:
                 python_iterations += 1
                 print(f"[MODE: python] Creating {NODES_PER_ITERATION} nodes + Python function calls...")
-                nodes_per_worker = NODES_PER_ITERATION // NUM_WORKERS
-                tasks = [(worker_id, nodes_per_worker, iteration) for worker_id in range(NUM_WORKERS)]
+                tasks = [
+                    (worker_id, count, iteration)
+                    for worker_id, count in distribute_work(NODES_PER_ITERATION, NUM_WORKERS)
+                ]
                 t0 = time.time()
-                run_parallel(run_python_functions, tasks, num_workers=NUM_WORKERS)
+                worker_results = run_parallel(run_python_functions, tasks, num_workers=len(tasks))
+                expected_stress_nodes += sum(r["created"] for r in worker_results)
                 print(f"  Python functions complete in {time.time() - t0:.1f}s")
 
             # Restart all instances
@@ -362,12 +392,31 @@ def main():
             protocol=Protocol.BOLT_ROUTING,
         )
         edge_count = result[0]["cnt"] if result else 0
-        print(f"STRESS_EDGE edges created: {edge_count:,} (expected ≈ {EDGES_PER_ITERATION * edge_iterations:,})")
+        print(f"STRESS_EDGE edges persisted: {edge_count:,} (expected: {expected_edges:,})")
+
+        node_result = execute_and_fetch(
+            COORDINATOR,
+            "MATCH (n:StressNode) RETURN count(n) as cnt",
+            protocol=Protocol.BOLT_ROUTING,
+        )
+        stress_node_count = node_result[0]["cnt"] if node_result else 0
+        print(f"StressNode nodes persisted: {stress_node_count:,} (expected: {expected_stress_nodes:,})")
 
         print("\nFinal verification:")
         monitor.show_replicas()
 
-        ok = monitor.verify_all_ready() and monitor.verify_instances_up()
+        counts_ok = (
+            edge_count == expected_edges
+            and stress_node_count == expected_stress_nodes
+            and (edge_iterations == 0 or edge_count > 0)
+        )
+        if not counts_ok:
+            print(
+                f"ERROR: Persisted write count mismatch — edges={edge_count:,} (expected {expected_edges:,}), "
+                f"stress_nodes={stress_node_count:,} (expected {expected_stress_nodes:,})"
+            )
+
+        ok = counts_ok and monitor.verify_all_ready() and monitor.verify_instances_up()
         if not ok:
             sys.exit(1)
         print("Workload completed successfully!")

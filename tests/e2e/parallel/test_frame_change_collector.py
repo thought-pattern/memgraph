@@ -37,17 +37,17 @@ import pytest
 # =============================================================================
 
 
-def normalize_results(results: List[Dict[str, Any]]) -> List[tuple]:
-    """Normalize results for comparison by sorting."""
+def normalize_results(results: List[Dict[str, Any]], order_matters: bool = False) -> List[tuple]:
+    """Normalize results for comparison, preserving row order when requested."""
     normalized = []
     for record in results:
         # Sort by keys and convert to tuple
         items = tuple(sorted(record.items()))
         normalized.append(items)
-    return sorted(normalized)
+    return normalized if order_matters else sorted(normalized)
 
 
-def verify_parallel_matches_serial(memgraph, query: str, params: dict = None):
+def verify_parallel_matches_serial(memgraph, query: str, params: dict = None, order_matters: bool = False):
     """
     Execute query both with and without parallel execution.
     Verify results are identical.
@@ -58,8 +58,8 @@ def verify_parallel_matches_serial(memgraph, query: str, params: dict = None):
     # Parallel execution
     parallel_result = memgraph.fetch_all(pq(query), params)
 
-    serial_normalized = normalize_results(serial_result)
-    parallel_normalized = normalize_results(parallel_result)
+    serial_normalized = normalize_results(serial_result, order_matters=order_matters)
+    parallel_normalized = normalize_results(parallel_result, order_matters=order_matters)
 
     assert (
         parallel_normalized == serial_normalized
@@ -512,7 +512,7 @@ class TestInListParallelCorrectness:
             RETURN d.id AS id
             ORDER BY d.id DESC
         """
-        verify_parallel_matches_serial(self.memgraph, query)
+        verify_parallel_matches_serial(self.memgraph, query, order_matters=True)
 
     def test_parallel_in_list_with_variable_range(self):
         """

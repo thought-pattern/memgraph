@@ -568,10 +568,15 @@ class PokecParallelRuntime(Workload):
                         JOIN friendships f ON p.friend_id = f.user_id
                         WHERE f.friend_id != ALL(p.path)
                         AND p.depth < 2
+                    ),
+                    target_paths AS (
+                        SELECT path, depth
+                        FROM paths
+                        WHERE friend_id = %(to)s
                     )
                     SELECT path
-                    FROM paths
-                    WHERE friend_id = %(to)s
+                    FROM target_paths
+                    WHERE depth = (SELECT MIN(depth) FROM target_paths)
                 """
                 params = {"from": vertex_from, "to": vertex_to}
             case GraphVendors.MEMGRAPH:

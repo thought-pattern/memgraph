@@ -51,7 +51,42 @@ SET n.p0 = node_id,
     n.p7 = 'label_' + toString(node_id % 10),
     n.p8 = 'prop_' + toString(node_id % 100),
     n.p9 = 'val_' + toString(node_id % 1000000)
+RETURN count(n) AS updated
 """
+
+EXPECTED_UPDATED_NODES = NUM_INGESTION_WORKERS * NUM_BATCHES_PER_WORKER * BATCH_SIZE
+
+
+def expected_properties_for_node(node_id: int) -> dict:
+    return {
+        "p0": node_id,
+        "p1": node_id % 1000000,
+        "p2": node_id % 10000,
+        "p3": node_id % 1000,
+        "p4": node_id % 10,
+        "p5": f"node_{node_id}",
+        "p6": f"mod_{node_id % 1000000}",
+        "p7": f"label_{node_id % 10}",
+        "p8": f"prop_{node_id % 100}",
+        "p9": f"val_{node_id % 1000000}",
+    }
+
+
+def expected_index_match_count(prop: str, sample_id: int, total_updated: int = EXPECTED_UPDATED_NODES) -> int:
+    mod_by_prop = {
+        "p1": 1000000,
+        "p2": 10000,
+        "p3": 1000,
+        "p4": 10,
+        "p6": 1000000,
+        "p7": 10,
+        "p8": 100,
+        "p9": 1000000,
+    }
+    if prop in ("p0", "p5"):
+        return 1 if 0 <= sample_id < total_updated else 0
+    mod = mod_by_prop[prop]
+    return len(range(sample_id % mod, total_updated, mod))
 
 
 def setup_nodes() -> None:
@@ -96,7 +131,7 @@ def ingest_worker(worker_id: int) -> dict:
         # Worker w owns nodes where id % NUM_INGESTION_WORKERS == worker_id.
         # Batch b covers the b-th group of BATCH_SIZE consecutive ids in that partition.
         ids = [worker_id + (batch * BATCH_SIZE + i) * NUM_INGESTION_WORKERS for i in range(BATCH_SIZE)]
-        execute_query(
+        rows = execute_and_fetch(
             COORDINATOR,
             _SET_QUERY,
             params={"ids": ids},
@@ -104,6 +139,10 @@ def ingest_worker(worker_id: int) -> dict:
             query_type=QueryType.WRITE,
             apply_retry_mechanism=True,
         )
+        if rows and rows[0]["updated"] != len(ids):
+            raise RuntimeError(
+                f"Worker {worker_id} batch {batch} updated {rows[0]['updated']} nodes, expected {len(ids)}"
+            )
 
     elapsed = time.time() - t0
     print(f"  [Worker {worker_id:>2}] Done — {NUM_BATCHES_PER_WORKER * BATCH_SIZE} nodes updated in {elapsed:.1f}s")
@@ -186,6 +225,69 @@ def verify_indices(run_index: int) -> None:
     print(f"Index check OK — all {len(expected)} expected indices present.")
 
 
+def verify_updated_nodes_and_indexes() -> None:
+    """Verify property updates persisted for all worker partitions and populate every created index."""
+    rows = execute_and_fetch(
+        COORDINATOR,
+        "MATCH (n:L0) WHERE n.p0 >= 0 RETURN count(n) AS cnt",
+        protocol=Protocol.BOLT_ROUTING,
+    )
+    updated_count = rows[0]["cnt"] if rows else 0
+    if updated_count != EXPECTED_UPDATED_NODES:
+        print(f"ERROR: Updated node count mismatch — got {updated_count:,}, expected {EXPECTED_UPDATED_NODES:,}")
+        sys.exit(1)
+
+    sample_ids = []
+    last_slot = NUM_BATCHES_PER_WORKER * BATCH_SIZE - 1
+    for worker_id in range(NUM_INGESTION_WORKERS):
+        sample_ids.append(worker_id)
+        sample_ids.append(worker_id + last_slot * NUM_INGESTION_WORKERS)
+
+    rows = execute_and_fetch(
+        COORDINATOR,
+        "UNWIND $ids AS nid MATCH (n:L0 {id: nid}) RETURN n.id AS id, properties(n) AS props",
+        params={"ids": sample_ids},
+        protocol=Protocol.BOLT_ROUTING,
+    )
+    rows_by_id = {row["id"]: row["props"] for row in rows}
+    for nid in sample_ids:
+        if nid not in rows_by_id:
+            print(f"ERROR: Sample node id={nid} missing during readback")
+            sys.exit(1)
+        expected_props = expected_properties_for_node(nid)
+        actual_props = rows_by_id[nid]
+        for prop, exp_val in expected_props.items():
+            if actual_props.get(prop) != exp_val:
+                print(
+                    f"ERROR: Node id={nid} property {prop} mismatch — "
+                    f"got {actual_props.get(prop)!r}, expected {exp_val!r}"
+                )
+                sys.exit(1)
+
+    for label_idx, label in enumerate(LABELS):
+        for prop_idx, prop in enumerate(PROPERTIES):
+            sample_id = (label_idx * len(PROPERTIES) + prop_idx) % EXPECTED_UPDATED_NODES
+            exp_val = expected_properties_for_node(sample_id)[prop]
+            exp_cnt = expected_index_match_count(prop, sample_id)
+            rows = execute_and_fetch(
+                COORDINATOR,
+                f"MATCH (n:{label} {{{prop}: $val}}) RETURN count(n) AS cnt",
+                params={"val": exp_val},
+                protocol=Protocol.BOLT_ROUTING,
+            )
+            cnt = rows[0]["cnt"] if rows else 0
+            if cnt != exp_cnt:
+                print(
+                    f"ERROR: Index lookup :{label}({prop})={exp_val!r} returned {cnt:,} nodes, expected {exp_cnt:,}"
+                )
+                sys.exit(1)
+
+    print(
+        f"Data and index content check OK — {updated_count:,} updated nodes and "
+        f"{len(LABELS) * len(PROPERTIES)} indexed lookups verified."
+    )
+
+
 def run_workload(monitor: ClusterMonitor) -> None:
     setup_nodes()
 
@@ -215,6 +317,7 @@ def run_workload(monitor: ClusterMonitor) -> None:
         sys.exit(1)
 
     verify_indices(1)
+    verify_updated_nodes_and_indexes()
 
 
 def main():

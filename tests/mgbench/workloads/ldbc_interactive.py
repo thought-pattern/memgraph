@@ -25,27 +25,24 @@ from workloads.importers.importer_ldbc_interactive import *
 
 class LDBC_Interactive(Workload):
     NAME = "ldbc_interactive"
-    VARIANTS = ["sf0.1", "sf1", "sf3", "sf10"]
+    VARIANTS = ["sf0.1", "sf1", "sf3"]
     DEFAULT_VARIANT = "sf1"
 
     URL_FILE = {
         "sf0.1": "https://s3.eu-west-1.amazonaws.com/deps.memgraph.io/dataset/ldbc/benchmark/interactive/ldbc_interactive_sf0.1.cypher.gz",
         "sf1": "https://s3.eu-west-1.amazonaws.com/deps.memgraph.io/dataset/ldbc/benchmark/interactive/ldbc_interactive_sf1.cypher.gz",
         "sf3": "https://s3.eu-west-1.amazonaws.com/deps.memgraph.io/dataset/ldbc/benchmark/interactive/ldbc_interactive_sf3.cypher.gz",
-        "sf10": "https://s3.eu-west-1.amazonaws.com/deps.memgraph.io/dataset/ldbc/benchmark/interactive/ldbc_interactive_sf10.cypher.gz",
     }
     URL_CSV = {
         "sf0.1": "https://repository.surfsara.nl/datasets/cwi/snb/files/social_network-csv_basic/social_network-csv_basic-sf0.1.tar.zst",
         "sf1": "https://repository.surfsara.nl/datasets/cwi/snb/files/social_network-csv_basic/social_network-csv_basic-sf1.tar.zst",
         "sf3": "https://repository.surfsara.nl/datasets/cwi/snb/files/social_network-csv_basic/social_network-csv_basic-sf3.tar.zst",
-        "sf10": "https://repository.surfsara.nl/datasets/cwi/snb/files/social_network-csv_basic/social_network-csv_basic-sf10.tar.zst",
     }
 
     SIZES = {
         "sf0.1": {"vertices": 327588, "edges": 1477965},
         "sf1": {"vertices": 3181724, "edges": 17256038},
         "sf3": {"vertices": 9281922, "edges": 52695735},
-        "sf10": {"vertices": 1, "edges": 1},
     }
 
     URL_INDEX_FILE = {
@@ -61,6 +58,11 @@ class LDBC_Interactive(Workload):
         "sf1": "https://repository.surfsara.nl/datasets/cwi/snb/files/substitution_parameters/substitution_parameters-sf1.tar.zst",
         "sf3": "https://repository.surfsara.nl/datasets/cwi/snb/files/substitution_parameters/substitution_parameters-sf3.tar.zst",
     }
+
+    def _validate_variant_argument(self) -> None:
+        super()._validate_variant_argument()
+        if self._variant not in self.QUERY_PARAMETERS:
+            raise ValueError(f"The variant '{self._variant}' doesn't have defined query parameters!")
 
     def custom_import(self, client) -> bool:
         importer = ImporterLDBCInteractive(
@@ -476,9 +478,9 @@ class LDBC_Interactive(Workload):
                 WITH liker, message, like.creationDate AS likeTime, person
                 ORDER BY likeTime DESC, toInteger(message.id) ASC
                 WITH liker, head(collect({msg: message, likeTime: likeTime})) AS latestLike, person
-                OPTIONAL MATCH (liker)-[:KNOWS]-(person)
+                OPTIONAL MATCH (liker)-[k:KNOWS]-(person)
                 WITH liker, latestLike, person,
-                    CASE WHEN person IS null THEN TRUE ELSE FALSE END AS isNew
+                    CASE WHEN k IS null THEN TRUE ELSE FALSE END AS isNew
             RETURN
                 liker.id AS personId,
                 liker.firstName AS personFirstName,
@@ -486,7 +488,8 @@ class LDBC_Interactive(Workload):
                 latestLike.likeTime AS likeCreationDate,
                 latestLike.msg.id AS commentOrPostId,
                 coalesce(latestLike.msg.content, latestLike.msg.imageFile) AS commentOrPostContent,
-                (latestLike.likeTime - latestLike.msg.creationDate).minute AS minutesLatency
+                (latestLike.likeTime - latestLike.msg.creationDate).minute AS minutesLatency,
+                isNew
             ORDER BY
                 likeCreationDate DESC,
                 toInteger(personId) ASC
@@ -509,7 +512,7 @@ class LDBC_Interactive(Workload):
                 latestLike.likeTime AS likeCreationDate,
                 latestLike.msg.id AS commentOrPostId,
                 coalesce(latestLike.msg.content, latestLike.msg.imageFile) AS commentOrPostContent,
-                duration.between(latestLike.likeTime, latestLike.msg.creationDate).minutes AS minutesLatency,
+                duration.between(latestLike.msg.creationDate, latestLike.likeTime).minutes AS minutesLatency,
                 not((liker)-[:KNOWS]-(person)) AS isNew
             ORDER BY
                 likeCreationDate DESC,

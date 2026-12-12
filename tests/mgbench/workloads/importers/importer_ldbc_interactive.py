@@ -11,6 +11,7 @@
 
 # --- DISCLAIMER: This is NOT an official implementation of an LDBC Benchmark.  ---
 import csv
+import os
 from pathlib import Path
 import subprocess
 
@@ -101,28 +102,34 @@ class ImporterLDBCInteractive(BaseImporter):
             for key, file in input_files.items():
                 output = file.parent / (file.stem + "_neo" + ".csv")
                 if not output.exists():
-                    with file.open("r") as input_f, output.open("a") as output_f:
-                        reader = csv.reader(input_f, delimiter="|")
-                        header = next(reader)
+                    tmp_output = output.with_name(output.name + ".tmp")
+                    try:
+                        with file.open("r") as input_f, tmp_output.open("w") as output_f:
+                            reader = csv.reader(input_f, delimiter="|")
+                            header = next(reader)
 
-                        writer = csv.writer(output_f, delimiter="|")
-                        if key in HEADERS_INTERACTIVE.keys():
-                            updated_header = HEADERS_INTERACTIVE[key].split("|")
-                            writer.writerow(updated_header)
-                        for line in reader:
-                            if "creationDate" in header:
-                                pos = header.index("creationDate")
-                                line[pos] = line[pos][0:-5]
-                            elif "joinDate" in header:
-                                pos = header.index("joinDate")
-                                line[pos] = line[pos][0:-5]
+                            writer = csv.writer(output_f, delimiter="|")
+                            if key in HEADERS_INTERACTIVE.keys():
+                                updated_header = HEADERS_INTERACTIVE[key].split("|")
+                                writer.writerow(updated_header)
+                            for line in reader:
+                                if "creationDate" in header:
+                                    pos = header.index("creationDate")
+                                    line[pos] = line[pos][0:-5]
+                                elif "joinDate" in header:
+                                    pos = header.index("joinDate")
+                                    line[pos] = line[pos][0:-5]
 
-                            if "organisation_0_0.csv" == file.name:
-                                writer.writerow([line[0], line[1].capitalize(), line[2], line[3]])
-                            elif "place_0_0.csv" == file.name:
-                                writer.writerow([line[0], line[1], line[2], line[3].capitalize()])
-                            else:
-                                writer.writerow(line)
+                                if "organisation_0_0.csv" == file.name:
+                                    writer.writerow([line[0], line[1].capitalize(), line[2], line[3]])
+                                elif "place_0_0.csv" == file.name:
+                                    writer.writerow([line[0], line[1], line[2], line[3].capitalize()])
+                                else:
+                                    writer.writerow(line)
+                        os.replace(tmp_output, output)
+                    except BaseException:
+                        tmp_output.unlink(missing_ok=True)
+                        raise
 
                 output_files[key] = output.as_posix()
             vendor_runner.clean_db()

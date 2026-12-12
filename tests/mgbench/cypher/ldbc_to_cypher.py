@@ -52,7 +52,7 @@ if __name__ == "__main__":
 
     args = parser.parse_args()
     output_directory = Path().absolute() / ".cache" / "LDBC_generated"
-    output_directory.mkdir(exist_ok=True)
+    output_directory.mkdir(parents=True, exist_ok=True)
 
     if args.type == "interactive":
         NODES_INTERACTIVE = [
@@ -173,9 +173,10 @@ if __name__ == "__main__":
         if output.exists():
             output.unlink()
 
+        expected_archive = Path(INTERACTIVE_LINK[file_size]).name
         files_present = None
         for file in output_directory.glob("**/*.tar.zst"):
-            if "basic-" + file_size in file.name:
+            if file.name == expected_archive:
                 files_present = file.with_suffix("").with_suffix("")
                 break
 
@@ -390,14 +391,17 @@ if __name__ == "__main__":
         ]
 
         file_size = "sf{}".format(args.size)
+        if file_size not in BI_LINK:
+            parser.error(f"Unsupported BI size '{args.size}'. Supported BI sizes: 1, 3, 10.")
         out_file = "ldbc_bi_{}.cypher".format(file_size)
         output = output_directory / out_file
         if output.exists():
             output.unlink()
 
+        expected_archive = Path(BI_LINK[file_size]).name
         files_present = None
         for file in output_directory.glob("**/*.tar.zst"):
-            if "bi-" + file_size in file.name:
+            if file.name == expected_archive:
                 files_present = file.with_suffix("").with_suffix("")
                 break
 

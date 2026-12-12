@@ -69,12 +69,23 @@ def subgraph_get_in_edges(ctx: mgp.ProcCtx, vertex: mgp.Vertex) -> mgp.Record(ed
 # community_label mirrors the shape a graph-algorithm module would take when
 # rewritten to accept a subgraph: group vertices by a property and yield
 # (node, community_id) records. Used by the derive()-pipeline e2e test.
+def make_hashable_group_key(value):
+    if isinstance(value, list):
+        return ("list", tuple(make_hashable_group_key(item) for item in value))
+    if isinstance(value, dict):
+        return (
+            "dict",
+            tuple(sorted(((k, make_hashable_group_key(v)) for k, v in value.items()), key=lambda kv: str(kv[0]))),
+        )
+    return ("scalar", value)
+
+
 @mgp.read_proc
 def community_label(ctx: mgp.ProcCtx, key: str) -> mgp.Record(node=mgp.Vertex, community_id=int):
     group_to_id: dict = {}
     records = []
     for vertex in ctx.graph.vertices:
-        group = vertex.properties.get(key)
+        group = make_hashable_group_key(vertex.properties.get(key))
         if group not in group_to_id:
             group_to_id[group] = len(group_to_id)
         records.append(mgp.Record(node=vertex, community_id=group_to_id[group]))

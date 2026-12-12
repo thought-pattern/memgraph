@@ -6,6 +6,7 @@ Docker containers are managed by test_e2e_migration.py.
 """
 
 import argparse
+from pathlib import Path
 import subprocess
 import sys
 
@@ -26,16 +27,18 @@ def parse_arguments():
 def main():
     """Main function to run migration tests."""
     args = parse_arguments()
+    script_dir = Path(__file__).resolve().parent
+    test_file = script_dir / "test_migration.py"
 
     # Build pytest command
-    pytest_cmd = ["python3", "-m", "pytest", "test_migration.py", "-v", "--tb=short"]
+    pytest_cmd = ["python3", "-m", "pytest", str(test_file), "-v", "--tb=short"]
 
     # Add filter if provided
     if args.test_filter:
         pytest_cmd.extend(["-k", args.test_filter])
 
     # Run pytest
-    result = subprocess.run(pytest_cmd)
+    result = subprocess.run(pytest_cmd, cwd=script_dir)
     return result.returncode
 
 

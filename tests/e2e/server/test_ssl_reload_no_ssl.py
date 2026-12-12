@@ -12,6 +12,7 @@
 import sys
 
 from common import connect, execute_and_fetch_all
+import mgclient
 import pytest
 
 
@@ -23,7 +24,10 @@ def test_ssl_reload_without_ssl_configured():
     conn = connect()
     cursor = conn.cursor()
 
-    with pytest.raises(Exception):
+    with pytest.raises(
+        mgclient.DatabaseError,
+        match="Unable to reload SSL configuration because key or certificate file aren't set",
+    ):
         execute_and_fetch_all(cursor, "RELOAD BOLT_SERVER TLS;")
 
     # Server should still be functional after the failed reload

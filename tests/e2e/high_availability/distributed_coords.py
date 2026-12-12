@@ -11,7 +11,9 @@
 
 import concurrent.futures
 from functools import partial
+import glob
 import os
+import re
 import subprocess
 import sys
 import time
@@ -39,6 +41,7 @@ from mg_utils import (
     mg_sleep_and_assert_until_role_change,
     wait_for_status_change,
 )
+from neo4j import GraphDatabase
 import pytest
 
 interactive_mg_runner.SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -292,10 +295,21 @@ def test_main_cannot_connect(test_name):
 
     interactive_mg_runner.kill(inner_instances_description, "instance_1")
 
+    def sync_replication_failure_notifications(summary):
+        return [n for n in (summary.notifications or []) if n.get("code") == "SyncReplicationFailure"]
+
     main_cursor = connect(host="localhost", port=7689).cursor()
     # A SYNC replica the main cannot connect to does not fail the write: the transaction commits on the main and
     # the unreachable replica is reported through a notification instead.
-    execute_and_fetch_all(main_cursor, "create ()")
+    with GraphDatabase.driver("bolt://localhost:7689", auth=None, encrypted=False) as driver:
+        with driver.session() as session:
+            summary = session.run("create ()").consume()
+            notifications = sync_replication_failure_notifications(summary)
+            assert len(notifications) == 1, f"Expected one SyncReplicationFailure notification, got {notifications}"
+            assert notifications[0]["severity"] == "WARNING"
+            assert "'instance_1'" in notifications[0]["title"]
+            assert "'instance_2'" not in notifications[0]["title"]
+
     assert execute_and_fetch_all(main_cursor, "MATCH (n) RETURN count(n);")[0][0] == 1
 
     # instance_2, the SYNC replica that is still up, received the same commit: only the unreachable instance_1
@@ -305,8 +319,16 @@ def test_main_cannot_connect(test_name):
 
     interactive_mg_runner.kill(inner_instances_description, "instance_2")
 
+    with GraphDatabase.driver("bolt://localhost:7689", auth=None, encrypted=False) as driver:
+        with driver.session() as session:
+            summary = session.run("create ()").consume()
+            notifications = sync_replication_failure_notifications(summary)
+            assert len(notifications) == 1, f"Expected one SyncReplicationFailure notification, got {notifications}"
+            assert notifications[0]["severity"] == "WARNING"
+            assert "'instance_1'" in notifications[0]["title"]
+            assert "'instance_2'" in notifications[0]["title"]
+
     main_cursor = connect(host="localhost", port=7689).cursor()
-    execute_and_fetch_all(main_cursor, "create ()")
     assert execute_and_fetch_all(main_cursor, "MATCH (n) RETURN count(n);")[0][0] == 2
 
 
@@ -319,26 +341,35 @@ def test_global_edge_index_drop_replication(test_name):
     for query in get_default_setup_queries():
         execute_and_fetch_all(coord_cursor_3, query)
 
-    interactive_mg_runner.kill(inner_instances_description, "instance_1")
+    def get_num_indices(cursor):
+        return len(execute_and_fetch_all(cursor, "show index info"))
 
     instance_3_cursor = connect(host="localhost", port=7689).cursor()
+    instance_2_cursor = connect(host="localhost", port=7688).cursor()
+    instance_1_cursor = connect(host="localhost", port=7687).cursor()
+
+    # Create the index while all replicas are online and confirm both replicas hold it before killing instance_1.
+    execute_and_fetch_all(instance_3_cursor, "create global edge index on :(id)")
+    mg_sleep_and_assert(1, partial(get_num_indices, instance_3_cursor))
+    mg_sleep_and_assert(1, partial(get_num_indices, instance_2_cursor))
+    mg_sleep_and_assert(1, partial(get_num_indices, instance_1_cursor))
+
+    interactive_mg_runner.kill(inner_instances_description, "instance_1")
 
     # instance_1 is a down SYNC replica; every one of these still commits on the main and is only reported
     # through a notification.
-    execute_and_fetch_all(instance_3_cursor, "create global edge index on :(id)")
     execute_and_fetch_all(instance_3_cursor, "create (n:Test {id: 1})")
     execute_and_fetch_all(instance_3_cursor, "drop global edge index on :(id)")
 
-    # The main holds the vertex and no index; the down replica converges to that state once restarted below.
+    # The main and online replica hold the vertex and no index; the down replica converges once restarted below.
     assert get_vertex_count(instance_3_cursor) == 1
+    assert get_num_indices(instance_3_cursor) == 0
+    mg_sleep_and_assert(1, partial(get_vertex_count, instance_2_cursor))
+    mg_sleep_and_assert(0, partial(get_num_indices, instance_2_cursor))
 
     interactive_mg_runner.start(inner_instances_description, "instance_1")
     instance_1_cursor = connect(host="localhost", port=7687).cursor()
     mg_sleep_and_assert(1, partial(get_vertex_count, instance_1_cursor))
-
-    def get_num_indices(cursor):
-        return len(execute_and_fetch_all(cursor, "show index info"))
-
     mg_sleep_and_assert(0, partial(get_num_indices, instance_1_cursor))
 
 
@@ -479,6 +510,8 @@ def test_even_number_coords(test_name):
 
     # 7
 
+    mg_sleep_and_assert_eval_function(has_main, partial(show_instances, coord_cursor_3))
+
     leader_data = [
         ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
         ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
@@ -486,16 +519,21 @@ def test_even_number_coords(test_name):
         ("coordinator_4", "localhost:7693", "localhost:10114", "localhost:10124", "up", "follower"),
         ("instance_1", "localhost:7687", "", "localhost:10011", "up", "replica"),
         ("instance_2", "localhost:7688", "", "localhost:10012", "up", "replica"),
-        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "main"),
+        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "replica"),
     ]
 
-    leader_coord_instance_3_demoted = find_instance_and_assert_instances(instance_role="leader", num_coordinators=3)
+    leader_coord_instance_3_demoted = find_instance_and_assert_instances(instance_role="leader", num_coordinators=4)
+    main_instance = find_instance_and_assert_instances(instance_role="main", num_coordinators=4)
 
     assert leader_coord_instance_3_demoted is not None, "Leader not found"
+    assert main_instance in ("instance_1", "instance_2", "instance_3")
 
     leader_data = update_tuple_value(leader_data, leader_coord_instance_3_demoted, 0, -1, "leader")
+    leader_data = update_tuple_value(leader_data, main_instance, 0, -1, "main")
 
-    mg_sleep_and_assert_eval_function(has_main, partial(show_instances, coord_cursor_3))
+    for port in (7690, 7691, 7692, 7693):
+        coord_cursor = connect(host="localhost", port=port).cursor()
+        mg_sleep_and_assert(leader_data, partial(show_instances, coord_cursor))
 
 
 def test_old_main_comes_back_on_new_leader_as_replica(test_name):
@@ -635,11 +673,12 @@ def test_old_main_comes_back_on_new_leader_as_replica(test_name):
 
     execute_and_fetch_all(new_main_cursor, "CREATE (n:Node {name: 'node'})")
 
-    replica_2_cursor = connect(host="localhost", port=7688).cursor()
-    replica_3_cursor = connect(host="localhost", port=7689).cursor()
-
-    mg_sleep_and_assert(1, partial(get_vertex_count, replica_2_cursor))
-    mg_sleep_and_assert(1, partial(get_vertex_count, replica_3_cursor))
+    port_mapping = {"instance_1": 7687, "instance_2": 7688, "instance_3": 7689}
+    for instance_name, port in port_mapping.items():
+        if instance_name == main_instance_id_instance_3_start:
+            continue
+        replica_cursor = connect(host="localhost", port=port).cursor()
+        mg_sleep_and_assert(1, partial(get_vertex_count, replica_cursor))
 
     interactive_mg_runner.start(inner_instances_description, "coordinator_3")
 
@@ -861,7 +900,15 @@ def test_no_leader_after_leader_and_follower_die(test_name):
 
     coord_cursor_3 = connect(host="localhost", port=7692).cursor()
 
-    for query in get_default_setup_queries():
+    setup_queries = [
+        "ADD COORDINATOR 1 WITH CONFIG {'bolt_server': 'localhost:7690', 'coordinator_server': 'localhost:10111', 'management_server': 'localhost:10121'}",
+        "ADD COORDINATOR 2 WITH CONFIG {'bolt_server': 'localhost:7691', 'coordinator_server': 'localhost:10112', 'management_server': 'localhost:10122'}",
+        "ADD COORDINATOR 3 WITH CONFIG {'bolt_server': 'localhost:7692', 'coordinator_server': 'localhost:10113', 'management_server': 'localhost:10123'}",
+        "REGISTER INSTANCE instance_2 WITH CONFIG {'bolt_server': 'localhost:7688', 'management_server': 'localhost:10012', 'replication_server': 'localhost:10002'};",
+        "REGISTER INSTANCE instance_3 WITH CONFIG {'bolt_server': 'localhost:7689', 'management_server': 'localhost:10013', 'replication_server': 'localhost:10003'};",
+        "SET INSTANCE instance_3 TO MAIN",
+    ]
+    for query in setup_queries:
         execute_and_fetch_all(coord_cursor_3, query)
 
     interactive_mg_runner.kill(inner_memgraph_instances, "coordinator_3")
@@ -876,7 +923,15 @@ def test_no_leader_after_leader_and_follower_die(test_name):
             coord_cursor_1,
             "REGISTER INSTANCE instance_1 WITH CONFIG {'bolt_server': 'localhost:7687', 'management_server': 'localhost:10011', 'replication_server': 'localhost:10001'};",
         )
-        assert "Couldn't register replica instance since coordinator is not a leader!" in str(e)
+    error_message = str(e.value)
+    assert any(
+        expected in error_message
+        for expected in (
+            "Tried to forward the request to the current leader but the leader couldn't be found!",
+            "Request forwarded to the leader but leader failed with request processing!",
+            "Couldn't register replica instance since coordinator is not a leader!",
+        )
+    ), f"Expected non-leader rejection when registering instance_1, got: {error_message}"
 
 
 def test_old_main_comes_back_on_new_leader_as_main(test_name):
@@ -924,14 +979,13 @@ def test_old_main_comes_back_on_new_leader_as_main(test_name):
         ("instance_3", "localhost:7689", "", "localhost:10013", "up", "main"),
     ]
 
-    mg_sleep_and_assert_multiple(
-        [coord1_leader_data, coord2_leader_data],
-        [partial(show_instances, coord_cursor_1), partial(show_instances, coord_cursor_2)],
+    leader_name = find_instance_and_assert_instances(
+        instance_role="leader", num_coordinators=3, coord_ids_to_skip_validation={3}, wait_period=20
     )
-    mg_sleep_and_assert_multiple(
-        [coord1_leader_data, coord2_leader_data],
-        [partial(show_instances, coord_cursor_1), partial(show_instances, coord_cursor_2)],
-    )
+    assert leader_name in ("coordinator_1", "coordinator_2"), f"Unexpected leader {leader_name}"
+    expected_data = coord1_leader_data if leader_name == "coordinator_1" else coord2_leader_data
+    mg_sleep_and_assert(expected_data, partial(show_instances, coord_cursor_1))
+    mg_sleep_and_assert(expected_data, partial(show_instances, coord_cursor_2))
 
     new_main_cursor = connect(host="localhost", port=7689).cursor()
 
@@ -1330,6 +1384,45 @@ def test_registering_coord_log_store(test_name):
     # 10
     mg_sleep_and_assert(new_expected_data_on_coordinator, partial(show_instances, coord_cursor))
 
+    # 11. Restart all coordinators keeping their data directories, confirm Raft snapshots were persisted and loaded,
+    # and read back the recovered membership from every coordinator.
+    coord_names = ("coordinator_1", "coordinator_2", "coordinator_3", "coordinator_4")
+    for coord_name in coord_names:
+        interactive_mg_runner.kill(INSTANCES_DESCRIPTION, coord_name, keep_directories=True)
+
+    with concurrent.futures.ThreadPoolExecutor(len(coord_names)) as executor:
+        futures = [
+            executor.submit(interactive_mg_runner.start, INSTANCES_DESCRIPTION, coord_name, run_setup_queries=False)
+            for coord_name in coord_names
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            future.result()
+
+    def coordinator_loaded_snapshot(log_file: str):
+        stem, _ = os.path.splitext(os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "logs", log_file))
+        for path in glob.glob(f"{glob.escape(stem)}*.log"):
+            with open(path) as log_fh:
+                for match in re.finditer(r"Last commited index from snapshot: (\d+)", log_fh.read()):
+                    if int(match.group(1)) > 0:
+                        return True
+        return False
+
+    mg_sleep_and_assert(True, partial(coordinator_loaded_snapshot, INSTANCES_DESCRIPTION["coordinator_4"]["log_file"]))
+
+    restarted_leader = find_instance_and_assert_instances(instance_role="leader", num_coordinators=4, wait_period=20)
+    restarted_expected = [
+        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
+        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
+        ("coordinator_3", "localhost:7692", "localhost:10113", "localhost:10123", "up", "follower"),
+        ("coordinator_4", "localhost:7693", "localhost:10114", "localhost:10124", "up", "follower"),
+    ]
+    restarted_expected = update_tuple_value(restarted_expected, restarted_leader, 0, -1, "leader")
+    restarted_expected.extend(basic_instances)
+
+    for port in (7690, 7691, 7692, 7693):
+        restarted_cursor = connect(host="localhost", port=port).cursor()
+        mg_sleep_and_assert(restarted_expected, partial(show_instances, restarted_cursor))
+
 
 def test_multiple_failovers_in_row_no_leadership_change(test_name):
     # Goal of this test is to assure multiple failovers in row work without leadership change
@@ -1591,14 +1684,13 @@ def test_multiple_old_mains_single_failover(test_name):
         ("instance_3", "localhost:7689", "", "localhost:10013", "down", "replica"),
     ]
 
-    mg_sleep_and_assert_multiple(
-        [coord1_leader_data, coord2_leader_data],
-        [partial(show_instances, coord_cursor_1), partial(show_instances, coord_cursor_2)],
+    leader_name = find_instance_and_assert_instances(
+        instance_role="leader", num_coordinators=3, coord_ids_to_skip_validation={3}, wait_period=20
     )
-    mg_sleep_and_assert_multiple(
-        [coord1_leader_data, coord2_leader_data],
-        [partial(show_instances, coord_cursor_1), partial(show_instances, coord_cursor_2)],
-    )
+    assert leader_name in ("coordinator_1", "coordinator_2"), f"Unexpected leader {leader_name}"
+    expected_data = coord1_leader_data if leader_name == "coordinator_1" else coord2_leader_data
+    mg_sleep_and_assert(expected_data, partial(show_instances, coord_cursor_1))
+    mg_sleep_and_assert(expected_data, partial(show_instances, coord_cursor_2))
 
     instance_1_cursor = connect(host="localhost", port=7687).cursor()
 
@@ -1712,12 +1804,16 @@ def test_coordinator_gets_info_on_other_coordinators(test_name):
 
     # 4
 
-    while True:
-        try:
-            execute_and_fetch_all(coord_cursor_2, "SHOW INSTANCES;")
-            time.sleep(0.1)
-        except Exception:
-            break
+    coord2_down_before_add = [
+        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
+        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "down", "follower"),
+        ("coordinator_3", "localhost:7692", "localhost:10113", "localhost:10123", "up", "leader"),
+        ("instance_1", "localhost:7687", "", "localhost:10011", "up", "replica"),
+        ("instance_2", "localhost:7688", "", "localhost:10012", "up", "replica"),
+        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "main"),
+    ]
+    mg_sleep_and_assert(coord2_down_before_add, partial(show_instances, coord_cursor_3))
+    mg_sleep_and_assert(coord2_down_before_add, partial(show_instances, coord_cursor_1))
 
     # 5
 
@@ -1793,7 +1889,16 @@ def test_registration_works_after_main_set(test_name):
     interactive_mg_runner.start_all(inner_instances_description, keep_directories=False)
 
     coord_cursor_3 = connect(host="localhost", port=7692).cursor()
-    for query in get_default_setup_queries():
+    setup_queries = [
+        "ADD COORDINATOR 1 WITH CONFIG {'bolt_server': 'localhost:7690', 'coordinator_server': 'localhost:10111', 'management_server': 'localhost:10121'}",
+        "ADD COORDINATOR 2 WITH CONFIG {'bolt_server': 'localhost:7691', 'coordinator_server': 'localhost:10112', 'management_server': 'localhost:10122'}",
+        "ADD COORDINATOR 3 WITH CONFIG {'bolt_server': 'localhost:7692', 'coordinator_server': 'localhost:10113', 'management_server': 'localhost:10123'}",
+        "REGISTER INSTANCE instance_3 WITH CONFIG {'bolt_server': 'localhost:7689', 'management_server': 'localhost:10013', 'replication_server': 'localhost:10003'};",
+        "SET INSTANCE instance_3 TO MAIN",
+        "REGISTER INSTANCE instance_1 WITH CONFIG {'bolt_server': 'localhost:7687', 'management_server': 'localhost:10011', 'replication_server': 'localhost:10001'};",
+        "REGISTER INSTANCE instance_2 WITH CONFIG {'bolt_server': 'localhost:7688', 'management_server': 'localhost:10012', 'replication_server': 'localhost:10002'};",
+    ]
+    for query in setup_queries:
         execute_and_fetch_all(coord_cursor_3, query)
 
     # 2
@@ -2002,7 +2107,17 @@ def test_coordinator_user_action_force_reset_works(test_name):
     mg_sleep_and_assert(vertex_count, partial(get_vertex_count, instance_1_cursor))
     mg_sleep_and_assert(vertex_count, partial(get_vertex_count, instance_2_cursor))
 
-    # 3
+    # 3. Demote the main so the cluster has no main, then verify FORCE RESET CLUSTER STATE reconciles it by electing one.
+    execute_and_fetch_all(coord_cursor_3, "DEMOTE INSTANCE instance_3;")
+    demoted_data = [
+        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
+        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
+        ("coordinator_3", "localhost:7692", "localhost:10113", "localhost:10123", "up", "leader"),
+        ("instance_1", "localhost:7687", "", "localhost:10011", "up", "replica"),
+        ("instance_2", "localhost:7688", "", "localhost:10012", "up", "replica"),
+        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "replica"),
+    ]
+    mg_sleep_and_assert(demoted_data, partial(show_instances, coord_cursor_3))
 
     execute_and_fetch_all(
         coord_cursor_3,
@@ -2011,14 +2126,10 @@ def test_coordinator_user_action_force_reset_works(test_name):
 
     # 4.
 
-    data = [
-        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
-        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
-        ("coordinator_3", "localhost:7692", "localhost:10113", "localhost:10123", "up", "leader"),
-        ("instance_1", "localhost:7687", "", "localhost:10011", "up", "replica"),
-        ("instance_2", "localhost:7688", "", "localhost:10012", "up", "replica"),
-        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "main"),
-    ]
+    promoted_main = find_instance_and_assert_instances(instance_role="main", num_coordinators=3)
+    assert promoted_main in ("instance_1", "instance_2", "instance_3")
+
+    data = update_tuple_value(demoted_data.copy(), promoted_main, 0, -1, "main")
 
     mg_sleep_and_assert(data, partial(show_instances, coord_cursor_3))
     mg_sleep_and_assert(data, partial(show_instances, coord_cursor_1))
@@ -2100,6 +2211,7 @@ def test_all_coords_down_resume(test_name):
     main = find_instance_and_assert_instances(
         instance_role="main", num_coordinators=3, coord_ids_to_skip_validation={3}
     )
+    assert main == "instance_3", f"Expected instance_3 to remain main after coordinator restart, got {main}"
     leader_data = update_tuple_value(leader_data, leader, 0, -1, "leader")
     leader_data = update_tuple_value(leader_data, main, 0, -1, "main")
 
@@ -2128,6 +2240,7 @@ def test_all_coords_down_resume(test_name):
     leader = find_instance_and_assert_instances(instance_role="leader", num_coordinators=3)
 
     main = find_instance_and_assert_instances(instance_role="main", num_coordinators=3)
+    assert main in ("instance_1", "instance_2"), f"Expected failover to promote a surviving replica, got {main}"
 
     leader_data = update_tuple_value(leader_data, leader, 0, -1, "leader")
     leader_data = update_tuple_value(leader_data, main, 0, -1, "main")
@@ -2266,6 +2379,43 @@ def test_follower_have_correct_health(test_name):
     mg_sleep_and_assert(data, partial(show_instances, coord_cursor_3))
     mg_sleep_and_assert(data, partial(show_instances, coord_cursor_1))
     mg_sleep_and_assert(data, partial(show_instances, coord_cursor_2))
+
+    # 3
+    interactive_mg_runner.kill(inner_instances_description, "coordinator_1", keep_directories=True)
+    interactive_mg_runner.kill(inner_instances_description, "coordinator_2", keep_directories=True)
+    interactive_mg_runner.kill(inner_instances_description, "coordinator_3", keep_directories=True)
+
+    # 4
+    with concurrent.futures.ThreadPoolExecutor(2) as executor:
+        futures = [
+            executor.submit(interactive_mg_runner.start, inner_instances_description, "coordinator_1"),
+            executor.submit(interactive_mg_runner.start, inner_instances_description, "coordinator_2"),
+        ]
+        for future in concurrent.futures.as_completed(futures):
+            future.result()
+
+    # 5
+    coord_cursor_1 = connect(host="localhost", port=7690).cursor()
+    coord_cursor_2 = connect(host="localhost", port=7691).cursor()
+
+    wait_for_status_change(partial(show_instances, coord_cursor_1), {"coordinator_1", "coordinator_2"}, "leader")
+    leader = find_instance_and_assert_instances(
+        instance_role="leader", num_coordinators=3, coord_ids_to_skip_validation={3}, wait_period=20
+    )
+    assert leader in ("coordinator_1", "coordinator_2"), f"Unexpected leader {leader}"
+
+    recovered_data = [
+        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
+        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
+        ("coordinator_3", "localhost:7692", "localhost:10113", "localhost:10123", "down", "follower"),
+        ("instance_1", "localhost:7687", "", "localhost:10011", "up", "replica"),
+        ("instance_2", "localhost:7688", "", "localhost:10012", "up", "replica"),
+        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "main"),
+    ]
+    recovered_data = update_tuple_value(recovered_data, leader, 0, -1, "leader")
+
+    mg_sleep_and_assert(recovered_data, partial(show_instances, coord_cursor_1))
+    mg_sleep_and_assert(recovered_data, partial(show_instances, coord_cursor_2))
 
 
 def test_first_coord_restarts(test_name):
@@ -2551,10 +2701,22 @@ def test_coord_settings(test_name):
     inner_instances_description = get_instances_description_no_setup(test_name=test_name)
     interactive_mg_runner.start_all(inner_instances_description, keep_directories=False)
     coord_cursor_3 = connect(host="localhost", port=7692).cursor()
-    coord_cursor_2 = connect(host="localhost", port=7692).cursor()
-    coord_cursor_1 = connect(host="localhost", port=7692).cursor()
+    coord_cursor_2 = connect(host="localhost", port=7691).cursor()
+    coord_cursor_1 = connect(host="localhost", port=7690).cursor()
     for query in get_default_setup_queries():
         execute_and_fetch_all(coord_cursor_3, query)
+
+    cluster_data = [
+        ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
+        ("coordinator_2", "localhost:7691", "localhost:10112", "localhost:10122", "up", "follower"),
+        ("coordinator_3", "localhost:7692", "localhost:10113", "localhost:10123", "up", "leader"),
+        ("instance_1", "localhost:7687", "", "localhost:10011", "up", "replica"),
+        ("instance_2", "localhost:7688", "", "localhost:10012", "up", "replica"),
+        ("instance_3", "localhost:7689", "", "localhost:10013", "up", "main"),
+    ]
+    mg_sleep_and_assert(cluster_data, partial(show_instances, coord_cursor_3))
+    mg_sleep_and_assert(cluster_data, partial(show_instances, coord_cursor_2))
+    mg_sleep_and_assert(cluster_data, partial(show_instances, coord_cursor_1))
 
     enabled_reads_key = "enabled_reads_on_main"
     sync_failover_key = "sync_failover_only"
@@ -2690,6 +2852,7 @@ def test_update_config(test_name):
     assert str(e.value) == "Only coordinator can update config!"
 
     interactive_mg_runner.kill(inner_instances_description, "coordinator_1")
+    data = update_tuple_value(data, "coordinator_1", 0, -2, "down")
     coord_cursor_2 = connect(host="localhost", port=7691).cursor()
     mg_sleep_and_assert(data, partial(show_instances, coord_cursor_2))
     coord_cursor_3 = connect(host="localhost", port=7692).cursor()

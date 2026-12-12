@@ -45,10 +45,17 @@ def parse_args():
         help="Path written with the chosen ring size; read by modify/verify phases.",
     )
     parser.add_argument("--seed", type=int, default=None)
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.min_nodes < 1:
+        parser.error("--min-nodes must be at least 1")
+    if args.max_nodes < args.min_nodes:
+        parser.error("--max-nodes must be >= --min-nodes")
+    return args
 
 
 def build_ring(session, num_nodes):
+    if num_nodes < 1:
+        raise ValueError(f"num_nodes must be at least 1, got {num_nodes}")
     session.run("MATCH (n) DETACH DELETE n").consume()
     session.run("CREATE INDEX ON :Node(name)").consume()
 

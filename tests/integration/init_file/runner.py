@@ -16,10 +16,14 @@ METRICS_PORT = int(os.environ.get("MG_INTEGRATION_METRICS_PORT", 9091))
 PORT_ARGS = [f"--bolt-port={BOLT_PORT}", f"--monitoring-port={MONITORING_PORT}", f"--metrics-port={METRICS_PORT}"]
 
 
-def wait_for_server(port, delay=0.1):
+def wait_for_server(port, process=None, delay=0.1):
     cmd = ["nc", "-z", "-w", "1", "127.0.0.1", str(port)]
     while subprocess.call(cmd) != 0:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(f"Memgraph process exited prematurely with code {process.returncode}")
         time.sleep(0.01)
+    if process is not None and process.poll() is not None:
+        raise RuntimeError(f"Memgraph process exited prematurely with code {process.returncode}")
     time.sleep(delay)
 
 
@@ -28,30 +32,49 @@ def prepare_memgraph(memgraph_args):
         memgraph_args = memgraph_args + ["--metrics-format=OpenMetrics"]
     memgraph_args = memgraph_args + PORT_ARGS
     memgraph = subprocess.Popen(list(map(str, memgraph_args)))
-    time.sleep(0.1)
-    assert memgraph.poll() is None, "Memgraph process died prematurely!"
-    wait_for_server(BOLT_PORT)
+    try:
+        time.sleep(0.1)
+        if memgraph.poll() is not None:
+            raise RuntimeError(f"Memgraph process died prematurely with code {memgraph.returncode}!")
+        wait_for_server(BOLT_PORT, memgraph)
+    except BaseException:
+        terminate_memgraph(memgraph, check_clean=False)
+        raise
     return memgraph
 
 
-def terminate_memgraph(memgraph):
-    pid = memgraph.pid
-    try:
-        os.kill(pid, SIGNAL_SIGTERM)
-    except os.OSError:
-        assert False, "Memgraph process didn't exit cleanly!"
-    memgraph.wait(timeout=30)
+def terminate_memgraph(memgraph, check_clean=True):
+    if memgraph is None:
+        return
+    if memgraph.poll() is None:
+        memgraph.terminate()
+        try:
+            memgraph.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            memgraph.kill()
+            memgraph.wait()
+            if check_clean:
+                raise RuntimeError("Memgraph process did not terminate in time!")
+    else:
+        memgraph.wait()
+    if check_clean and memgraph.returncode != 0:
+        raise RuntimeError(f"Memgraph process didn't exit cleanly (code {memgraph.returncode})!")
 
 
 def execute_test_restart_memgraph_with_init_file(memgraph_binary: str, tester_binary: str) -> None:
-    storage_directory = tempfile.TemporaryDirectory()
-    tester_args = [tester_binary, "--port", str(BOLT_PORT), "--username", "memgraph1", "--password", "1234"]
-    memgraph = prepare_memgraph([memgraph_binary, "--data-directory", storage_directory.name, "--init-file", INIT_FILE])
-    subprocess.run(tester_args, stdout=subprocess.PIPE, check=True).check_returncode()
-    terminate_memgraph(memgraph)
-    memgraph = prepare_memgraph([memgraph_binary, "--data-directory", storage_directory.name, "--init-file", INIT_FILE])
-    subprocess.run(tester_args, stdout=subprocess.PIPE, check=True).check_returncode()
-    terminate_memgraph(memgraph)
+    with tempfile.TemporaryDirectory() as storage_directory:
+        tester_args = [tester_binary, "--port", str(BOLT_PORT), "--username", "memgraph1", "--password", "1234"]
+        memgraph_cmd = [memgraph_binary, "--data-directory", storage_directory, "--init-file", INIT_FILE]
+        for _ in range(2):
+            memgraph = prepare_memgraph(memgraph_cmd)
+            failed = False
+            try:
+                subprocess.run(tester_args, stdout=subprocess.PIPE, check=True)
+            except BaseException:
+                failed = True
+                raise
+            finally:
+                terminate_memgraph(memgraph, check_clean=not failed)
 
 
 if __name__ == "__main__":

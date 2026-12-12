@@ -40,7 +40,7 @@ def get_node_properties(ctx: mgp.ProcCtx, node: mgp.Vertex) -> mgp.Record(id=int
 def get_node_labels(ctx: mgp.ProcCtx, node: mgp.Vertex) -> mgp.Record(id=int, labels=mgp.List[str]):
     """Return node ID and its labels."""
     labels = [str(label) for label in node.labels]
-    return mgp.Record(id=id(node), labels=labels)
+    return mgp.Record(id=node.id, labels=labels)
 
 
 @mgp.read_proc

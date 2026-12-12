@@ -144,10 +144,10 @@ def test_metadata_fields(session):
     print("Testing Metadata Fields (hops, execution time)...")
 
     query_hops = "USING PARALLEL EXECUTION MATCH (n:ParallelNode)-[:REL]->(m) RETURN count(*)"
-    start_time = time.time()
+    start_time = time.monotonic()
     res_hops = session.run(query_hops)
     summary_hops = res_hops.consume()
-    end_time = time.time()
+    end_time = time.monotonic()
     execution_time = end_time - start_time
     assert_read_only_summary(summary_hops)
 

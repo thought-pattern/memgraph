@@ -27,18 +27,21 @@ def parse_arguments():
         "--memgraph-port",
         help="Set the port that Memgraph is listening on",
         type=int,
+        default=ConfigConstants.MEMGRAPH_PORT,
         required=False,
     )
     parser.add_argument(
         "--neo4j-port",
         help="Set the port that Neo4j is listening on",
         type=int,
+        default=ConfigConstants.NEO4J_PORT,
         required=False,
     )
     parser.add_argument(
         "--neo4j-container",
         help="Set the Neo4j container name",
         type=str,
+        default=ConfigConstants.NEO4J_CONTAINER_NAME,
         required=False,
     )
     args = parser.parse_args()
@@ -56,6 +59,10 @@ def main(
     neo4j_port: str = str(ConfigConstants.NEO4J_PORT),
     neo4j_container: str = ConfigConstants.NEO4J_CONTAINER_NAME,
 ):
+    memgraph_port = str(ConfigConstants.MEMGRAPH_PORT) if memgraph_port is None else str(memgraph_port)
+    neo4j_port = str(ConfigConstants.NEO4J_PORT) if neo4j_port is None else str(neo4j_port)
+    neo4j_container = ConfigConstants.NEO4J_CONTAINER_NAME if neo4j_container is None else neo4j_container
+
     os.environ["PYTHONPATH"] = E2E_CORRECTNESS_DIRECTORY
     os.chdir(E2E_CORRECTNESS_DIRECTORY)
     command = ["python3", "-m", "pytest", ".", "-vv"]
@@ -75,21 +82,9 @@ def main(
 
 if __name__ == "__main__":
     args = parse_arguments()
-    test_filter = args.k
-    memgraph_port = args.memgraph_port
-    neo4j_port = args.neo4j_port
-    neo4j_container = args.neo4j_container
-
-    if memgraph_port:
-        memgraph_port = str(memgraph_port)
-    if neo4j_port:
-        neo4j_port = str(neo4j_port)
-    if args.neo4j_container:
-        neo4j_container = args.neo4j_container
-
     main(
-        test_filter=test_filter,
-        memgraph_port=memgraph_port,
-        neo4j_port=neo4j_port,
-        neo4j_container=neo4j_container,
+        test_filter=args.k,
+        memgraph_port=str(args.memgraph_port),
+        neo4j_port=str(args.neo4j_port),
+        neo4j_container=args.neo4j_container,
     )

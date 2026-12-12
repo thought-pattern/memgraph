@@ -5,6 +5,7 @@ from math import (
     cos as math_cos,
     isfinite as math_isfinite,
     pi as math_pi,
+    remainder as math_remainder,
     sin as math_sin,
     sqrt as math_sqrt,
 )
@@ -39,6 +40,10 @@ def calculate_distance_between_points(start: dict[str, float], end: dict[str, fl
 
     R = 6371e3
     pi_radians = math_pi / 180.00
+
+    # Normalize each longitude to [-180, 180] before subtracting so opposite huge finite longitudes never overflow.
+    lng_1 = math_remainder(lng_1, 360.0)
+    lng_2 = math_remainder(lng_2, 360.0)
 
     phi_1 = lat_1 * pi_radians
     phi_2 = lat_2 * pi_radians

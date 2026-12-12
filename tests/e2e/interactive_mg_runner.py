@@ -143,8 +143,8 @@ def pidof(instances, instance_name):
         return
 
     val = instances[instance_name]
-    mg_args = val["args"]
-    port = int(next(mg_arg.split("=", 1)[1] for mg_arg in mg_args if mg_arg.startswith("--bolt-port=")))
+    mg_args = expand_env_args(val["args"])
+    port = extract_bolt_port(mg_args)
     pids = pids_for_port(PORT_REMAP.map_port(port))
     if len(pids) == 1:
         pids = pids[0]  # To avoid list output
@@ -422,10 +422,7 @@ def start(instances, instance_name, procdir="", gdb_port=None, run_setup_queries
     if not run_setup_queries:
         setup_queries = []
 
-    use_ssl = False
-    if "ssl" in value:
-        use_ssl = bool(value["ssl"])
-        value.pop("ssl")
+    use_ssl = bool(value.get("ssl", False))
 
     # If nothing specified, use 8-character random string.
     data_directory = value["data_directory"] if "data_directory" in value else secrets.token_hex(4)

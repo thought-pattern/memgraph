@@ -10,6 +10,7 @@
 # licenses/APL.txt.
 
 import os
+import re
 import sys
 
 from common import connect, execute_and_fetch_all
@@ -73,16 +74,22 @@ def get_global_storage_info(cursor):
 
 def parse_mib(value: str) -> float:
     """Parse a readable size string like '93.21MiB' into MiB as float."""
-    value = value.strip()
-    if value.endswith("GiB"):
-        return float(value[:-3]) * 1024
-    if value.endswith("MiB"):
-        return float(value[:-3])
-    if value.endswith("KiB"):
-        return float(value[:-3]) / 1024
-    if value.endswith("B"):
-        return float(value[:-1]) / (1024 * 1024)
-    return 0.0
+    if not isinstance(value, str):
+        raise ValueError(f"Unrecognized size reading: {value!r}")
+    match = re.match(r"^(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)$", value.strip())
+    if not match:
+        raise ValueError(f"Unrecognized size reading: {value!r}")
+    amount = float(match.group(1))
+    unit = match.group(2)
+    if unit == "TiB":
+        return amount * 1024 * 1024
+    if unit == "GiB":
+        return amount * 1024
+    if unit == "MiB":
+        return amount
+    if unit == "KiB":
+        return amount / 1024
+    return amount / (1024 * 1024)
 
 
 def insert_vectors(cursor, count, dimension):

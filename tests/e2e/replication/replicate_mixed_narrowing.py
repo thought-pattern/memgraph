@@ -144,6 +144,7 @@ def test_promoted_replica_keeps_the_graph(connection, test_name, main_narrowing,
 
     main_cursor = connection(BOLT_PORTS["main"], "main").cursor()
     replica_cursor = connection(BOLT_PORTS["replica"], "replica").cursor()
+    assert_narrowing_is(main_cursor, main_narrowing, "main")
     assert_narrowing_is(replica_cursor, replica_narrowing, "replica")
 
     write_a_graph(main_cursor)

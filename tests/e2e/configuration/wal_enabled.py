@@ -21,4 +21,5 @@ def test_only_wal_enabled():
     config = cursor.fetchall()
 
     # The default config from --storage-snapshot-interval-sec should be used
-    assert config == "300"
+    assert len(config) == 1
+    assert config[0] == ("300",)

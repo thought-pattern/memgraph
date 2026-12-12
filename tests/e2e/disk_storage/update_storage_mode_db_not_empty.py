@@ -12,6 +12,7 @@
 import sys
 
 from common import connect, execute_and_fetch_all
+import mgclient
 import pytest
 
 
@@ -19,12 +20,16 @@ def test_forbid_switching_from_memory_to_disk_when_database_is_not_empty(connect
     cursor = connect.cursor()
     execute_and_fetch_all(cursor, "CREATE (:DiskLabel {id: 1})")
     try:
-        execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
-        assert False
-    except:
+        with pytest.raises(
+            mgclient.DatabaseError,
+            match="cannot switch from an in-memory storage mode to the on-disk storage mode when the database contains data",
+        ):
+            execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
+        storage_info = dict(execute_and_fetch_all(cursor, "SHOW STORAGE INFO ON CURRENT DATABASE"))
+        assert storage_info["storage_mode"] == "IN_MEMORY_TRANSACTIONAL"
+    finally:
         execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n")
         execute_and_fetch_all(cursor, "FREE MEMORY")  # to enforce garbage collection
-        assert True
 
 
 if __name__ == "__main__":

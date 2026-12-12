@@ -131,7 +131,7 @@ def batch(input, batch_size):
     Return:
         a generator that yields batches of elements.
     """
-    assert batch_size > 1, "Batch size must be greater then zero"
+    assert batch_size > 0, "Batch size must be greater than zero"
 
     batch = []
     for element in input:
@@ -257,9 +257,9 @@ def periodically_execute(callable, args, interval, daemon=True):
         deamon - if the execution thread should be a daemon
     """
 
-    def periodic_call():
+    def periodic_call(*call_args):
         while True:
             time.sleep(interval)
-            callable()
+            callable(*call_args)
 
     Thread(target=periodic_call, args=args, daemon=daemon).start()

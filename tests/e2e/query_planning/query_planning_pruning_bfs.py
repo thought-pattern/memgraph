@@ -267,9 +267,18 @@ def test_no_rewrite_with_multi_expand(memgraph):
 
 def test_no_rewrite_leaks_across_union(memgraph):
     plan = get_plan(memgraph, "MATCH (a)-[*]->(b) RETURN DISTINCT b UNION ALL MATCH (a)-[*]->(b) RETURN b")
-    plan_text = "\n".join(plan)
-    assert plan_text.count("PruningBFSExpand") == 1, f"Right branch should not be rewritten, got: {plan}"
-    assert "ExpandVariable" in plan_text, f"Expected ExpandVariable in right branch, got: {plan}"
+    union_idx = next((i for i, line in enumerate(plan) if "Union" in line), None)
+    assert union_idx is not None, f"Expected Union operator in plan, got: {plan}"
+    after_union = plan[union_idx + 1 :]
+    # PlanPrinter emits Union's right branch indented under "|\\" (" | ..."), then the left branch at depth 0.
+    right_branch = [line for line in after_union if line.startswith(" | ")]
+    left_branch = [line for line in after_union if not line.startswith(" |")]
+    right_text = "\n".join(right_branch)
+    left_text = "\n".join(left_branch)
+    assert "PruningBFSExpand" in left_text, f"Expected PruningBFSExpand in DISTINCT (left) branch, got: {plan}"
+    assert "ExpandVariable" not in left_text, f"DISTINCT (left) branch should be rewritten, got: {plan}"
+    assert "ExpandVariable" in right_text, f"Expected ExpandVariable in non-DISTINCT (right) branch, got: {plan}"
+    assert "PruningBFSExpand" not in right_text, f"Non-DISTINCT (right) branch should not be rewritten, got: {plan}"
 
 
 # === Correctness tests: pruning BFS results == DFS + DISTINCT ===

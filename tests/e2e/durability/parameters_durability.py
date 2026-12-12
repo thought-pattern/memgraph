@@ -60,8 +60,8 @@ def test_parameters_recovered_with_recovery(test_name):
     cursor = conn.cursor()
     rows = execute_and_fetch_all(cursor, "SHOW PARAMETERS;")
     assert len(rows) == 2
-    names = {r[0] for r in rows}
-    assert names == {"foo", "x"}
+    by_name = {r[0]: (r[1], r[2]) for r in rows}
+    assert by_name == {"foo": ('"bar"', "global"), "x": ('"1"', "global")}
     interactive_mg_runner.kill_all()
 
 

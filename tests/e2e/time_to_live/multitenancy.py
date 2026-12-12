@@ -11,6 +11,7 @@
 
 from functools import partial
 import sys
+import time
 
 from common import connect, execute_and_fetch_all
 from mg_utils import mg_sleep_and_assert
@@ -60,8 +61,9 @@ def test_ttl_on_default(connect):
     # 3/
     memgraph.execute("UNWIND RANGE(1,10) AS i CREATE (:TTL{ttl:0})")
     memgraph.execute("UNWIND RANGE(1,10) AS i CREATE ()-[:E{ttl:0}]->()")
-    mg_sleep_and_assert(10, partial(get_n, memgraph))
-    mg_sleep_and_assert(10, partial(get_n_edges, memgraph), 3)
+    time.sleep(3)
+    assert get_n(memgraph) == 10
+    assert get_n_edges(memgraph) == 10
 
 
 def test_ttl_on_clean(connect):
@@ -92,8 +94,9 @@ def test_ttl_on_clean(connect):
     assert_db(memgraph, "memgraph")
     memgraph.execute("UNWIND RANGE(1,10) AS i CREATE (:TTL{ttl:0})")
     memgraph.execute("UNWIND RANGE(1,10) AS i CREATE ()-[:E{ttl:0}]->()")
-    mg_sleep_and_assert(10, partial(get_n, memgraph), 3)
-    mg_sleep_and_assert(10, partial(get_n_edges, memgraph), 3)
+    time.sleep(3)
+    assert get_n(memgraph) == 10
+    assert get_n_edges(memgraph) == 10
 
 
 def test_ttl_after_rename(connect):

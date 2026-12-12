@@ -132,11 +132,12 @@ def test_case_sensitivity(multi_db, function_type):
     cursor = multi_db.cursor()
     assert has_n_result_row(cursor, "MATCH (n) RETURN n", 0)
     # Should raise function does not exist
-    with pytest.raises(mgclient.DatabaseError):
+    with pytest.raises(mgclient.DatabaseError) as exc:
         execute_and_fetch_all(
             cursor,
-            f"RETURN {function_type}_read.ReTuRn_nUlL('parameter') AS null;",
+            f"RETURN {function_type}_read.ReTuRn_nUlL() AS null;",
         )
+    assert f"Function '{function_type}_read.ReTuRn_nUlL' doesn't exist." in str(exc.value)
 
 
 if __name__ == "__main__":

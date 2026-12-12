@@ -13,6 +13,7 @@ from collections import defaultdict
 
 # ---  DISCLAIMER: This is NOT an official implementation of an LDBC Benchmark. ---
 import csv
+import os
 from pathlib import Path
 import subprocess
 
@@ -75,19 +76,35 @@ class ImporterLDBCBI(BaseImporter):
                 key = "/".join(header_file.parts[-2:])[0:-4]
                 input_headers[key] = header_file.as_posix()
 
-            for data_file in data_dir.glob("**/*.gz"):
-                if "initial_snapshot" in data_file.parts:
-                    data_file = helpers.unpack_gz(data_file)
-                    output = data_file.parent / (data_file.stem + "_neo" + ".csv")
+            for gz_file in data_dir.glob("**/*.gz"):
+                if "initial_snapshot" in gz_file.parts:
+                    unpacked = gz_file.with_suffix("")
+                    output = unpacked.parent / (unpacked.stem + "_neo.csv")
                     if not output.exists():
-                        with data_file.open("r") as input_f, output.open("a") as output_f:
+                        helpers.unpack_gz(gz_file, keep=True)
+
+            for data_file in data_dir.glob("**/*.csv"):
+                if "initial_snapshot" not in data_file.parts or data_file.name.endswith("_neo.csv"):
+                    continue
+                output = data_file.parent / (data_file.stem + "_neo.csv")
+                if not output.exists():
+                    tmp_output = output.with_name(output.name + ".tmp")
+                    try:
+                        with data_file.open("r") as input_f, tmp_output.open("w") as output_f:
                             reader = csv.reader(input_f, delimiter="|")
                             header = next(reader)
                             writer = csv.writer(output_f, delimiter="|")
                             for line in reader:
                                 writer.writerow(line)
-                    else:
-                        print("Files converted")
+                        os.replace(tmp_output, output)
+                    except BaseException:
+                        tmp_output.unlink(missing_ok=True)
+                        raise
+                else:
+                    print("Files converted")
+                gz_file = data_file.with_name(data_file.name + ".gz")
+                if gz_file.exists():
+                    gz_file.unlink()
 
             input_files = defaultdict(list)
             for neo_file in data_dir.glob("**/*_neo.csv"):

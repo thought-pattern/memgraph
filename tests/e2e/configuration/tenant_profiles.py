@@ -179,8 +179,10 @@ def test_show_memory_info_per_database():
     execute(cur, "CREATE TENANT PROFILE gold LIMIT memory_limit 1024 MB")
     execute(cur, f"SET TENANT PROFILE ON DATABASE {TEST_DB} TO gold")
 
-    by_name = {row[0]: row for row in execute(cur, "SHOW MEMORY INFO")}
-    assert {"memgraph", TEST_DB}.issubset(by_name.keys())
+    rows = execute(cur, "SHOW MEMORY INFO")
+    assert len(rows) == 2
+    by_name = {row[0]: row for row in rows}
+    assert set(by_name.keys()) == {"memgraph", TEST_DB}
 
     # Default DB has no profile attached → falls back to the global cap.
     assert by_name["memgraph"][2] is None
@@ -196,7 +198,10 @@ def test_show_memory_info_per_database():
 
     # REMOVE the tenant profile → the test DB's displayed limit reverts to --memory-limit.
     execute(cur, f"REMOVE TENANT PROFILE FROM DATABASE {TEST_DB}")
-    by_name = {row[0]: row for row in execute(cur, "SHOW MEMORY INFO")}
+    rows = execute(cur, "SHOW MEMORY INFO")
+    assert len(rows) == 2
+    by_name = {row[0]: row for row in rows}
+    assert set(by_name.keys()) == {"memgraph", TEST_DB}
     assert by_name[TEST_DB][2] is None
     assert parse_size_bytes(by_name[TEST_DB][3]) == GLOBAL_LIMIT_BYTES
     assert parse_size_bytes(storage_info_on(cur, TEST_DB)["tenant_memory_limit"]) == GLOBAL_LIMIT_BYTES

@@ -14,11 +14,17 @@ def validate_first_as_int(data, field, expected_value):
 
 
 def get_main_parser(data):
-    main_addr = None
+    main_addrs = []
     for instance in data:
-        if instance["role"] == '"main"':
-            main_addr = instance["management_server"][1:-1].split(".")[0]
-    print(main_addr)
+        if instance.get("role") == '"main"':
+            mgmt_server = instance.get("management_server", "")
+            addr = mgmt_server.strip('"').split(".")[0]
+            if not addr:
+                raise ValueError(f"Invalid management_server for main instance: {mgmt_server!r}")
+            main_addrs.append(addr)
+    if len(main_addrs) != 1:
+        raise ValueError(f"Expected exactly 1 main instance, found {len(main_addrs)}: {main_addrs}")
+    print(main_addrs[0])
 
 
 def validate_is_main(data):

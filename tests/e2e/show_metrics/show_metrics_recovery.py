@@ -129,8 +129,11 @@ def test_metrics_available_after_recovering_a_foreign_snapshot():
     first.query("CREATE (:Node);")
     second.query("CREATE (:Node);")
     second.query("CREATE (:Node);")
+    first_uuid = database_uuid(first)
     foreign_uuid = database_uuid(second)
-    assert database_uuid(first) != foreign_uuid
+    assert first_uuid, "first instance did not report a database_uuid"
+    assert foreign_uuid, "second instance did not report a database_uuid"
+    assert first_uuid != foreign_uuid
 
     interactive_mg_runner.stop(FOREIGN_SNAPSHOT_DESCRIPTION, "first")
     interactive_mg_runner.stop(FOREIGN_SNAPSHOT_DESCRIPTION, "second")
@@ -145,7 +148,9 @@ def test_metrics_available_after_recovering_a_foreign_snapshot():
     interactive_mg_runner.start(FOREIGN_SNAPSHOT_DESCRIPTION, "first")
     first = interactive_mg_runner.MEMGRAPH_INSTANCES["first"]
 
-    assert database_uuid(first) == foreign_uuid
+    recovered_uuid = database_uuid(first)
+    assert recovered_uuid, "recovered first instance did not report a database_uuid"
+    assert recovered_uuid == foreign_uuid
     assert get_metric_value(first, "VertexCount") == 2
 
 

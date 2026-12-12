@@ -167,6 +167,8 @@ def test_detach_delete_vertex(multi_db):
     execute_and_fetch_all(cursor, f"MATCH (n) WHERE id(n) = {v1_id} " "CALL write.detach_delete_vertex(n) RETURN 1")
     assert has_n_result_row(cursor, "MATCH (n)-[e]->(m) RETURN n, e, m", 0)
     assert has_n_result_row(cursor, "MATCH ()-[e]->() RETURN e", 0)
+    assert has_n_result_row(cursor, f"MATCH (n) WHERE id(n) = {v1_id} RETURN n", 0)
+    assert has_one_result_row(cursor, "MATCH (n) RETURN n")
     assert has_one_result_row(cursor, f"MATCH (n) WHERE id(n) = {v2_id} RETURN n")
 
 

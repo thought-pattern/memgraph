@@ -11,6 +11,7 @@
 
 
 from functools import partial
+import glob
 import os
 import sys
 import time
@@ -239,6 +240,15 @@ def retrieve_lag_for_instance(cursor, instance_name):
     return None
 
 
+def log_contains(log_file: str, *fragments: str):
+    stem, _ = os.path.splitext(os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "logs", log_file))
+    for path in glob.glob(f"{glob.escape(stem)}*.log"):
+        with open(path) as f:
+            if any(all(fragment in line for fragment in fragments) for line in f):
+                return True
+    return False
+
+
 def commit_with_dead_replica(cursor, query, strict_sync):
     # SYNC / SYNC+ASYNC clusters commit locally on MAIN even when the down SYNC replica can't be reached, so the
     # query succeeds (the unreachable replica is reported through a notification) and divergent history is
@@ -451,16 +461,38 @@ def test_replication_lag_failover(test_name):
     execute_and_fetch_all(instance3_cursor, "CREATE ()")
     execute_and_fetch_all(instance3_cursor, "CREATE ()")
 
-    # So that coordinator sends StateCheckRpc
-    time.sleep(3)
+    # Wait until the coordinator observes the excess lag before killing main
+    expected_lag = [
+        ("instance_1", {"memgraph": {"num_committed_txns": 0, "num_txns_behind_main": 3}}),
+        ("instance_2", {"memgraph": {"num_committed_txns": 0, "num_txns_behind_main": 3}}),
+        ("instance_3", {"memgraph": {"num_committed_txns": 3, "num_txns_behind_main": 0}}),
+    ]
+    mg_sleep_and_assert_collection(expected_lag, partial(retrieve_lag, coord3_cursor))
 
     # Kill main and start replicas, assert that they shouldn't become main because they are too much behind
     interactive_mg_runner.kill(inner_instances_description, "instance_3")
     interactive_mg_runner.start(inner_instances_description, "instance_1")
     interactive_mg_runner.start(inner_instances_description, "instance_2")
 
-    # Sleep so that we wait enough for a failover to be started
-    time.sleep(5)
+    # Wait until the coordinator attempts failover and rejects instance_1 due to excess lag
+    leader_log = inner_instances_description["coordinator_3"]["log_file"]
+    mg_sleep_and_assert(
+        True,
+        partial(
+            log_contains,
+            leader_log,
+            "Skipping instance instance_1 for a failover because one of its databases is too much behind the main's database.",
+            "The current max replica lag is set to 2",
+        ),
+    )
+    mg_sleep_and_assert(
+        True,
+        partial(
+            log_contains,
+            leader_log,
+            "Couldn't choose instance for failover, check logs for more details.",
+        ),
+    )
 
     leader_data = [
         ("coordinator_1", "localhost:7690", "localhost:10111", "localhost:10121", "up", "follower"),
@@ -578,11 +610,16 @@ def test_num_committed_txns_preserved_after_recover_snapshot(test_name):
     ]
     mg_sleep_and_assert_collection(expected_data, partial(retrieve_lag, coord3_cursor))
 
-    # Snapshot the current state, then force-recover it back on the MAIN.
+    # Snapshot at 3 committed txns, then advance the coordinator's cached baseline to 4 before recovering
+    # the 3-txn snapshot so the post-recovery check can only pass on a fresh coordinator sample.
     snapshot_path = execute_and_fetch_all(instance3_cursor, "CREATE SNAPSHOT")[0][0]
+    execute_and_fetch_all(instance3_cursor, "CREATE ()")
+    expected_before_recover = {"memgraph": {"num_committed_txns": 4, "num_txns_behind_main": 0}}
+    mg_sleep_and_assert(expected_before_recover, partial(retrieve_lag_for_instance, coord3_cursor, "instance_3"))
+
     execute_and_fetch_all(instance3_cursor, f"RECOVER SNAPSHOT '{snapshot_path}' FORCE")
 
-    # The MAIN's committed-txn count must still be 3 (the value captured in the snapshot), not reset to 0.
+    # The MAIN's committed-txn count must move from 4 back to 3 (the value captured in the snapshot), not reset to 0.
     expected_instance_3 = {"memgraph": {"num_committed_txns": 3, "num_txns_behind_main": 0}}
     mg_sleep_and_assert(expected_instance_3, partial(retrieve_lag_for_instance, coord3_cursor, "instance_3"))
 

@@ -235,22 +235,23 @@ def termination_instance():
     }
 
     interactive_mg_runner.start(config, instance_name)
-    runner = interactive_mg_runner.MEMGRAPH_INSTANCES[instance_name]
+    try:
+        runner = interactive_mg_runner.MEMGRAPH_INSTANCES[instance_name]
 
-    uri = f"bolt://localhost:{BASE_BOLT_PORT}"
+        uri = f"bolt://localhost:{BASE_BOLT_PORT}"
 
-    # Populate test data for long-running queries
-    populate_test_data(uri, LARGE_DATASET_SIZE)
+        # Populate test data for long-running queries
+        populate_test_data(uri, LARGE_DATASET_SIZE)
 
-    yield {
-        "runner": runner,
-        "config": config,
-        "instance_name": instance_name,
-        "port": BASE_BOLT_PORT,
-        "uri": uri,
-    }
-
-    interactive_mg_runner.stop(config, instance_name, keep_directories=False)
+        yield {
+            "runner": runner,
+            "config": config,
+            "instance_name": instance_name,
+            "port": BASE_BOLT_PORT,
+            "uri": uri,
+        }
+    finally:
+        interactive_mg_runner.stop(config, instance_name, keep_directories=False)
 
 
 @pytest.fixture
@@ -291,18 +292,24 @@ class TestTerminateTransaction:
             tx_id = wait_for_query_to_start(driver, "TestNode", timeout=5.0)
             assert tx_id is not None, "Aggregation query did not appear in SHOW TRANSACTIONS"
 
-            # Terminate the transaction
+            # Terminate the transaction and verify Memgraph reported it killed
             with driver.session() as session:
-                session.run(f"TERMINATE TRANSACTIONS '{tx_id}'")
+                term_rows = [record.data() for record in session.run(f"TERMINATE TRANSACTIONS '{tx_id}'")]
+            assert term_rows == [{"transaction_id": str(tx_id), "killed": True}], (
+                f"Expected transaction {tx_id} to be killed, got: {term_rows}"
+            )
 
             # Wait for process to finish
             process.join(timeout=5.0)
             assert not process.is_alive(), "Query process should have terminated"
 
-            # Check result - should be an error
-            assert not result_queue.empty(), "Result queue should have an entry"
-            result = result_queue.get_nowait()
+            # Check result - should be a termination error
+            result = result_queue.get(timeout=1.0)
             assert result[0] == "error", f"Expected error, got: {result}"
+            error_msg = result[2].lower()
+            assert (
+                "asked to abort by another user" in error_msg or "terminat" in error_msg
+            ), f"Expected termination error, got: {result[1]}: {result[2]}"
 
         finally:
             if process.is_alive():
@@ -321,18 +328,24 @@ class TestTerminateTransaction:
             tx_id = wait_for_query_to_start(driver, "ORDER BY", timeout=5.0)
             assert tx_id is not None, "ORDER BY query did not appear in SHOW TRANSACTIONS"
 
-            # Terminate the transaction
+            # Terminate the transaction and verify Memgraph reported it killed
             with driver.session() as session:
-                session.run(f"TERMINATE TRANSACTIONS '{tx_id}'")
+                term_rows = [record.data() for record in session.run(f"TERMINATE TRANSACTIONS '{tx_id}'")]
+            assert term_rows == [{"transaction_id": str(tx_id), "killed": True}], (
+                f"Expected transaction {tx_id} to be killed, got: {term_rows}"
+            )
 
             # Wait for process to finish
             process.join(timeout=10.0)
             assert not process.is_alive(), "Query process should have terminated"
 
-            # Check result
-            assert not result_queue.empty(), "Result queue should have an entry"
-            result = result_queue.get_nowait()
+            # Check result - should be a termination error
+            result = result_queue.get(timeout=1.0)
             assert result[0] == "error", f"Expected error after termination, got: {result}"
+            error_msg = result[2].lower()
+            assert (
+                "asked to abort by another user" in error_msg or "terminat" in error_msg
+            ), f"Expected termination error, got: {result[1]}: {result[2]}"
 
         finally:
             if process.is_alive():
@@ -351,18 +364,24 @@ class TestTerminateTransaction:
             tx_id = wait_for_query_to_start(driver, "UNWIND", timeout=5.0)
             assert tx_id is not None, "UNWIND query did not appear in SHOW TRANSACTIONS"
 
-            # Terminate the transaction
+            # Terminate the transaction and verify Memgraph reported it killed
             with driver.session() as session:
-                session.run(f"TERMINATE TRANSACTIONS '{tx_id}'")
+                term_rows = [record.data() for record in session.run(f"TERMINATE TRANSACTIONS '{tx_id}'")]
+            assert term_rows == [{"transaction_id": str(tx_id), "killed": True}], (
+                f"Expected transaction {tx_id} to be killed, got: {term_rows}"
+            )
 
             # Wait for process to finish
             process.join(timeout=10.0)
             assert not process.is_alive(), "Query process should have terminated"
 
-            # Check result
-            assert not result_queue.empty(), "Result queue should have an entry"
-            result = result_queue.get_nowait()
+            # Check result - should be a termination error
+            result = result_queue.get(timeout=1.0)
             assert result[0] == "error", f"Expected error after termination, got: {result}"
+            error_msg = result[2].lower()
+            assert (
+                "asked to abort by another user" in error_msg or "terminat" in error_msg
+            ), f"Expected termination error, got: {result[1]}: {result[2]}"
 
         finally:
             if process.is_alive():
@@ -450,26 +469,27 @@ class TestGracefulShutdown:
         }
 
         interactive_mg_runner.start(config, instance_name)
-        runner = interactive_mg_runner.MEMGRAPH_INSTANCES[instance_name]
-
-        uri = f"bolt://localhost:{port}"
-
-        # Populate test data for long-running queries
-        populate_test_data(uri, LARGE_DATASET_SIZE)
-
-        yield {
-            "runner": runner,
-            "config": config,
-            "instance_name": instance_name,
-            "port": port,
-            "uri": uri,
-        }
-
-        # Cleanup - ensure instance is stopped
         try:
-            interactive_mg_runner.stop(config, instance_name, keep_directories=False)
-        except Exception:
-            pass
+            runner = interactive_mg_runner.MEMGRAPH_INSTANCES[instance_name]
+
+            uri = f"bolt://localhost:{port}"
+
+            # Populate test data for long-running queries
+            populate_test_data(uri, LARGE_DATASET_SIZE)
+
+            yield {
+                "runner": runner,
+                "config": config,
+                "instance_name": instance_name,
+                "port": port,
+                "uri": uri,
+            }
+        finally:
+            # Cleanup - ensure instance is stopped
+            try:
+                interactive_mg_runner.stop(config, instance_name, keep_directories=False)
+            except Exception:
+                pass
 
     def test_graceful_shutdown_during_aggregation_query(self, shutdown_instance):
         """Test that instance shuts down gracefully during a parallel aggregation query."""
@@ -480,8 +500,13 @@ class TestGracefulShutdown:
         process, result_queue = start_long_query_process(uri, LONG_RUNNING_AGGREGATION_QUERY)
 
         try:
-            # Wait for query to start
-            time.sleep(0.5)
+            # Wait until the query is confirmed active in SHOW TRANSACTIONS
+            check_driver = GraphDatabase.driver(uri)
+            try:
+                tx_id = wait_for_query_to_start(check_driver, "TestNode", timeout=10.0)
+            finally:
+                check_driver.close()
+            assert tx_id is not None, "Aggregation query did not appear in SHOW TRANSACTIONS before shutdown"
 
             # Record shutdown start time
             shutdown_start = time.time()
@@ -506,13 +531,11 @@ class TestGracefulShutdown:
                 shutdown_duration < max_shutdown_time
             ), f"Shutdown took {shutdown_duration:.2f}s, expected < {max_shutdown_time}s"
 
-            # Wait for query process to finish
+            # Wait for query process to finish and verify it reported an error
             process.join(timeout=5.0)
-
-            # Query should have received an error
-            if not result_queue.empty():
-                result = result_queue.get_nowait()
-                assert result[0] == "error", f"Expected error on shutdown, got: {result}"
+            assert not process.is_alive(), "Query process should have exited after shutdown"
+            result = result_queue.get(timeout=1.0)
+            assert result[0] == "error", f"Expected error on shutdown, got: {result}"
 
         finally:
             if process.is_alive():
@@ -528,8 +551,13 @@ class TestGracefulShutdown:
         process, result_queue = start_long_query_process(uri, LONG_RUNNING_ORDERBY_QUERY)
 
         try:
-            # Wait for query to start
-            time.sleep(0.5)
+            # Wait until the query is confirmed active in SHOW TRANSACTIONS
+            check_driver = GraphDatabase.driver(uri)
+            try:
+                tx_id = wait_for_query_to_start(check_driver, "ORDER BY", timeout=10.0)
+            finally:
+                check_driver.close()
+            assert tx_id is not None, "ORDER BY query did not appear in SHOW TRANSACTIONS before shutdown"
 
             # Record shutdown start time
             shutdown_start = time.time()
@@ -554,13 +582,11 @@ class TestGracefulShutdown:
                 shutdown_duration < max_shutdown_time
             ), f"Shutdown took {shutdown_duration:.2f}s, expected < {max_shutdown_time}s"
 
-            # Wait for query process to finish
+            # Wait for query process to finish and verify it reported an error
             process.join(timeout=5.0)
-
-            # Query should have received an error
-            if not result_queue.empty():
-                result = result_queue.get_nowait()
-                assert result[0] == "error", f"Expected error on shutdown, got: {result}"
+            assert not process.is_alive(), "Query process should have exited after shutdown"
+            result = result_queue.get(timeout=1.0)
+            assert result[0] == "error", f"Expected error on shutdown, got: {result}"
 
         finally:
             if process.is_alive():
@@ -576,8 +602,13 @@ class TestGracefulShutdown:
         process, result_queue = start_long_query_process(uri, LONG_RUNNING_AGGREGATION_QUERY)
 
         try:
-            # Wait for query to start
-            time.sleep(0.5)
+            # Wait until the query is confirmed active in SHOW TRANSACTIONS
+            check_driver = GraphDatabase.driver(uri)
+            try:
+                tx_id = wait_for_query_to_start(check_driver, "TestNode", timeout=10.0)
+            finally:
+                check_driver.close()
+            assert tx_id is not None, "Aggregation query did not appear in SHOW TRANSACTIONS before SIGKILL"
 
             # Record kill time
             kill_start = time.time()
@@ -646,23 +677,24 @@ class TestQueryTimeout:
         }
 
         interactive_mg_runner.start(config, instance_name)
-        runner = interactive_mg_runner.MEMGRAPH_INSTANCES[instance_name]
+        try:
+            runner = interactive_mg_runner.MEMGRAPH_INSTANCES[instance_name]
 
-        uri = f"bolt://localhost:{port}"
+            uri = f"bolt://localhost:{port}"
 
-        # Populate test data for long-running queries
-        populate_test_data(uri, LARGE_DATASET_SIZE)
+            # Populate test data for long-running queries
+            populate_test_data(uri, LARGE_DATASET_SIZE)
 
-        yield {
-            "runner": runner,
-            "config": config,
-            "instance_name": instance_name,
-            "port": port,
-            "uri": uri,
-            "timeout_sec": timeout_sec,
-        }
-
-        interactive_mg_runner.stop(config, instance_name, keep_directories=False)
+            yield {
+                "runner": runner,
+                "config": config,
+                "instance_name": instance_name,
+                "port": port,
+                "uri": uri,
+                "timeout_sec": timeout_sec,
+            }
+        finally:
+            interactive_mg_runner.stop(config, instance_name, keep_directories=False)
 
     def test_aggregation_query_timeout(self, timeout_instance):
         """Test that a parallel aggregation query is terminated when it exceeds the timeout."""
@@ -776,7 +808,7 @@ class TestQueryTimeout:
         try:
             start_time = time.time()
 
-            with pytest.raises((DatabaseError, TransientError)):
+            with pytest.raises((DatabaseError, TransientError)) as exc_info:
                 with driver.session() as session:
                     # Run a long aggregation query that should timeout
                     result = session.run(LONG_RUNNING_AGGREGATION_QUERY)
@@ -784,8 +816,15 @@ class TestQueryTimeout:
                     list(result)
 
             elapsed = time.time() - start_time
+            error_msg = str(exc_info.value).lower()
+            assert "timeout" in error_msg, (
+                f"Expected timeout error, got: {type(exc_info.value).__name__}: {exc_info.value}"
+            )
 
-            # Should have taken approximately timeout_sec (allow some buffer for processing)
+            # Should have waited roughly timeout_sec (neither an immediate unrelated error nor runaway)
+            assert elapsed >= timeout_sec * 0.8, (
+                f"Query failed too quickly ({elapsed:.2f}s) for {timeout_sec}s timeout"
+            )
             assert elapsed < timeout_sec + 5, f"Query took {elapsed:.2f}s, expected ~{timeout_sec}s timeout"
 
         finally:

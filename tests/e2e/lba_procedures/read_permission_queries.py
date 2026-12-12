@@ -18,10 +18,17 @@ import pytest
 match_query = "MATCH (n) RETURN n;"
 match_by_id_query = "MATCH (n) WHERE ID(n) >= 0 RETURN n;"
 
-match_by_label_query = "MATCH (n) RETURN n;"
-match_by_label_property_range_query = "MATCH (n) WHERE n.prop < 7 RETURN n;"
-match_by_label_property_value_query = "MATCH (n {prop: 5}) RETURN n;"
-match_by_label_property_query = "MATCH (n) WHERE n.prop IS NOT NULL RETURN n;"
+match_by_label_query = "MATCH (n:read_label) RETURN n;"
+match_by_label_property_range_query = "MATCH (n:read_label) WHERE n.prop < 7 RETURN n;"
+match_by_label_property_value_query = "MATCH (n:read_label {prop: 5}) RETURN n;"
+match_by_label_property_query = "MATCH (n:read_label) WHERE n.prop IS NOT NULL RETURN n;"
+
+expected_index_scans = {
+    match_by_label_query: "ScanAllByLabel (n :read_label)",
+    match_by_label_property_query: "ScanAllByLabelProperties (n :read_label {prop})",
+    match_by_label_property_range_query: "ScanAllByLabelProperties (n :read_label {prop})",
+    match_by_label_property_value_query: "ScanAllByLabelProperties (n :read_label {prop})",
+}
 
 
 read_node_without_index_operation_cases = [
@@ -42,9 +49,14 @@ read_node_with_index_operation_cases = [
     ["GRANT READ, UPDATE ON NODES CONTAINING LABELS * TO user;"],
     ["GRANT CREATE, READ, DELETE ON NODES CONTAINING LABELS :read_label TO user;"],
     ["GRANT CREATE, READ, DELETE ON NODES CONTAINING LABELS * TO user;"],
+    ["GRANT READ ON NODES CONTAINING LABELS :read_label_1 TO user;"],
+    [
+        "GRANT READ ON NODES CONTAINING LABELS :read_label TO user;",
+        "DENY * ON NODES CONTAINING LABELS :read_label_1 TO user;",
+    ],
 ]
 
-read_node_with_index_operation_cases_expected_sizes = [1, 3, 1, 3, 1, 3]
+read_node_with_index_operation_cases_expected_sizes = [3, 3, 3, 3, 3, 3, 1, 2]
 
 not_read_node_without_index_operation_cases = [
     [],
@@ -90,9 +102,17 @@ not_read_node_with_index_operation_cases = [
         "GRANT CREATE, READ, DELETE ON NODES CONTAINING LABELS * TO user;",
         "DENY * ON NODES CONTAINING LABELS :read_label TO user",
     ],
+    [
+        "GRANT READ, UPDATE ON NODES CONTAINING LABELS * TO user;",
+        "DENY * ON NODES CONTAINING LABELS :read_label_1 TO user",
+    ],
+    [
+        "GRANT CREATE, READ, DELETE ON NODES CONTAINING LABELS * TO user;",
+        "DENY * ON NODES CONTAINING LABELS :read_label_1 TO user",
+    ],
 ]
 
-not_read_node_with_index_operation_cases_expexted_sizes = [0, 0, 0, 0, 2, 0, 2]
+not_read_node_with_index_operation_cases_expexted_sizes = [0, 0, 0, 0, 0, 0, 0, 2, 2]
 
 
 def get_admin_cursor():
@@ -123,6 +143,12 @@ def execute_read_node_assertion(
         switch_db(user_cursor)
 
     for mq in queries:
+        if create_index:
+            expected_scan = expected_index_scans[mq]
+            plan = [row[0] for row in execute_and_fetch_all(user_cursor, f"EXPLAIN {mq}")]
+            assert any(expected_scan in step for step in plan), (
+                f"Expected {expected_scan!r} in plan for {mq!r}, got: {plan}"
+            )
         results = execute_and_fetch_all(user_cursor, mq)
         assert len(results) == expected_size
 

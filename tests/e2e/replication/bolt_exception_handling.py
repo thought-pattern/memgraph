@@ -187,6 +187,10 @@ def test_commit_succeeds_when_sync_replica_is_down_explicit_tx(connection, test_
     finally:
         driver.close()
 
+    # The down replica is the only instance missing the write; the healthy SYNC replica has it.
+    replica_2_cursor = connection(7689, "replica").cursor()
+    assert execute_and_fetch_all(replica_2_cursor, "MATCH (n:CommitWhenSyncDownExplicit) RETURN count(n)")[0][0] == 1
+
 
 def test_write_on_replica_is_client_error(connection, test_name):
     """

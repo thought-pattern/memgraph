@@ -10,6 +10,7 @@
 # licenses/APL.txt.
 
 from contextlib import suppress
+from datetime import datetime
 import multiprocessing
 from queue import Empty
 import sys
@@ -152,9 +153,15 @@ def test_busy_session_terminated(request):
 
     request.addfinalizer(ensure_long_query_stopped)
 
+    def long_query_running() -> bool:
+        return any(
+            row[0] == "busy_bob" and any("infinite_query.long_query" in query for query in row[2])
+            for row in execute_and_fetch_all(admin_cursor, "SHOW TRANSACTIONS")
+        )
+
     wait_until(
-        lambda: any(row[0] == "busy_bob" for row in execute_and_fetch_all(admin_cursor, "SHOW ACTIVE USERS INFO")),
-        message="busy_bob's session never showed up in SHOW ACTIVE USERS INFO",
+        long_query_running,
+        message="busy_bob's long query never appeared as running in SHOW TRANSACTIONS",
     )
     bob_uuid = get_session_uuid_by_username(admin_cursor, "busy_bob")
 
@@ -518,6 +525,18 @@ def test_database_scoped_admin_confined_to_own_tenant(request):
     is what proves the new check is *scoped* rather than merely denying.
     """
     superadmin_cursor = connect().cursor()
+    ddl_cursor = None
+
+    def on_exit():
+        drop_cursor = ddl_cursor if ddl_cursor is not None else superadmin_cursor
+        for db in ("tenant_a", "tenant_b"):
+            with suppress(mgclient.Error):
+                execute_and_fetch_all(drop_cursor, f"DROP DATABASE {db}")
+        for user in ("scoped_admin", "victim_a", "victim_b", "tenant_ddl_admin"):
+            with suppress(mgclient.Error):
+                execute_and_fetch_all(superadmin_cursor, f"DROP USER {user}")
+
+    request.addfinalizer(on_exit)
 
     # CREATE DATABASE needs MULTI_DATABASE_EDIT, which scoped_admin must not have -- so the tenant
     # DDL goes through a separate fully privileged user, as in test_force_abort_converges_after_
@@ -551,17 +570,6 @@ def test_database_scoped_admin_confined_to_own_tenant(request):
         execute_and_fetch_all(superadmin_cursor, f"CREATE USER {victim}")
         execute_and_fetch_all(superadmin_cursor, f"GRANT DATABASE {tenant} TO {victim}")
         execute_and_fetch_all(superadmin_cursor, f"GRANT MULTI_DATABASE_USE TO {victim}")
-
-    def on_exit():
-        for db in ("tenant_a", "tenant_b"):
-            try:
-                execute_and_fetch_all(ddl_cursor, f"DROP DATABASE {db}")
-            except mgclient.Error:
-                pass  # an earlier assertion failed and left a session parked inside the tenant
-        for user in ("scoped_admin", "victim_a", "victim_b", "tenant_ddl_admin"):
-            execute_and_fetch_all(superadmin_cursor, f"DROP USER {user}")
-
-    request.addfinalizer(on_exit)
 
     admin_connection = connect(username="scoped_admin", password="")
     admin_cursor = admin_connection.cursor()
@@ -890,9 +898,23 @@ def test_show_sessions_lists_and_terminate_by_listed_id(request):
         f"SHOW SESSIONS row must have 4 columns (session_id, username, database, login_timestamp), "
         f"got {len(victim_row)}: {victim_row!r}"
     )
-    session_id, username, _database, _login_timestamp = victim_row
+    session_id, username, database, login_timestamp = victim_row
     assert username == "show_victim"
     assert session_id != "", "SHOW SESSIONS must return a non-empty session_id for a live session"
+    expected_database = execute_and_fetch_all(victim_cursor, "SHOW DATABASE")[0][0]
+    assert database == expected_database, f"expected SHOW SESSIONS database {expected_database!r}, got {database!r}"
+    assert isinstance(login_timestamp, str) and login_timestamp != "", (
+        f"SHOW SESSIONS must return a non-empty login_timestamp, got {login_timestamp!r}"
+    )
+    datetime.strptime(login_timestamp, "%Y-%m-%d %H:%M:%S.%f")
+    active_user_rows = [
+        row for row in execute_and_fetch_all(superadmin_cursor, "SHOW ACTIVE USERS INFO") if row[1] == session_id
+    ]
+    assert len(active_user_rows) == 1, f"expected show_victim session {session_id!r} in SHOW ACTIVE USERS INFO"
+    assert login_timestamp == active_user_rows[0][2], (
+        f"SHOW SESSIONS login_timestamp {login_timestamp!r} did not match "
+        f"SHOW ACTIVE USERS INFO {active_user_rows[0][2]!r}"
+    )
 
     # --- Part 2: SHOW -> TERMINATE loop ----------------------------------------------------------
     # Feed the session_id obtained directly from SHOW SESSIONS into TERMINATE SESSIONS; the id must

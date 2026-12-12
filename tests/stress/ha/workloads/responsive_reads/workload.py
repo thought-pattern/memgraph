@@ -135,6 +135,7 @@ def run_workload() -> None:
 
     iterations = 0
     max_latency = 0.0
+    read_counts: dict[str, int] = {"SHOW INDEXES": 0, "SHOW METRICS": 0}
 
     num_labels = len(LABELS)
 
@@ -174,6 +175,9 @@ def run_workload() -> None:
             except SystemExit:
                 raise
             except Exception as e:
+                if qtype == QueryType.READ:
+                    print(f"  [Worker] FAIL: required read '{name}' failed: {e}")
+                    sys.exit(1)
                 print(f"  [Worker] WARNING: '{name}' failed: {e}")
                 time.sleep(0.5)
                 continue
@@ -181,6 +185,8 @@ def run_workload() -> None:
             latency = time.time() - t_step
             max_latency = max(max_latency, latency)
             iterations += 1
+            if qtype == QueryType.READ and name in read_counts:
+                read_counts[name] += 1
 
             if latency > MAX_READ_LATENCY_S:
                 print(
@@ -204,12 +210,20 @@ def run_workload() -> None:
         print(f"ERROR: Ingestion failed: {ingestion_error[0]}")
         sys.exit(1)
 
-    print(f"  [Worker] Finished: {iterations} steps in {elapsed:.1f}s (max latency: {max_latency:.3f}s)")
+    print(
+        f"  [Worker] Finished: {iterations} steps in {elapsed:.1f}s "
+        f"(max latency: {max_latency:.3f}s, reads: {read_counts})"
+    )
 
     print("  [User Worker] Cleaning up created users and roles...")
     _cleanup_users()
     with _user_lock:
         print(f"  [User Worker] Dropped {len(_created_users)} users and {len(_created_roles)} roles")
+
+    missing_reads = [name for name, count in read_counts.items() if count == 0]
+    if missing_reads:
+        print(f"ERROR: Required read probe(s) did not complete during ingestion: {missing_reads}")
+        sys.exit(1)
 
     print(f"\nAll done in {elapsed:.1f}s ({elapsed / 60:.1f} min)")
 

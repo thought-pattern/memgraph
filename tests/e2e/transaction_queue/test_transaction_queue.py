@@ -118,18 +118,39 @@ def test_show_transactions_database_column():
 
 
 def test_multitenant_transactions():
-    """Tests that show transactions work on another database"""
+    """Tests that SHOW TRANSACTIONS observes transactions running on another database."""
     test_cursor = connect().cursor()
     execute_and_fetch_all(test_cursor, "CREATE DATABASE testing")
     tx_connection = connect()
     tx_cursor = tx_connection.cursor()
     tx_process = multiprocessing.Process(
-        target=process_function, args=(tx_cursor, ["USE DATABASE testing", "MATCH (n) RETURN n"])
+        target=process_function, args=(tx_cursor, ["USE DATABASE testing", LONG_QUERY])
     )
     tx_process.start()
-    time.sleep(0.5)
-    show_transactions_test(test_cursor, 1)
-    # TODO Add SHOW TRANSACTIONS ON * that should return all transactions
+    try:
+        wait_for_query_count(test_cursor, LONG_QUERY, 1)
+        results = show_transactions_test(test_cursor, 2)
+        long_rows = [row for row in results if row[2] == [LONG_QUERY]]
+        show_rows = [row for row in results if row[2] == ["SHOW TRANSACTIONS"]]
+        assert len(long_rows) == 1
+        assert len(show_rows) == 1
+        assert long_rows[0][7] == "testing"
+        assert show_rows[0][7] == "memgraph"
+
+        execute_and_fetch_all(test_cursor, f"TERMINATE TRANSACTIONS '{long_rows[0][1]}'")
+        wait_for_transaction_count(test_cursor, 1)
+        tx_process.join(timeout=10)
+        assert not tx_process.is_alive()
+        assert tx_process.exitcode == 0
+    finally:
+        if tx_process.is_alive():
+            execute_and_fetch_all(test_cursor, 'TERMINATE TRANSACTIONS "*"')
+            tx_process.join(timeout=10)
+        if tx_process.is_alive():
+            tx_process.terminate()
+            tx_process.join()
+        tx_connection.close()
+        execute_and_fetch_all(test_cursor, "DROP DATABASE testing")
 
 
 def test_admin_has_one_transaction(request):
@@ -149,6 +170,7 @@ def test_admin_has_one_transaction(request):
     process = multiprocessing.Process(target=show_transactions_test, args=(admin_cursor, 1))
     process.start()
     process.join()
+    assert process.exitcode == 0
 
 
 def test_user_can_see_its_transaction(request):
@@ -170,6 +192,7 @@ def test_user_can_see_its_transaction(request):
     process = multiprocessing.Process(target=show_transactions_test, args=(user_cursor, 1))
     process.start()
     process.join()
+    assert process.exitcode == 0
     admin_cursor = connect(username="admin", password="").cursor()
 
 
@@ -668,7 +691,7 @@ def test_admin_killing_multiple_non_existing_transactions(request):
         assert results[i][1] == False  # not killed
 
 
-def test_user_killing_some_transactions():
+def test_user_killing_some_transactions(request):
     """Tests what happens when user can kill only some of the transactions given."""
     superadmin_cursor = connect().cursor()
     execute_and_fetch_all(superadmin_cursor, "CREATE USER admin")
@@ -681,6 +704,14 @@ def test_user_killing_some_transactions():
     admin_cursor = connect(username="admin", password="").cursor()
     execute_and_fetch_all(admin_cursor, "CREATE USER user2")
     execute_and_fetch_all(admin_cursor, "GRANT ALL PRIVILEGES TO user2")
+
+    def on_exit():
+        execute_and_fetch_all(superadmin_cursor, "DROP USER user2")
+        execute_and_fetch_all(superadmin_cursor, "DROP USER user1")
+        execute_and_fetch_all(superadmin_cursor, "DROP USER admin")
+
+    request.addfinalizer(on_exit)
+
     user_connection_1 = connect(username="user1", password="")
     user_cursor_1 = user_connection_1.cursor()
     user_connection_2 = connect(username="user2", password="")
@@ -711,12 +742,35 @@ def test_user_killing_some_transactions():
     else:
         execution_index = 1
     assert show_user_1_results[1 - execution_index][2] == ["CALL infinite_query.long_query() YIELD my_id RETURN my_id"]
-    # Connect with admin
-    time.sleep(0.5)
+
+    # Collect both transaction IDs via admin, then verify restricted user1 can terminate only its own.
+    wait_for_transaction_count(admin_cursor, 3)
     show_admin_results = show_transactions_test(admin_cursor, 3)
-    for show_admin_res in show_admin_results:
-        if show_admin_res[2] != "[SHOW TRANSACTIONS]":
-            execute_and_fetch_all(admin_cursor, f"TERMINATE TRANSACTIONS '{show_admin_res[1]}'")
+    non_show_rows = [row for row in show_admin_results if row[2] != ["SHOW TRANSACTIONS"]]
+    assert len(non_show_rows) == 2
+    user1_tx_id = next(row[1] for row in non_show_rows if row[0] == "user1")
+    user2_tx_id = next(row[1] for row in non_show_rows if row[0] == "user2")
+
+    user1_term_results = execute_and_fetch_all(
+        user_cursor_1_copy, f"TERMINATE TRANSACTIONS '{user1_tx_id}', '{user2_tx_id}'"
+    )
+    assert {row[0]: row[1] for row in user1_term_results} == {user1_tx_id: True, user2_tx_id: False}
+
+    # user1's transaction is gone while user2's transaction survived.
+    wait_for_transaction_count(admin_cursor, 2)
+    remaining_rows = [row for row in show_transactions_test(admin_cursor, 2) if row[2] != ["SHOW TRANSACTIONS"]]
+    assert len(remaining_rows) == 1
+    assert remaining_rows[0][1] == user2_tx_id
+
+    # Admin cleans up user2's surviving transaction without attempting to terminate SHOW TRANSACTIONS.
+    admin_term_results = execute_and_fetch_all(admin_cursor, f"TERMINATE TRANSACTIONS '{user2_tx_id}'")
+    assert admin_term_results == [(user2_tx_id, True)]
+
+    process_1.join(timeout=10)
+    process_2.join(timeout=10)
+    assert not process_1.is_alive() and process_1.exitcode == 0
+    assert not process_2.is_alive() and process_2.exitcode == 0
+    user_connection_1_copy.close()
     user_connection_1.close()
     user_connection_2.close()
 

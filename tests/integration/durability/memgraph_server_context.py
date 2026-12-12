@@ -4,6 +4,7 @@ from pathlib import Path
 import signal
 import socket
 import subprocess
+import tempfile
 import time
 
 
@@ -61,7 +62,23 @@ def memgraph_server(memgraph, data_dir: Path, port, logger, extra_args=None, tim
     ] + (extra_args if extra_args else [])
 
     logger.info("Starting Memgraph server...")
-    memgraph_proc = subprocess.Popen(memgraph_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stdout_file = tempfile.TemporaryFile()
+    stderr_file = tempfile.TemporaryFile()
+
+    def _read_outputs():
+        stdout_file.seek(0)
+        stderr_file.seek(0)
+        return (
+            stdout_file.read().decode(errors="replace"),
+            stderr_file.read().decode(errors="replace"),
+        )
+
+    try:
+        memgraph_proc = subprocess.Popen(memgraph_cmd, stdout=stdout_file, stderr=stderr_file)
+    except BaseException:
+        stdout_file.close()
+        stderr_file.close()
+        raise
 
     try:
         # Wait for the server to be ready
@@ -71,42 +88,66 @@ def memgraph_server(memgraph, data_dir: Path, port, logger, extra_args=None, tim
         # there is no durability result here to report on. The shutdown below
         # refuses in its own terms, one of which reads as though the recovered
         # data were wrong; going through it would name the wrong fault.
-        memgraph_proc.kill()
-        stdout, stderr = memgraph_proc.communicate()
+        if memgraph_proc.poll() is None:
+            memgraph_proc.kill()
+        memgraph_proc.wait()
+        stdout, stderr = _read_outputs()
+        stdout_file.close()
+        stderr_file.close()
         logger.error(
             f"Memgraph did not start, return code {memgraph_proc.returncode}\n\n"
-            f"Stdout:\n{stdout.decode(errors='replace')}\n\nStderr:\n{stderr.decode(errors='replace')}"
+            f"Stdout:\n{stdout}\n\nStderr:\n{stderr}"
         )
         raise
 
+    body_exc = None
     try:
         yield memgraph_proc  # Give control back to the caller within the context
+    except BaseException as exc:
+        body_exc = exc
+        raise
     finally:
-        stdout, stderr = None, None
-
-        # Cleanup: send SIGINT to Memgraph to shut it down
-        logger.info("Shutting down Memgraph server...")
-        memgraph_proc.send_signal(signal.SIGINT)
-
+        shutdown_error = None
         try:
-            stdout, stderr = memgraph_proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            logger.error("Memgraph process is still running after terminate, force kill.")
-            memgraph_proc.kill()
+            # Cleanup: send SIGINT to Memgraph to shut it down
+            logger.info("Shutting down Memgraph server...")
+            if memgraph_proc.poll() is None:
+                memgraph_proc.send_signal(signal.SIGINT)
+
             try:
-                stdout, stderr = memgraph_proc.communicate(timeout=3)
-                raise RuntimeError(
-                    f"Memgraph process had to be killed, durability maybe incorrect\n\nStdout:\n{stdout.decode()}\n\nStderr:\n{stderr.decode()}"
-                )
+                memgraph_proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                raise RuntimeError("Memgraph process is in bad state and could not be killed.")
+                logger.error("Memgraph process is still running after terminate, force kill.")
+                memgraph_proc.kill()
+                try:
+                    memgraph_proc.wait(timeout=3)
+                    stdout, stderr = _read_outputs()
+                    shutdown_error = RuntimeError(
+                        f"Memgraph process had to be killed, durability maybe incorrect\n\nStdout:\n{stdout}\n\nStderr:\n{stderr}"
+                    )
+                except subprocess.TimeoutExpired:
+                    shutdown_error = RuntimeError("Memgraph process is in bad state and could not be killed.")
 
-        if memgraph_proc.returncode is None:
-            raise RuntimeError("Memgraph process did not terminate properly (possibly hung after kill).")
+            if shutdown_error is None:
+                if memgraph_proc.returncode is None:
+                    shutdown_error = RuntimeError(
+                        "Memgraph process did not terminate properly (possibly hung after kill)."
+                    )
+                elif memgraph_proc.returncode != 0:
+                    stdout, stderr = _read_outputs()
+                    shutdown_error = RuntimeError(
+                        f"Memgraph exited with non-zero return code: {memgraph_proc.returncode}\n\nStdout:\n{stdout}\n\nStderr:\n{stderr}"
+                    )
+                else:
+                    logger.info(f"Memgraph process finished with return code: {memgraph_proc.returncode}")
+        finally:
+            stdout_file.close()
+            stderr_file.close()
 
-        if memgraph_proc.returncode != 0:
-            raise RuntimeError(
-                f"Memgraph exited with non-zero return code: {memgraph_proc.returncode}\n\nStdout:\n{stdout.decode()}\n\nStderr:\n{stderr.decode()}"
-            )
-
-        logger.info(f"Memgraph process finished with return code: {memgraph_proc.returncode}")
+        if shutdown_error is not None:
+            if body_exc is not None:
+                logger.error(f"Memgraph shutdown error after test failure: {shutdown_error}")
+                if hasattr(body_exc, "add_note"):
+                    body_exc.add_note(f"Memgraph shutdown diagnosis: {shutdown_error}")
+            else:
+                raise shutdown_error

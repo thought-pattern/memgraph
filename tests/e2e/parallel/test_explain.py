@@ -100,6 +100,26 @@ class TestParallelExplain:
             plan, required_operators=["P ScanAll", "P Aggregate", "OrderBy"], forbidden_operators=["P OrderBy"]
         )
 
+    def _extract_apply_subquery_branch(self, plan: list[str]) -> list[str]:
+        """Extract the nested subquery branch printed under an Apply operator."""
+        for idx, line in enumerate(plan):
+            for marker in ("* Apply", "P Apply"):
+                pos = line.find(marker)
+                if pos != -1:
+                    prefix = line[:pos]
+                    branch_marker = f"{prefix}|\\"
+                    subquery_prefix = f"{prefix}| "
+                    if idx + 1 >= len(plan) or not plan[idx + 1].startswith(branch_marker):
+                        continue
+                    branch_lines = []
+                    for candidate in plan[idx + 2 :]:
+                        if candidate.startswith(subquery_prefix):
+                            branch_lines.append(candidate)
+                        else:
+                            break
+                    return branch_lines
+        return []
+
     def test_parallel_subquery(self):
         """
         Corresponds to BranchedSubqueries / NestedSubqueries structure
@@ -112,14 +132,10 @@ class TestParallelExplain:
         # USING PARALLEL EXECUTION MATCH (n) CALL { MATCH (m) RETURN count(m) as c } RETURN c
         query = "USING PARALLEL EXECUTION MATCH (n) CALL { MATCH (m) RETURN count(m) as c } RETURN c"
         plan = self._get_explain_plan(query)
-        # The main query might scan serial, but subquery should be parallel?
-        # Actually unit test 'BranchedSubqueries' expects ExpectScanAll (serial outer) and ExpectApply(subquery_plan (parallel))
-        # But 'NesetedSubqueries' (typo in C++) expects parallel subquery.
-
-        # We check if *ScanAll* (serial) AND *P ScanAll* (parallel inside subquery) might coexist or just P ScanAll.
-        # If the outer match is parallelized, good. If not, good.
-        # Let's just check that we see P ScanAll somewhere.
-        self._verify_plan_contains(plan, ["P ScanAll"])
+        plan_text = "\n".join(plan)
+        subquery_branch = self._extract_apply_subquery_branch(plan)
+        assert subquery_branch, f"Expected Apply subquery branch in plan.\nFull Plan:\n{plan_text}"
+        self._verify_plan_contains(subquery_branch, ["P ScanAll"])
 
     def test_write_inhibits_parallel(self):
         """

@@ -15,6 +15,11 @@ from common import serialization
 import pytest
 
 
+def _fetch_edges(serialization):
+    rows = serialization.query("MATCH (a)-[r]->(b) RETURN labels(a), type(r), labels(b)")
+    return sorted((tuple(a), rel_type, tuple(b)) for a, rel_type, b in rows)
+
+
 def test_serialization_on_creating_edges(serialization):
     serialization.setup("CREATE (:L1), (:L2)")
 
@@ -24,6 +29,10 @@ def test_serialization_on_creating_edges(serialization):
     )
     assert passes == 2
     assert fails == 0
+    assert _fetch_edges(serialization) == [
+        (("L1",), "alfa", ("L2",)),
+        (("L1",), "bravo", ("L2",)),
+    ]
 
 
 def test_edge_creation_shared_from_vertex(serialization):
@@ -35,6 +44,10 @@ def test_edge_creation_shared_from_vertex(serialization):
     )
     assert passes == 2
     assert fails == 0
+    assert _fetch_edges(serialization) == [
+        (("V1",), "R1", ("V2",)),
+        (("V1",), "R2", ("V3",)),
+    ]
 
 
 def test_edge_creation_shared_to_vertex(serialization):
@@ -46,6 +59,10 @@ def test_edge_creation_shared_to_vertex(serialization):
     )
     assert passes == 2
     assert fails == 0
+    assert _fetch_edges(serialization) == [
+        (("V1",), "R1", ("V2",)),
+        (("V3",), "R2", ("V2",)),
+    ]
 
 
 def test_edge_creation_no_conflict(serialization):
@@ -57,6 +74,10 @@ def test_edge_creation_no_conflict(serialization):
     )
     assert passes == 2
     assert fails == 0
+    assert _fetch_edges(serialization) == [
+        (("V1",), "R1", ("V2",)),
+        (("V3",), "R2", ("V4",)),
+    ]
 
 
 def test_supernode_concurrent_edges(serialization):
@@ -73,6 +94,13 @@ def test_supernode_concurrent_edges(serialization):
     )
     assert passes == 5
     assert fails == 0
+    assert _fetch_edges(serialization) == [
+        (("V1",), "R1", ("V2",)),
+        (("V1",), "R2", ("V3",)),
+        (("V1",), "R3", ("V4",)),
+        (("V5",), "R4", ("V1",)),
+        (("V6",), "R5", ("V1",)),
+    ]
 
 
 if __name__ == "__main__":

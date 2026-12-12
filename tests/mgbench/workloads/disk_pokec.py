@@ -387,7 +387,7 @@ class Pokec(Workload):
     def benchmark__match__vertex_on_property(self):
         match self._vendor:
             case GraphVendors.MEMGRAPH | GraphVendors.NEO4J:
-                return ("MATCH (n:User {id: $id}) RETURN n", {"id": self._get_random_vertex()})
+                return ("MATCH (n {id: $id}) RETURN n", {"id": self._get_random_vertex()})
             case _:
                 raise Exception(f"Unknown vendor {self._vendor}")
 

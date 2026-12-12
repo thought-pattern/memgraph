@@ -23,11 +23,13 @@ with GraphDatabase.driver(URI, auth=AUTH) as client:
     )
 
     # Get the result
+    assert len(records) == 1 and records[0]["name"] == "John", f"Unexpected create records: {records}"
     for record in records:
         print(record["name"])
 
-    # Print the query counters
+    # Print and verify the query counters
     print(summary.counters)
+    assert summary.counters.nodes_created == 1, f"Expected 1 node created, got {summary.counters.nodes_created}"
 
     # Find a user John in the database
     records, summary, keys = client.execute_query(
@@ -37,6 +39,9 @@ with GraphDatabase.driver(URI, auth=AUTH) as client:
     )
 
     # Get the result
+    assert len(records) >= 1 and all(
+        record["name"] == "John" for record in records
+    ), f"Unexpected match records: {records}"
     for record in records:
         print(record["name"])
 

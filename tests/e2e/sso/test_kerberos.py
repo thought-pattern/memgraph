@@ -13,14 +13,14 @@ mock_gssapi.Credentials = MagicMock()
 mock_gssapi.SecurityContext = MagicMock()
 mock_gssapi.exceptions = ModuleType("gssapi.exceptions")
 mock_gssapi.exceptions.GSSError = type("GSSError", (Exception,), {})
-sys.modules["gssapi"] = mock_gssapi
-sys.modules["gssapi.exceptions"] = mock_gssapi.exceptions
 
 from kerberos import authenticate
 
 
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
+    monkeypatch.setitem(sys.modules, "gssapi", mock_gssapi)
+    monkeypatch.setitem(sys.modules, "gssapi.exceptions", mock_gssapi.exceptions)
     for var in list(os.environ.keys()):
         if var.startswith("MEMGRAPH_SSO_KERBEROS_") or var == "KRB5_KTNAME":
             monkeypatch.delenv(var, raising=False)
@@ -303,8 +303,9 @@ def test_ldap_error_paths(monkeypatch, bound, search_responses, expected_err):
     assert expected_err in result["errors"]
 
 
-def test_username_field_principal_no_realm(monkeypatch):
-    _setup_env(monkeypatch, {"MEMGRAPH_SSO_KERBEROS_USERNAME_FIELD": "name"})
+@pytest.mark.parametrize("username_field", ["principal", "name"])
+def test_username_field_no_realm(monkeypatch, username_field):
+    _setup_env(monkeypatch, {"MEMGRAPH_SSO_KERBEROS_USERNAME_FIELD": username_field})
     _setup_mock_ctx("david")
 
     result = authenticate(response=TOKEN, scheme="kerberos")

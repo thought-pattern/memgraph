@@ -55,10 +55,18 @@ import pytest
         },
         {
             "name": "successful_with_id_token_username",
-            "access_token": {"token": {"sub": "sub-field", "username": "username", "roles": "test-role", "groups": "test-role"}},
-            "id_token": {"token": {"sub": "sub-field"}},
+            "access_token": {
+                "token": {
+                    "oid": "user-oid",
+                    "sub": "access-sub-field",
+                    "username": "username",
+                    "roles": "test-role",
+                    "groups": "test-role",
+                }
+            },
+            "id_token": {"token": {"oid": "user-oid", "sub": "id-sub-field"}},
             "config": {"role_mapping": {"test-role": ["admin"]}, "username": "id:sub", "use_id_token": True},
-            "expected": {"authenticated": True, "roles": ["admin"], "username": "sub-field"},
+            "expected": {"authenticated": True, "roles": ["admin"], "username": "id-sub-field"},
         },
         {
             "name": "successful_with_access_token_username",

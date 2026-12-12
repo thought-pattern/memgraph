@@ -51,7 +51,7 @@ def collect_snapshot_and_wal(test_dir, memgraph, mgconsole, port, force):
             try:
                 logger.info(f"Piping {cypher_file} into mgconsole...")
                 subprocess.run(
-                    [mgconsole],
+                    [mgconsole, "--host", "127.0.0.1", "--port", str(port)],
                     stdin=input_cypher,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,

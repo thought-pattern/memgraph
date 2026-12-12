@@ -51,15 +51,26 @@ def main(pr_number: str, branch_name: str):
                 # Parse the response to extract the comment ID
                 try:
                     response_data = json.loads(response_text)
-                    comment_id = response_data.get("id")
-                    if comment_id:
-                        print(f"🔗 Comment ID: {comment_id}")
-                        # Output the ID in a format that can be captured by shell
-                        print(f"COMMENT_ID={comment_id}")
-                    else:
-                        print("⚠️  Warning: Could not extract comment ID from response")
                 except json.JSONDecodeError as e:
-                    print(f"⚠️  Warning: Could not parse response JSON: {e}")
+                    print(f"❌ Error: Could not parse response JSON: {e}", file=sys.stderr)
+                    sys.exit(1)
+
+                if not isinstance(response_data, dict):
+                    print("❌ Error: Unexpected response payload type; expected JSON object", file=sys.stderr)
+                    sys.exit(1)
+
+                comment_id = response_data.get("id")
+                valid_id = (
+                    (isinstance(comment_id, int) and not isinstance(comment_id, bool) and comment_id > 0)
+                    or (isinstance(comment_id, str) and comment_id.isdigit() and int(comment_id) > 0)
+                )
+                if valid_id:
+                    print(f"🔗 Comment ID: {comment_id}")
+                    # Output the ID in a format that can be captured by shell
+                    print(f"COMMENT_ID={comment_id}")
+                else:
+                    print(f"❌ Error: Invalid or missing comment ID in response: {comment_id!r}", file=sys.stderr)
+                    sys.exit(1)
             else:
                 print(f"❌ Failed to post comment: {status_code}")
                 print(response_text)

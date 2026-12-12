@@ -48,7 +48,7 @@ def test_small_file_nodes():
         tags: row.tags, scores: row.scores, numbers: row.numbers, mixed: row.mixed, \
         nested: row.nested, data: row.data, empty: row.empty, matrix: row.matrix, \
         items: row.items, prices: row.prices, quantities: row.quantities, deep: row.deep, \
-        values: row.values, floats: row.flaots, strings: row.strings, combo: row.combo, \
+        values: row.values, floats: row.floats, strings: row.strings, combo: row.combo, \
         metadata: row.metadata, config: row.config, person: row.person, nested_2: row.nested_2, \
         mixed_2: row.mixed_2, stats: row.stats, empty_2: row.empty_2, location: row.location, \
         product: row.product, complex: row.complex}})"
@@ -63,11 +63,29 @@ def test_small_file_nodes():
     address_type = execute_and_fetch_all(cursor, "match (n) return valueType(n.address)")[0][0]
     assert address_type == "STRING" or address_type == "NULL"
     # Big integer is converted to string if larger than int64_t
-    big_val_type = execute_and_fetch_all(cursor, "match (n) return valueType(n.id)")[0][0]
-    assert big_val_type == "INTEGER" or big_val_type == "STRING"
+    assert execute_and_fetch_all(cursor, "match (n:N) where n.id = 3 return valueType(n.balance), n.balance")[0] == (
+        "INTEGER",
+        9223372036854775807,
+    )
+    assert execute_and_fetch_all(cursor, "match (n:N) where n.id = 4 return valueType(n.balance), n.balance")[0] == (
+        "STRING",
+        "18446744073709551615",
+    )
+    assert execute_and_fetch_all(cursor, "match (n:N) where n.id = 5 return valueType(n.balance), n.balance")[0] == (
+        "STRING",
+        "99999999999999999999999999999",
+    )
 
     assert execute_and_fetch_all(cursor, "match (n:N) where n.id = 101 return valueType(n.tags)")[0][0] == "LIST"
     assert execute_and_fetch_all(cursor, "match (n:N) where n.id = 103 return n.data")[0][0][1] == 200.5
+    assert execute_and_fetch_all(cursor, "match (n:N) where n.id = 108 return n.floats")[0][0] == [
+        0.0,
+        -1.5,
+        2.7,
+        3.14159,
+        -99.99,
+        123.456,
+    ]
     assert execute_and_fetch_all(cursor, "match (n:N) where n.id = 110 return n.combo")[0][0][0] == ["a", "b"]
 
     assert execute_and_fetch_all(cursor, "match (n:N) where n.id = 111 return valueType(n.metadata)")[0][0] == "MAP"

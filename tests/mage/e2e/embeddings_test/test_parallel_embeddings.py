@@ -101,7 +101,8 @@ class TestParallelEmbeddings:
                 r = fut.result()
                 assert r["success"] is True, f"Worker {w} failed"
                 assert r["num"] == 5
-                assert r["dim"] == EXPECTED_DIMENSION
+                assert r["dims"] == [EXPECTED_DIMENSION] * 5
+                assert r["dimension"] == EXPECTED_DIMENSION
 
 
 def _run_batch_query(texts: list) -> dict:
@@ -115,7 +116,7 @@ def _run_batch_query(texts: list) -> dict:
         "YIELD success, embeddings, dimension "
         "RETURN success, "
         "       size(embeddings) AS num, "
-        "       size(embeddings[0]) AS dim, "
+        "       [e IN embeddings | size(e)] AS dims, "
         "       dimension",
         {"texts": texts},
     )
@@ -124,6 +125,6 @@ def _run_batch_query(texts: list) -> dict:
     return {
         "success": row[0],
         "num": row[1],
-        "dim": row[2],
+        "dims": row[2],
         "dimension": row[3],
     }

@@ -47,6 +47,7 @@ this counter has advanced by one.
 import argparse
 from multiprocessing import Event, Process
 from os import kill
+import sys
 from time import sleep
 from uuid import uuid4
 
@@ -55,7 +56,7 @@ import mgclient
 shutdown = Event()
 
 
-def forward_progress(args):
+def forward_progress(args, shutdown_event=shutdown):
     conn = mgclient.connect(host=args.host, port=args.port)
     conn.autocommit = True
     cursor = conn.cursor()
@@ -68,7 +69,7 @@ def forward_progress(args):
     counter = 0
 
     for i in range(args.ops):
-        if shutdown.is_set():
+        if shutdown_event.is_set():
             return
         try:
             cursor.execute(
@@ -82,13 +83,15 @@ def forward_progress(args):
             ret = cursor.fetchall()
             if len(ret) != 1:
                 print("expected there to be exactly one Vsn associated with this counter, but we got:", ret)
-                shutdown.set()
+                shutdown_event.set()
+                sys.exit(1)
             counter += 1
             continue
         except mgclient.DatabaseError as e:
             if not "failed to receive" in str(e):
                 print("encountered unexpected exception:", str(e))
-                shutdown.set()
+                shutdown_event.set()
+                sys.exit(1)
         except mgclient.InterfaceError as e:
             assert "bad session" in str(e)
 
@@ -119,9 +122,15 @@ if __name__ == "__main__":
         args.ops = 2**64
 
     for i in range(args.concurrency):
-        child = Process(target=forward_progress, args=(args,))
+        child = Process(target=forward_progress, args=(args, shutdown))
         child.start()
         children.append(child)
 
+    failed = False
     for child in children:
         child.join()
+        if child.exitcode != 0:
+            failed = True
+
+    if failed or shutdown.is_set():
+        sys.exit(1)

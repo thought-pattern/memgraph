@@ -128,14 +128,20 @@ def wait_for_server(endpoint: str, username: str, password: str, timeout: float 
     """Poll until the server responds to a simple query."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        drv = None
         try:
             drv = make_driver(endpoint, username, password)
             with drv.session() as sess:
                 run_query(sess, "RETURN 1 AS ok")
-            drv.close()
             return
         except Exception:
             time.sleep(0.2)
+        finally:
+            if drv is not None:
+                try:
+                    drv.close()
+                except Exception:
+                    pass
     sys.exit(f"FATAL: server at {endpoint} did not become ready within {timeout}s")
 
 
@@ -318,7 +324,7 @@ def reader_worker(
                     if is_transient(exc):
                         time.sleep(RETRY_SLEEP)
                         continue
-                    break
+                    raise
     finally:
         drv.close()
     print(f"  [reader-{worker_id}] performed {ops} read ops", flush=True)

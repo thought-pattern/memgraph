@@ -29,11 +29,18 @@ from mgp import (
 
 from mage.export_import_util.parameters import Parameter
 from mage.export_import_util.temporal import (
+    TEMPORAL_TAG_DATE,
+    TEMPORAL_TAG_DURATION,
+    TEMPORAL_TAG_LOCALDATETIME,
+    TEMPORAL_TAG_LOCALTIME,
+    TEMPORAL_TAG_MAP,
+    TEMPORAL_TYPE_KEY,
+    TEMPORAL_VALUE_KEY,
     convert_to_isoformat,
     convert_to_isoformat_graphML,
 )
 
-# Exact body of str(timedelta), which convert_to_isoformat writes inside duration(...): "[-]D day[s], H:MM:SS[.ffffff]".
+# Exact body of str(timedelta), which convert_to_isoformat writes for duration values: "[-]D day[s], H:MM:SS[.ffffff]".
 TIMEDELTA_TEXT = re_compile(r"(?:(-?\d+) days?, )?(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{6}))?")
 
 DEFAULT_CYPHER_IMPORT_CONFIG = {}
@@ -48,6 +55,7 @@ CYPHER_IMPORT_CONFIG_TYPES = {
     "database": str,
     "db": str,
     "startLine": int,
+    "startStatement": int,
 }
 
 # GraphML boolean data: the XML Schema lexical forms plus the exporter's str(bool) spelling.
@@ -187,33 +195,35 @@ def parse_timedelta_text(text: str) -> timedelta:
     return value
 
 
-TEMPORAL_DECODERS = (
-    (Parameter.DURATION.value, parse_timedelta_text),
-    (Parameter.LOCALTIME.value, time.fromisoformat),
-    (Parameter.LOCALDATETIME.value, datetime.fromisoformat),
-    (Parameter.DATE.value, date.fromisoformat),
-)
+TEMPORAL_DECODERS = {
+    TEMPORAL_TAG_DURATION: parse_timedelta_text,
+    TEMPORAL_TAG_LOCALTIME: time.fromisoformat,
+    TEMPORAL_TAG_LOCALDATETIME: datetime.fromisoformat,
+    TEMPORAL_TAG_DATE: date.fromisoformat,
+}
 
 
 def convert_from_isoformat(encoded: object):
     """
-    Decodes the typed temporal wrappers convert_to_isoformat writes. A value is decoded only when re-encoding it
-    reproduces the string exactly; any other string, including one that merely starts with a wrapper name, stays an
-    ordinary string.
+    Decodes the explicit typed temporal objects convert_to_isoformat writes, plus escaped maps and nested
+    collections. Ordinary strings are never interpreted as temporal values regardless of spelling.
     """
-    if not isinstance(encoded, str) or not encoded.endswith(")"):
+    if isinstance(encoded, list):
+        return [convert_from_isoformat(item) for item in encoded]
+    if not isinstance(encoded, dict):
         return encoded
-    for prefix, decode in TEMPORAL_DECODERS:
-        if not encoded.startswith(prefix):
-            continue
-        try:
-            value = decode(encoded[len(prefix) : -1])
-        except ValueError:
-            return encoded
-        if convert_to_isoformat(value) != encoded:
-            return encoded
-        return value
-    return encoded
+    if len(encoded) == 2 and TEMPORAL_TYPE_KEY in encoded and TEMPORAL_VALUE_KEY in encoded:
+        tag = encoded.get(TEMPORAL_TYPE_KEY)
+        raw_value = encoded.get(TEMPORAL_VALUE_KEY)
+        if tag == TEMPORAL_TAG_MAP and isinstance(raw_value, dict):
+            return {key: convert_from_isoformat(item) for key, item in raw_value.items()}
+        decode = TEMPORAL_DECODERS.get(tag)
+        if decode is not None and isinstance(raw_value, str):
+            value = decode(raw_value)
+            if convert_to_isoformat(value) != encoded:
+                raise ValueError(f"Non-canonical temporal encoding: {encoded!r}")
+            return value
+    return {key: convert_from_isoformat(item) for key, item in encoded.items()}
 
 
 def import_vertex(ctx: mgp_ProcCtx, properties: dict[str, object], labels: list[str]):
@@ -271,6 +281,7 @@ def admit_cypher_import_config(config: mgp_Map, ctx: object = None) -> dict:
         "encrypted": MG_ENCRYPTED,
         "database": "",
         "startLine": 1,
+        "startStatement": 1,
     }
     for key, value in raw_cfg.items():
         if key not in CYPHER_IMPORT_CONFIG_TYPES:
@@ -293,6 +304,10 @@ def admit_cypher_import_config(config: mgp_Map, ctx: object = None) -> dict:
         raise ValueError(f"Cypher import config 'port' must be a TCP port, received {settings.get('port', 0)!r}.")
     if settings.get("startLine", 1) < 1:
         raise ValueError(f"Cypher import config 'startLine' must be at least 1, received {settings.get('startLine', 1)!r}.")
+    if settings.get("startStatement", 1) < 1:
+        raise ValueError(
+            f"Cypher import config 'startStatement' must be at least 1, received {settings.get('startStatement', 1)!r}."
+        )
     return settings
 
 
@@ -304,7 +319,8 @@ def cypher(ctx: mgp_ProcCtx, path: str, config: mgp_Map = DEFAULT_CYPHER_IMPORT_
     A procedure cannot run Cypher inside its calling transaction, so the statements run on a separate Bolt connection
     to the configured target and each commits on its own (index, constraint and trigger statements cannot share a
     transaction with data). The calling transaction does not own or roll back those writes. If a statement fails, the
-    error reports how many statements were committed and the line to resume from; the connection is always closed.
+    error reports how many statements were committed and the 1-based statement index to resume from; the connection is
+    always closed.
 
     Parameters
     ----------
@@ -313,7 +329,8 @@ def cypher(ctx: mgp_ProcCtx, path: str, config: mgp_Map = DEFAULT_CYPHER_IMPORT_
     config : Map
         host, port, username, password, encrypted, database: the receiving Memgraph instance and optional database;
             omitted keys use GQLAlchemy's MG_HOST/MG_PORT/MG_USERNAME/MG_PASSWORD/MG_ENCRYPT environment configuration.
-        startLine (int) = 1: first statement start line to execute, for resuming after a reported failure.
+        startLine (int) = 1: first statement start line to execute.
+        startStatement (int) = 1: first 1-based statement index to execute, for resuming unambiguously after a failure.
     """
     if config is DEFAULT_CYPHER_IMPORT_CONFIG:
         config = DEFAULT_CYPHER_IMPORT_CONFIG.copy()
@@ -321,6 +338,7 @@ def cypher(ctx: mgp_ProcCtx, path: str, config: mgp_Map = DEFAULT_CYPHER_IMPORT_
     target = f"{settings.get('host', '')}:{settings.get('port', 0)}"
     database = settings.get("database", "")
     start_line = settings.get("startLine", 1)
+    start_statement = settings.get("startStatement", 1)
 
     try:
         with open(path, "r", encoding="utf-8") as file:
@@ -351,8 +369,8 @@ def cypher(ctx: mgp_ProcCtx, path: str, config: mgp_Map = DEFAULT_CYPHER_IMPORT_
                 cursor.fetchall()
             except mgclient_Error as err:
                 raise RuntimeError(f"Cypher import could not select database {database!r} on {target}: {err}") from err
-        for line_number, statement in statements:
-            if line_number < start_line:
+        for statement_index, (line_number, statement) in enumerate(statements, start=1):
+            if statement_index < start_statement or line_number < start_line:
                 continue
             ctx.check_must_abort()
             cursor = connection.cursor()
@@ -361,9 +379,9 @@ def cypher(ctx: mgp_ProcCtx, path: str, config: mgp_Map = DEFAULT_CYPHER_IMPORT_
                 cursor.fetchall()
             except mgclient_Error as err:
                 raise RuntimeError(
-                    f"Cypher import into {target} failed at line {line_number}: {err}. {committed} statement(s) from line "
-                    f"{start_line} were already committed and remain; fix the statement and rerun with config "
-                    f"{{startLine: {line_number}}} to resume."
+                    f"Cypher import into {target} failed at statement {statement_index} (line {line_number}): {err}. "
+                    f"{committed} statement(s) were already committed and remain; fix the statement and rerun with "
+                    f"config {{startStatement: {statement_index}}} to resume."
                 ) from err
             committed += 1
     finally:
@@ -473,22 +491,36 @@ def find_node(ctx: mgp_ProcCtx, label: str, prop_key: str, prop_value: object) -
     return vertex_id
 
 
-def resolve_graphml_endpoint(ctx: mgp_ProcCtx, endpoint: str, lookup: dict, real_ids: dict) -> int:
+def resolve_graphml_endpoint(
+    ctx: mgp_ProcCtx,
+    endpoint: str,
+    lookup: dict,
+    real_ids: dict,
+    external_ids: dict | None = None,
+) -> int:
     """
     Resolves a GraphML edge endpoint to a Memgraph vertex id: a node of this document, else the one existing vertex
     the configured source/target lookup selects, else (no lookup configured) an explicitly written internal vertex id.
+    Document node ids stay separate from external lookup matches, which are cached per (label, property, endpoint).
     """
     vertex_id = real_ids.get(endpoint, -1)
     if vertex_id >= 0:
         return vertex_id
     if lookup:
-        vertex_id = find_node(ctx, lookup.get("label", ""), lookup.get("id", "id"), endpoint)
-    elif endpoint.isascii() and endpoint.isdigit():
-        vertex_id = int(endpoint)
-    else:
-        raise KeyError(f"GraphML edge endpoint {endpoint!r} is neither a node of this document nor an internal vertex id.")
-    real_ids[endpoint] = vertex_id
-    return vertex_id
+        label = lookup.get("label", "")
+        prop_key = lookup.get("id", "id")
+        cache_key = (label, prop_key, endpoint)
+        if external_ids is not None:
+            cached_id = external_ids.get(cache_key, -1)
+            if cached_id >= 0:
+                return cached_id
+        vertex_id = find_node(ctx, label, prop_key, endpoint)
+        if external_ids is not None:
+            external_ids[cache_key] = vertex_id
+        return vertex_id
+    if endpoint.isascii() and endpoint.isdigit():
+        return int(endpoint)
+    raise KeyError(f"GraphML edge endpoint {endpoint!r} is neither a node of this document nor an internal vertex id.")
 
 
 def cast_element(text: str, type_name: str) -> object:
@@ -642,6 +674,7 @@ def graphml(
         keys.update({key.attrib.get("id", ""): working_key})
 
     real_ids = dict()
+    external_ids = dict()
 
     for node in root.findall(".//graphml:node", namespace):
         labels = []
@@ -718,16 +751,18 @@ def graphml(
 
         source = rel.attrib.get("source", "")
         target = rel.attrib.get("target", "")
-        resolve_graphml_endpoint(ctx, source, config.get("source", {}), real_ids)
-        resolve_graphml_endpoint(ctx, target, config.get("target", {}), real_ids)
+        source_vertex_id = resolve_graphml_endpoint(ctx, source, config.get("source", {}), real_ids, external_ids)
+        target_vertex_id = resolve_graphml_endpoint(ctx, target, config.get("target", {}), real_ids, external_ids)
 
+        source_key = ("source", source)
+        target_key = ("target", target)
         import_edge(
             ctx,
             properties,
-            source,
-            target,
+            source_key,
+            target_key,
             rel_type,
-            real_ids,
+            {source_key: source_vertex_id, target_key: target_vertex_id},
         )
 
     computed_return_value = mgp_Record(status="success")

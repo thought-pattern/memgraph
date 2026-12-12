@@ -9,6 +9,8 @@
 # by the Apache License, Version 2.0, included in the file
 # licenses/APL.txt.
 
+import signal
+import threading
 import time
 import typing
 
@@ -54,6 +56,38 @@ def get_session_uuid_by_username(
     return candidates[0]
 
 
+class _PollTimeout(Exception):
+    pass
+
+
+def _run_with_timeout(remaining: float, fn: typing.Callable[[], typing.Any]) -> typing.Any:
+    if remaining <= 0:
+        raise _PollTimeout()
+    if not hasattr(signal, "SIGALRM") or threading.current_thread() is not threading.main_thread():
+        return fn()
+
+    timed_out = False
+
+    def _on_alarm(_signum, _frame):
+        nonlocal timed_out
+        timed_out = True
+        raise _PollTimeout()
+
+    previous_handler = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.siginterrupt(signal.SIGALRM, True)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        try:
+            return fn()
+        except Exception:
+            if timed_out:
+                raise _PollTimeout()
+            raise
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+
+
 def wait_until(
     predicate: typing.Callable[[], bool],
     timeout: float = 10.0,
@@ -64,11 +98,19 @@ def wait_until(
 
     Never hangs: every call site gets a hard, explicit deadline instead of relying on a fixed sleep.
     """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if predicate():
-            return
-        time.sleep(interval)
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            if _run_with_timeout(remaining, predicate):
+                return
+        except _PollTimeout:
+            break
+        sleep_time = min(interval, deadline - time.monotonic())
+        if sleep_time > 0:
+            time.sleep(sleep_time)
     pytest.fail(message)
 
 
@@ -81,6 +123,11 @@ def assert_connection_alive(cursor: mgclient.Cursor) -> None:
     assert execute_and_fetch_all(cursor, "RETURN 1") == [(1,)]
 
 
+def _is_closed_session_error(exc: mgclient.InterfaceError) -> bool:
+    message = str(exc).lower()
+    return "bad session" in message or "session closed" in message
+
+
 def wait_until_terminated(cursor: mgclient.Cursor, timeout: float = 10.0) -> None:
     """Polls `cursor`'s connection until it is dead, or fails once `timeout` seconds elapse.
 
@@ -88,11 +135,47 @@ def wait_until_terminated(cursor: mgclient.Cursor, timeout: float = 10.0) -> Non
     session's own strand -- by the time TERMINATE SESSIONS returns its result rows, the socket may
     not be closed yet, so asserting death must poll instead of checking immediately.
     """
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
         try:
-            execute_and_fetch_all(cursor, "RETURN 1")
-        except mgclient.Error:
+            _run_with_timeout(remaining, lambda: execute_and_fetch_all(cursor, "RETURN 1"))
+            last_error = None
+        except _PollTimeout:
+            break
+        except mgclient.InterfaceError as exc:
+            if _is_closed_session_error(exc):
+                return
+            last_error = exc
+        except mgclient.OperationalError:
             return
-        time.sleep(0.1)
-    pytest.fail("connection was not terminated within the timeout")
+        except mgclient.DatabaseError as exc:
+            # pymgclient raises DatabaseError for both server-side query errors (leaving the session
+            # READY) and the first transport failure on a closed socket (transitioning the session to
+            # CONN_STATUS_BAD). A second call distinguishes the two: a dead session immediately raises
+            # InterfaceError("bad session") locally, while a live session does not.
+            probe_remaining = deadline - time.monotonic()
+            if probe_remaining <= 0:
+                last_error = exc
+                break
+            try:
+                _run_with_timeout(probe_remaining, lambda: execute_and_fetch_all(cursor, "RETURN 1"))
+                last_error = None
+            except _PollTimeout:
+                break
+            except mgclient.InterfaceError as probe_exc:
+                if _is_closed_session_error(probe_exc):
+                    return
+                last_error = probe_exc
+            except mgclient.OperationalError:
+                return
+            except mgclient.Error as probe_exc:
+                last_error = probe_exc
+        sleep_time = min(0.1, deadline - time.monotonic())
+        if sleep_time > 0:
+            time.sleep(sleep_time)
+    detail = f" (last non-disconnect error: {last_error!r})" if last_error is not None else ""
+    pytest.fail(f"connection was not terminated within the timeout{detail}")

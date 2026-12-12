@@ -166,37 +166,48 @@ def apply_fixes(args, tmpdir):
     if args.style:
         invocation.append("-style=" + args.style)
     invocation.append(tmpdir)
-    subprocess.call(invocation)
+    subprocess.check_call(invocation)
 
 
 def run_tidy(args, tmpdir, build_path, queue, lock, failed_files):
     """Takes filenames out of queue and runs clang-tidy on them."""
     while True:
         name = queue.get()
-        invocation = get_tidy_invocation(
-            name,
-            args.clang_tidy_binary,
-            args.checks,
-            tmpdir,
-            build_path,
-            args.header_filter,
-            args.allow_enabling_alpha_checkers,
-            args.extra_arg,
-            args.extra_arg_before,
-            args.quiet,
-            args.config,
-        )
+        failed = False
+        try:
+            invocation = get_tidy_invocation(
+                name,
+                args.clang_tidy_binary,
+                args.checks,
+                tmpdir,
+                build_path,
+                args.header_filter,
+                args.allow_enabling_alpha_checkers,
+                args.extra_arg,
+                args.extra_arg_before,
+                args.quiet,
+                args.config,
+            )
 
-        proc = subprocess.Popen(invocation, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        output, err = proc.communicate()
-        if proc.returncode != 0:
-            failed_files.append(name)
-        with lock:
-            sys.stdout.write(" ".join(invocation) + "\n" + output.decode("utf-8"))
-            if len(err) > 0:
-                sys.stdout.flush()
-                sys.stderr.write(err.decode("utf-8"))
-        queue.task_done()
+            proc = subprocess.Popen(invocation, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            output, err = proc.communicate()
+            if proc.returncode != 0:
+                failed = True
+            with lock:
+                sys.stdout.write(" ".join(invocation) + "\n" + output.decode("utf-8"))
+                if len(err) > 0:
+                    sys.stdout.flush()
+                    sys.stderr.write(err.decode("utf-8"))
+        except Exception as exc:
+            failed = True
+            with lock:
+                sys.stderr.write("Failed to run clang-tidy on %s: %s\n" % (name, exc))
+                sys.stderr.flush()
+        finally:
+            if failed:
+                with lock:
+                    failed_files.append(name)
+            queue.task_done()
 
 
 def main():

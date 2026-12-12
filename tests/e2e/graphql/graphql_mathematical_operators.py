@@ -6,14 +6,16 @@ import pytest
 
 
 @pytest.fixture
-def query_server() -> GraphQLServer:
-    return GraphQLServer("./mathematical_operators.js")
+def query_server():
+    server = GraphQLServer("./mathematical_operators.js")
+    setup_result = server.send_query("mutation { setup }")
+    assert server_returned_expected('{"data": {"setup": true}}', setup_result)
+    yield server
+    teardown_result = server.send_query("mutation { teardown }")
+    assert server_returned_expected('{"data": {"teardown": 4}}', teardown_result)
 
 
 def test_mutation_in__property(query_server):
-    setup_result = query_server.send_query("mutation { setup }")
-    assert server_returned_expected('{"data": {"setup": true}}', setup_result)
-
     query = dedent(
         """\
         mutation {
@@ -49,13 +51,8 @@ def test_mutation_in__property(query_server):
     ).strip()
     assert server_returned_expected(expected_result, gotten)
 
-    query_server.send_query("mutation { teardown }")
-
 
 def test_mutation_in_relationship_property(query_server):
-    setup_result = query_server.send_query("mutation { setup }")
-    assert server_returned_expected('{"data": {"setup": true}}', setup_result)
-
     query = dedent(
         """\
         mutation addRevenueMutation {
@@ -104,8 +101,6 @@ def test_mutation_in_relationship_property(query_server):
         """
     ).strip()
     assert server_returned_expected(expected_result, gotten)
-
-    query_server.send_query("mutation { teardown }")
 
 
 if __name__ == "__main__":

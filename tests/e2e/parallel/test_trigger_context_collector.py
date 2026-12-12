@@ -607,8 +607,10 @@ class TestTriggerPhases:
             """
         )
 
-        # Wait a bit for AFTER COMMIT trigger
-        time.sleep(0.5)
+        # Poll until the asynchronous AFTER COMMIT trigger writes its marker
+        assert wait_for_trigger(
+            self.memgraph, "TriggerResult"
+        ), "AFTER COMMIT trigger did not create TriggerResult marker within timeout"
 
         trigger_results = get_trigger_results(self.memgraph)
         assert len(trigger_results) == 1

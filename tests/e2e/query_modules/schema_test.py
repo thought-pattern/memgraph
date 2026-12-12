@@ -380,37 +380,17 @@ def test_node_type_properties1():
         cursor,
         "CREATE (d:Dog {name: 'Rex', owner: 'Carl'})-[l:LOVES]->(a:Activity {name: 'Running', location: 'Zadar'})",
     )
-    result = list(
-        execute_and_fetch_all(
-            cursor,
-            f"CALL schema.node_type_properties() YIELD nodeType, nodeLabels, propertyName, propertyTypes , mandatory RETURN nodeType, nodeLabels, propertyName, propertyTypes , mandatory ORDER BY propertyName, nodeLabels[0];",
-        )[0]
+    result = execute_and_fetch_all(
+        cursor,
+        "CALL schema.node_type_properties() YIELD nodeType, nodeLabels, propertyName, propertyTypes, mandatory "
+        "RETURN nodeType, nodeLabels, propertyName, propertyTypes, mandatory ORDER BY propertyName, nodeLabels[0];",
     )
-    assert (result) == [":`Activity`", ["Activity"], "location", ["String"], False]
-
-    result = list(
-        execute_and_fetch_all(
-            cursor,
-            f"CALL schema.node_type_properties() YIELD nodeType, nodeLabels, propertyName, propertyTypes , mandatory RETURN nodeType, nodeLabels, propertyName, propertyTypes , mandatory ORDER BY propertyName, nodeLabels[0];",
-        )[1]
-    )
-    assert (result) == [":`Activity`", ["Activity"], "name", ["String"], False]
-
-    result = list(
-        execute_and_fetch_all(
-            cursor,
-            f"CALL schema.node_type_properties() YIELD nodeType, nodeLabels, propertyName, propertyTypes , mandatory RETURN nodeType, nodeLabels, propertyName, propertyTypes , mandatory ORDER BY propertyName, nodeLabels[0];",
-        )[2]
-    )
-    assert (result) == [":`Dog`", ["Dog"], "name", ["String"], False]
-
-    result = list(
-        execute_and_fetch_all(
-            cursor,
-            f"CALL schema.node_type_properties() YIELD nodeType, nodeLabels, propertyName, propertyTypes , mandatory RETURN nodeType, nodeLabels, propertyName, propertyTypes , mandatory ORDER BY propertyName, nodeLabels[0];",
-        )[3]
-    )
-    assert (result) == [":`Dog`", ["Dog"], "owner", ["String"], False]
+    assert [list(row) for row in result] == [
+        [":`Activity`", ["Activity"], "location", ["String"], False],
+        [":`Activity`", ["Activity"], "name", ["String"], False],
+        [":`Dog`", ["Dog"], "name", ["String"], False],
+        [":`Dog`", ["Dog"], "owner", ["String"], False],
+    ]
 
 
 def test_node_type_properties2():
@@ -879,7 +859,7 @@ def test_node_type_properties_config_include_and_exclude_rels():
         cursor,
         """
         CREATE (d:Dog {name: 'Rex'})-[:LOVES]->(a:Activity {name: 'Running'})
-        CREATE (d2:Dog {name: 'Simba'})-[:LOVES]->(b:Activity {name: 'Walking'})
+        CREATE (d2:Dog {name: 'Simba', mood: 'grumpy'})-[:LOVES]->(b:Activity {name: 'Walking'})
         CREATE (d2)-[:HATES]->(c:Activity {name: 'Bathing'})
         """,
     )
@@ -887,12 +867,13 @@ def test_node_type_properties_config_include_and_exclude_rels():
     result = execute_and_fetch_all(
         cursor,
         "CALL schema.node_type_properties({includeRels: ['LOVES'], excludeRels: ['HATES']}) "
-        "YIELD nodeType, nodeLabels, propertyName, propertyTypes, mandatory "
-        "RETURN nodeType, nodeLabels, propertyName, propertyTypes, mandatory ORDER BY propertyName;",
+        "YIELD nodeType, nodeLabels, propertyName, propertyTypes, mandatory, propertyObservations, totalObservations "
+        "RETURN nodeType, nodeLabels, propertyName, propertyTypes, mandatory, propertyObservations, totalObservations "
+        "ORDER BY propertyName;",
     )
     # Only Rex (Dog) has LOVES without HATES
     assert len(result) == 1
-    assert list(result[0]) == [":`Dog`", ["Dog"], "name", ["String"], False]
+    assert list(result[0]) == [":`Dog`", ["Dog"], "name", ["String"], False, 1, 1]
 
 
 def test_rel_type_properties_config_include_rels():
@@ -939,18 +920,20 @@ def test_rel_type_properties_config_include_labels():
         cursor,
         """
         CREATE (d:Dog {name: 'Rex'})-[:LOVES {duration: 30}]->(a:Activity {name: 'Running'})
-        CREATE (c:Cat {name: 'Whiskers'})-[:LOVES {duration: 10}]->(b:Activity {name: 'Sleeping'})
+        CREATE (c:Cat {name: 'Whiskers'})-[:LOVES {duration: 10, intensity: 5}]->(b:Activity {name: 'Sleeping'})
         """,
     )
     # Only scan outgoing rels from Dog nodes
     result = execute_and_fetch_all(
         cursor,
         "CALL schema.rel_type_properties({includeLabels: ['Dog']}) "
-        "YIELD relType, propertyName, propertyTypes, mandatory "
-        "RETURN relType, propertyName, propertyTypes, mandatory;",
+        "YIELD relType, sourceNodeLabels, targetNodeLabels, propertyName, propertyTypes, mandatory, "
+        "propertyObservations, totalObservations "
+        "RETURN relType, sourceNodeLabels, targetNodeLabels, propertyName, propertyTypes, mandatory, "
+        "propertyObservations, totalObservations;",
     )
     assert len(result) == 1
-    assert list(result[0]) == [":`LOVES`", "duration", ["Int"], False]
+    assert list(result[0]) == [":`LOVES`", ["Dog"], ["Activity"], "duration", ["Int"], False, 1, 1]
 
 
 def test_rel_type_properties_config_exclude_labels():

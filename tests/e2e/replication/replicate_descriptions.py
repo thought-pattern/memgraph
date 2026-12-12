@@ -163,6 +163,11 @@ def test_replicate_delete_all_types(connection, test_name):
     set_ts = NUM_DESCRIPTION_TYPES * 2
     wait_for_replication_change(main_cursor, set_ts)
 
+    main_descriptions = get_all_descriptions(main_cursor)
+    assert len(main_descriptions) == NUM_DESCRIPTION_TYPES
+    for replica_name in ["replica_1", "replica_2"]:
+        assert get_all_descriptions(get_replica_cursor(replica_name)) == main_descriptions
+
     for query in ALL_DELETE_QUERIES:
         execute_and_fetch_all(main_cursor, query)
 

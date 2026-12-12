@@ -209,13 +209,16 @@ def get_instances_description_no_coord(test_name: str):
 
 
 def unset_env_flags():
-    os.unsetenv("MEMGRAPH_EXPERIMENTAL_ENABLED")
-    os.unsetenv("MEMGRAPH_COORDINATOR_PORT")
-    os.unsetenv("MEMGRAPH_MANAGEMENT_PORT")
-    os.unsetenv("MEMGRAPH_BOLT_PORT")
-    os.unsetenv("MEMGRAPH_COORDINATOR_ID")
-    os.unsetenv("MEMGRAPH_HA_CLUSTER_INIT_QUERIES")
-    os.unsetenv("MEMGRAPH_COORDINATOR_HOSTNAME")
+    for var in (
+        "MEMGRAPH_EXPERIMENTAL_ENABLED",
+        "MEMGRAPH_COORDINATOR_PORT",
+        "MEMGRAPH_MANAGEMENT_PORT",
+        "MEMGRAPH_BOLT_PORT",
+        "MEMGRAPH_COORDINATOR_ID",
+        "MEMGRAPH_HA_CLUSTER_INIT_QUERIES",
+        "MEMGRAPH_COORDINATOR_HOSTNAME",
+    ):
+        os.environ.pop(var, None)
 
 
 @pytest.fixture(autouse=True)
@@ -300,16 +303,24 @@ def test_data_instance_cannot_start_wal_disabled(test_name):
     PROJECT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "..", "..", ".."))
     BUILD_DIR = os.path.join(PROJECT_DIR, "build")
     MEMGRAPH_BINARY = os.path.join(BUILD_DIR, "memgraph")
+    data_dir = os.path.join(BUILD_DIR, "e2e", "data", get_data_path(file, test_name), "instance_1")
+    os.makedirs(data_dir, exist_ok=True)
 
     cmd = [
         MEMGRAPH_BINARY,
         f"--bolt-port={interactive_mg_runner.effective_port(7687)}",
         f"--management-port={interactive_mg_runner.effective_port(10000)}",
         "--storage-wal-enabled=false",
-        f"{get_data_path(file, test_name)}/instance_1",
+        "--also-log-to-stderr",
+        f"--data-directory={data_dir}",
     ]
     result = subprocess.run(cmd, capture_output=True, text=True, cwd=BUILD_DIR)
     assert result.returncode != 0
+    output = result.stderr + result.stdout
+    assert (
+        "When running Memgraph in high availability mode, a data instance must be started with flag "
+        "--storage-wal-enabled=true."
+    ) in output, f"Expected WAL-disabled startup diagnostic, got:\n{output}"
 
 
 def test_register_repl_instances_then_coordinators(test_name):
@@ -924,23 +935,33 @@ def test_register_one_data_with_env_vars(test_name):
     os.environ["MEMGRAPH_BOLT_PORT"] = "7689"
     os.environ["MEMGRAPH_MANAGEMENT_PORT"] = "10013"
 
-    interactive_mg_runner.start(
-        {
-            "instance_3": {
-                "args": [
-                    "--log-level",
-                    "TRACE",
-                    "--data-recovery-on-startup=false",
-                    "--replication-restore-state-on-startup=true",
-                    "--bolt-port=7689",
-                ],
-                "log_file": f"{get_logs_path(file, test_name)}/instance_3.log",
-                "data_directory": f"{get_data_path(file, test_name)}/instance_3",
-                "setup_queries": [],
-            },
-        },
-        "instance_3",
+    log_file_path = os.path.join(
+        interactive_mg_runner.BUILD_DIR, "e2e", "logs", f"{get_logs_path(file, test_name)}/instance_3.log"
     )
+    data_directory_path = os.path.join(
+        interactive_mg_runner.BUILD_DIR, "e2e", "data", f"{get_data_path(file, test_name)}/instance_3"
+    )
+    assert interactive_mg_runner.wait_until_port_is_free(interactive_mg_runner.effective_port(7689))
+    instance_3_runner = interactive_mg_runner.MemgraphInstanceRunner(
+        interactive_mg_runner.MEMGRAPH_BINARY,
+        use_ssl=False,
+        data_directory=data_directory_path,
+    )
+    interactive_mg_runner.MEMGRAPH_INSTANCES["instance_3"] = instance_3_runner
+    instance_3_runner.start(
+        args=[
+            "--log-level",
+            "TRACE",
+            "--data-recovery-on-startup=false",
+            "--replication-restore-state-on-startup=true",
+            "--log-file",
+            log_file_path,
+            "--data-directory",
+            data_directory_path,
+        ],
+        bolt_port=7689,
+    )
+    assert instance_3_runner.is_running()
 
     coordinator1_cursor = connect(host="localhost", port=7690).cursor()
     coordinator2_cursor = connect(host="localhost", port=7691).cursor()
@@ -1149,13 +1170,12 @@ def test_add_coord_instance_fails(test_name):
         coordinator3_cursor,
         "ADD COORDINATOR 1 WITH CONFIG {'bolt_server': 'localhost:7690', 'coordinator_server': 'localhost:10111', 'management_server': 'localhost:10121'}",
     )
-    try:
+    with pytest.raises(Exception) as e:
         execute_and_fetch_all(
             coordinator3_cursor,
             "ADD COORDINATOR 1 WITH CONFIG {'bolt_server': 'localhost:7691', 'coordinator_server': 'localhost:10112', 'management_server': 'localhost:10121'}",
         )
-    except Exception as e:
-        assert "Couldn't add coordinator since instance with such id already exists!" == str(e)
+    assert "Couldn't add coordinator since instance with such id already exists!" == str(e.value)
 
 
 def test_unregister_leader_instance(test_name):

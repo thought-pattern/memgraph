@@ -18,6 +18,12 @@ class DisjointSet:
         self.nodes = {node_id: Node(parent_id=node_id, rank=INITIAL_RANK) for node_id in node_ids}
 
     @staticmethod
+    def validate_node_id(node_id: object) -> int:
+        if not isinstance(node_id, int) or isinstance(node_id, bool):
+            raise TypeError("node_id must be an integer")
+        return node_id
+
+    @staticmethod
     def validate_node_ids(node_ids: object) -> bool:
         if not isinstance(node_ids, list):
             raise TypeError("node_ids must be a list of integers")
@@ -45,6 +51,7 @@ class DisjointSet:
         :param node_id: Node ID
         :type node_id: int
         """
+        node_id = self.validate_node_id(node_id)
         node = self.nodes.get(node_id, False)
         if not isinstance(node, Node):
             raise KeyError(f"unknown union-find node {node_id}")
@@ -67,6 +74,7 @@ class DisjointSet:
         :param node_id: Node ID
         :type node_id: int
         """
+        node_id = self.validate_node_id(node_id)
         node = self.nodes.get(node_id, False)
         if not isinstance(node, Node):
             raise KeyError(f"unknown union-find node {node_id}")
@@ -81,6 +89,7 @@ class DisjointSet:
         :param node_id: Node ID
         :type node_id: int
         """
+        node_id = self.validate_node_id(node_id)
         while node_id != self.parent(node_id):
             node = self.nodes.get(node_id, False)
             if not isinstance(node, Node):

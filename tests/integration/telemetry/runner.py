@@ -86,6 +86,7 @@ def execute_test(**kwargs):
                 success = server.wait(timeout=5) == 0
             except subprocess.TimeoutExpired:
                 server.kill()
+                server.wait()
     return success
 
 

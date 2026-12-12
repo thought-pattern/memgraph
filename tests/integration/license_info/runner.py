@@ -14,17 +14,36 @@
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
+from urllib.parse import urlparse
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 PROJECT_DIR = os.path.normpath(os.path.join(SCRIPT_DIR, "..", "..", ".."))
 
 
+def _build_server_and_endpoint(server_url, server_port):
+    if "://" in server_url:
+        parsed = urlparse(server_url)
+        scheme = parsed.scheme or "http"
+        host = parsed.hostname or "127.0.0.1"
+        path = parsed.path if parsed.path else "/"
+    else:
+        scheme = "http"
+        host = server_url
+        path = "/"
+    url_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    endpoint = f"{scheme}://{url_host}:{server_port}{path}"
+    return host, str(server_port), endpoint
+
+
 def execute_test(**kwargs):
     client_binary = kwargs.pop("client")
     server_binary = kwargs.pop("server")
+    server_url = kwargs.pop("server_url", "127.0.0.1")
+    server_port = kwargs.pop("server_port", "5500")
 
     start_server = kwargs.pop("start_server", True)
     interval = kwargs.pop("interval", 1)
@@ -34,11 +53,23 @@ def execute_test(**kwargs):
     timeout = duration * 2 if "hang" not in kwargs else duration * 2 + 60
     success = False
 
-    client_args = [client_binary, "--interval", interval, "--duration", duration, "--license-type", license_type]
+    server_host, server_port_str, endpoint = _build_server_and_endpoint(server_url, server_port)
+    client_args = [
+        client_binary,
+        "--endpoint",
+        endpoint,
+        "--interval",
+        interval,
+        "--duration",
+        duration,
+        "--license-type",
+        license_type,
+    ]
+    server_args = [server_binary, "--address", server_host, "--port", server_port_str]
 
     server = None
     if start_server:
-        server = subprocess.Popen(server_binary)
+        server = subprocess.Popen(list(map(str, server_args)))
         time.sleep(0.4)
         assert server.poll() is None, "Server process died prematurely!"
 
@@ -48,12 +79,19 @@ def execute_test(**kwargs):
         if server is None:
             success = True
         else:
-            server.terminate()
-            try:
-                success = server.wait(timeout=5) == 0
-                success = True
-            except subprocess.TimeoutExpired:
-                server.kill()
+            exited_early = server.poll() is not None
+            if exited_early:
+                server.wait()
+                success = False
+            else:
+                server.terminate()
+                try:
+                    returncode = server.wait(timeout=5)
+                    success = returncode in (0, -signal.SIGTERM)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+                    success = False
     return success
 
 
@@ -80,7 +118,13 @@ def main():
         print("\033[1;36m~~ Executing test with arguments:", json.dumps(test, sort_keys=True), "~~\033[0m")
 
         try:
-            success = execute_test(client=args.client, server=args.server, **test)
+            success = execute_test(
+                client=args.client,
+                server=args.server,
+                server_url=args.server_url,
+                server_port=args.server_port,
+                **test,
+            )
         except Exception as e:
             print("\033[1;33m", e, "\033[0m", sep="")
             success = False

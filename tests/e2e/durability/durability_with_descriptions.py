@@ -123,16 +123,19 @@ def test_durability_delete_all_types(test_name):
     cursor = connect(host="localhost", port=7687).cursor()
 
     set_all_descriptions(cursor)
-    assert len(get_all_descriptions(cursor)) == NUM_DESCRIPTION_TYPES
+    execute_and_fetch_all(cursor, 'SET DESCRIPTION ON LABEL :Sentinel "Unaffected description";')
+    assert len(get_all_descriptions(cursor)) == NUM_DESCRIPTION_TYPES + 1
 
     delete_all_descriptions(cursor)
-    assert get_all_descriptions(cursor) == []
+    remaining_before = get_all_descriptions(cursor)
+    assert len(remaining_before) == 1
+    assert any("Unaffected description" in str(col) for col in remaining_before[0])
 
     interactive_mg_runner.kill(instance_desc, "main")
     interactive_mg_runner.start(instance_desc, "main")
     cursor = connect(host="localhost", port=7687).cursor()
 
-    assert get_all_descriptions(cursor) == []
+    assert get_all_descriptions(cursor) == remaining_before
 
 
 def test_durability_snapshot_all_types(test_name):

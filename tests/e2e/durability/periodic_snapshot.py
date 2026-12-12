@@ -112,11 +112,11 @@ def memgraph_instances(test_name, mode="IN_MEMORY_TRANSACTIONAL", file=FILE):
 def number_of_snapshots(dir):
     try:
         entries = (os.path.join(dir, entry) for entry in os.listdir(dir))
-        files = [f for f in entries if os.path.isfile(f)]
-        print(files)
-        return len(files)
-    except:
+    except FileNotFoundError:
         return 0
+    files = [f for f in entries if os.path.isfile(f)]
+    print(files)
+    return len(files)
 
 
 # Need to constantly make changes to the database to trigger snapshots
@@ -158,7 +158,8 @@ def writing_in_the_background():
         thread.join(timeout=30)
 
 
-def main_test(snapshots_dir):
+def main_test(snapshots_dir, expected_initial_interval=""):
+    # 0) verify launch schedule before replacing it
     # 1) pause scheduler
     # 2) check snapshots
     # 3) update scheduler to 1s
@@ -169,6 +170,21 @@ def main_test(snapshots_dir):
 
     connection = connect(host="localhost", port=7687)
     cursor = connection.cursor()
+
+    # 0
+    initial_interval = execute_and_fetch_all(cursor, "SHOW DATABASE SETTING 'storage.snapshot.interval';")
+    assert initial_interval == [(expected_initial_interval,)], (
+        f"Expected initial storage.snapshot.interval={expected_initial_interval!r}, got {initial_interval!r}"
+    )
+    initial_next_snapshot = execute_and_fetch_all(cursor, "SHOW NEXT SNAPSHOT;")
+    if expected_initial_interval:
+        assert len(initial_next_snapshot) == 1, (
+            f"Expected a scheduled next snapshot for startup interval {expected_initial_interval!r}"
+        )
+    else:
+        assert len(initial_next_snapshot) == 0, (
+            f"Expected no scheduled next snapshot when disabled at startup, got {initial_next_snapshot}"
+        )
 
     # 1
     execute_and_fetch_all(cursor, "SET DATABASE SETTING 'storage.snapshot.interval' TO '';")
@@ -281,19 +297,19 @@ def test_a_failed_assertion_leaves_no_writer_running(test_name):
 
 def test_no_flags(test_name):
     interactive_mg_runner.start(memgraph_instances(test_name), "no_flags")
-    main_test(snapshots_path(FILE, test_name))
+    main_test(snapshots_path(FILE, test_name), expected_initial_interval="")
     interactive_mg_runner.kill_all(keep_directories=False)
 
 
 def test_sec_flag(test_name):
     interactive_mg_runner.start(memgraph_instances(test_name), "sec_flag")
-    main_test(snapshots_path(FILE, test_name))
+    main_test(snapshots_path(FILE, test_name), expected_initial_interval="1")
     interactive_mg_runner.kill_all(keep_directories=False)
 
 
 def test_interval_flag(test_name):
     interactive_mg_runner.start(memgraph_instances(test_name), "interval_flag")
-    main_test(snapshots_path(FILE, test_name))
+    main_test(snapshots_path(FILE, test_name), expected_initial_interval="1")
     interactive_mg_runner.kill_all(keep_directories=False)
 
 

@@ -15,6 +15,7 @@ import sys
 import time
 
 from common import connect, execute_and_fetch_all, get_file_path
+from mgclient import DatabaseError
 import pytest
 
 # Long enough that a slow machine still gets the transfer under way before the abort is due, since
@@ -114,10 +115,9 @@ def test_a_download_that_cannot_finish_is_stopped_by_an_abort():
 def test_non_existing_file_err_ms():
     cursor = connect(host="localhost", port=7687).cursor()
     load_query = "load parquet from 'nonexisting' as row return row limit 1"
-    try:
+    with pytest.raises(DatabaseError) as exc_info:
         execute_and_fetch_all(cursor, load_query)
-    except Exception as e:
-        assert str(e) == "Failed to open local file 'nonexisting'. [errno 2] No such file or directory."
+    assert str(exc_info.value) == "Failed to open local file 'nonexisting'. [errno 2] No such file or directory."
 
 
 def test_aws_settings():
@@ -298,7 +298,8 @@ def test_complex_collection_types():
 def test_small_file_nodes_with_limit():
     cursor = connect(host="localhost", port=7687).cursor()
     load_query = f"LOAD PARQUET FROM '{get_file_path('nodes_100.parquet')}' AS row CREATE (n:N {{id: row.id, name: row.name, age: row.age, city: row.city}}) RETURN n LIMIT 1"
-    execute_and_fetch_all(cursor, load_query)
+    rows = execute_and_fetch_all(cursor, load_query)
+    assert len(rows) == 1
     execute_and_fetch_all(cursor, "match (n) detach delete n")
 
 

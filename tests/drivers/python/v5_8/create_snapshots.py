@@ -17,6 +17,7 @@ import sys
 import time
 
 from neo4j import GraphDatabase
+from neo4j.exceptions import TransientError
 
 # Neo4j connection details
 URI = "bolt://localhost:7687"
@@ -121,13 +122,15 @@ def main():
             try:
                 # Needs to timeout
                 implicit_task(neo4j_ops, "CREATE ()")
-            except Exception as e:
+            except TransientError as e:
+                assert "access to the storage" in str(e).lower(), f"Unexpected transient error: {e}"
                 print(f"Write implicit transaction failed as expected: {e}")
                 failed += 1
             try:
                 # Needs to timeout
                 write_task(neo4j_ops, "UNWIND RANGE (1,5000000) as i create (:l)-[:e]->();")
-            except Exception as e:
+            except TransientError as e:
+                assert "access to the storage" in str(e).lower(), f"Unexpected transient error: {e}"
                 print(f"Write explicit transaction failed as expected: {e}")
                 failed += 1
 

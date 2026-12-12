@@ -11,7 +11,9 @@ import importlib
 import logging
 import multiprocessing
 import os
+import re
 import sys
+import threading
 import time
 from typing import Any, Callable, Iterable, TypeVar
 
@@ -161,25 +163,147 @@ def create_routing_driver_for(
 # ---------------------------------------------------------------------------
 
 _driver_cache: dict[tuple[int, str, str, str, str], Any] = {}
+_driver_cache_lock = threading.Lock()
+_driver_active_sessions: dict[int, int] = {}
+_retired_drivers: dict[int, Any] = {}
+
+_CREDENTIAL_PATTERNS = (
+    re.compile(r"(?i)\b(KEY_ID|SECRET|SESSION_TOKEN|PASSWORD|TOKEN)(\s*=\s*|\s+)(['\"])(?:\\.|[^\\'\"])*\3"),
+    re.compile(r"(?i)\b(IDENTIFIED\s+BY)(\s+)(['\"])(?:\\.|[^\\'\"])*\3"),
+    re.compile(r"(?i)\b(AWS_ACCESS_KEY_ID|AWS_SECRET_ACCESS_KEY|AWS_SESSION_TOKEN)(\s*=\s*)(['\"]?)[^\s,'\";)]+\3"),
+)
+
+
+def _redact_credentials(text: str) -> str:
+    """Redact credential-bearing fragments from queries and error messages before logging."""
+    redacted = text
+    for pattern in _CREDENTIAL_PATTERNS:
+        redacted = pattern.sub(lambda m: f"{m.group(1)}{m.group(2)}'<REDACTED>'", redacted)
+    return redacted
 
 
 def _get_or_create_driver(instance_name: str, protocol: Protocol, auth: tuple[str, str] = ("", "")):
     pid = os.getpid()
     key = (pid, instance_name, protocol.value, auth[0], auth[1])
-    if key not in _driver_cache:
-        if protocol == Protocol.BOLT_ROUTING:
-            _driver_cache[key] = create_routing_driver_for(instance_name, auth=auth)
+    with _driver_cache_lock:
+        driver = _driver_cache.get(key)
+        if driver is not None:
+            return driver
+    if protocol == Protocol.BOLT_ROUTING:
+        new_driver = create_routing_driver_for(instance_name, auth=auth)
+    else:
+        new_driver = create_bolt_driver_for(instance_name, auth=auth)
+    with _driver_cache_lock:
+        existing = _driver_cache.get(key)
+        if existing is not None:
+            driver_to_close = new_driver
+            driver = existing
         else:
-            _driver_cache[key] = create_bolt_driver_for(instance_name, auth=auth)
-    return _driver_cache[key]
+            _driver_cache[key] = new_driver
+            driver_to_close = None
+            driver = new_driver
+    if driver_to_close is not None:
+        try:
+            driver_to_close.close()
+        except Exception:
+            pass
+    return driver
+
+
+def _acquire_driver(instance_name: str, protocol: Protocol, auth: tuple[str, str] = ("", "")):
+    pid = os.getpid()
+    key = (pid, instance_name, protocol.value, auth[0], auth[1])
+    with _driver_cache_lock:
+        driver = _driver_cache.get(key)
+        if driver is not None:
+            _driver_active_sessions[id(driver)] = _driver_active_sessions.get(id(driver), 0) + 1
+            return key, driver
+    if protocol == Protocol.BOLT_ROUTING:
+        new_driver = create_routing_driver_for(instance_name, auth=auth)
+    else:
+        new_driver = create_bolt_driver_for(instance_name, auth=auth)
+    with _driver_cache_lock:
+        existing = _driver_cache.get(key)
+        if existing is not None:
+            _driver_active_sessions[id(existing)] = _driver_active_sessions.get(id(existing), 0) + 1
+            driver_to_close = new_driver
+            driver = existing
+        else:
+            _driver_cache[key] = new_driver
+            _driver_active_sessions[id(new_driver)] = 1
+            driver_to_close = None
+            driver = new_driver
+    if driver_to_close is not None:
+        try:
+            driver_to_close.close()
+        except Exception:
+            pass
+    return key, driver
+
+
+def _evict_driver(key: tuple[int, str, str, str, str], driver: Any | None = None) -> None:
+    to_close = None
+    with _driver_cache_lock:
+        cached = _driver_cache.get(key)
+        if cached is not None and (driver is None or cached is driver):
+            evicted = _driver_cache.pop(key)
+            if _driver_active_sessions.get(id(evicted), 0) > 0:
+                _retired_drivers[id(evicted)] = evicted
+            else:
+                to_close = evicted
+    if to_close is not None:
+        try:
+            to_close.close()
+        except Exception:
+            pass
+
+
+def _release_driver(driver: Any) -> None:
+    to_close = None
+    with _driver_cache_lock:
+        drv_id = id(driver)
+        remaining = _driver_active_sessions.get(drv_id, 0) - 1
+        if remaining > 0:
+            _driver_active_sessions[drv_id] = remaining
+        else:
+            _driver_active_sessions.pop(drv_id, None)
+            to_close = _retired_drivers.pop(drv_id, None)
+    if to_close is not None:
+        try:
+            to_close.close()
+        except Exception:
+            pass
+
+
+def evict_drivers(instance_name: str | None = None) -> None:
+    """Evict cached drivers for the current process (optionally for one instance) and close idle ones."""
+    pid = os.getpid()
+    to_close = []
+    with _driver_cache_lock:
+        keys = [k for k in _driver_cache if k[0] == pid and (instance_name is None or k[1] == instance_name)]
+        for key in keys:
+            evicted = _driver_cache.pop(key)
+            if _driver_active_sessions.get(id(evicted), 0) > 0:
+                _retired_drivers[id(evicted)] = evicted
+            else:
+                to_close.append(evicted)
+    for drv in to_close:
+        try:
+            drv.close()
+        except Exception:
+            pass
 
 
 def _close_all_drivers():
     pid = os.getpid()
-    to_close = [k for k in _driver_cache if k[0] == pid]
-    for key in to_close:
+    with _driver_cache_lock:
+        to_close = [_driver_cache.pop(k) for k in list(_driver_cache) if k[0] == pid]
+        to_close.extend(_retired_drivers.values())
+        _retired_drivers.clear()
+        _driver_active_sessions.clear()
+    for drv in to_close:
         try:
-            _driver_cache.pop(key).close()
+            drv.close()
         except Exception:
             pass
 
@@ -243,7 +367,8 @@ def _run_query(
     transient_attempt = 0
 
     while True:
-        driver = _get_or_create_driver(instance_name, protocol, auth=auth)
+        key, driver = _acquire_driver(instance_name, protocol, auth=auth)
+        retry_delay = None
         try:
             with driver.session(database=database) as session:
                 if apply_retry_mechanism:
@@ -254,42 +379,48 @@ def _run_query(
                 else:
                     return result_handler(session.run(query, params or {}))
         except Exception as e:
+            safe_query = _redact_credentials(query)
+            safe_err = _redact_credentials(str(e))
             if SYNC_REPLICA_ERROR in str(e):
-                print(f"\nWARN: Sync replica error (instance={instance_name}, query={query!r}): {e}")
+                print(f"\nWARN: Sync replica error (instance={instance_name}, query={safe_query!r}): {safe_err}")
                 return None
             if isinstance(e, (ServiceUnavailable, SessionExpired)) or WRITE_ON_REPLICA_ERROR in str(e):
                 connection_attempt += 1
-                pid = os.getpid()
-                key = (pid, instance_name, protocol.value, auth[0], auth[1])
-                _driver_cache.pop(key, None)
+                _evict_driver(key, driver)
                 if connection_attempt <= max_connection_retries:
                     print(
                         f"\nWARN: Routing/connection error (attempt {connection_attempt}/{max_connection_retries}), "
-                        f"retrying in {connection_retry_delay}s... (instance={instance_name}, query={query!r}): {e}"
+                        f"retrying in {connection_retry_delay}s... (instance={instance_name}, query={safe_query!r}): {safe_err}"
                     )
-                    time.sleep(connection_retry_delay)
-                    continue
-                print(f"\nFATAL: {e} (instance={instance_name}, protocol={protocol.value}, query={query!r})")
-                raise
-            if isinstance(e, TransientError):
+                    retry_delay = connection_retry_delay
+                else:
+                    print(
+                        f"\nFATAL: {safe_err} (instance={instance_name}, protocol={protocol.value}, query={safe_query!r})"
+                    )
+                    raise
+            elif isinstance(e, TransientError):
                 transient_attempt += 1
                 if transient_attempt <= max_transient_retries:
-                    delay = min(transient_base_delay * (2 ** (transient_attempt - 1)), 16.0)
+                    retry_delay = min(transient_base_delay * (2 ** (transient_attempt - 1)), 16.0)
                     print(
                         f"\nWARN: Transient error (attempt {transient_attempt}/{max_transient_retries}), "
-                        f"retrying in {delay:.2f}s... (instance={instance_name}, query={query!r}): {e}"
+                        f"retrying in {retry_delay:.2f}s... (instance={instance_name}, query={safe_query!r}): {safe_err}"
                     )
-                    time.sleep(delay)
-                    continue
-                print(
-                    f"\nFATAL: {e} (instance={instance_name}, protocol={protocol.value}, query={query!r})\n"
-                    f"Note: TransientError retries exhausted ({max_transient_retries} attempts). "
-                    "This likely means sustained transaction contention under parallel load. "
-                    "Increase retries or tune the load before treating it as a product bug or a flaw in the stress scenario."
-                )
+                else:
+                    print(
+                        f"\nFATAL: {safe_err} (instance={instance_name}, protocol={protocol.value}, query={safe_query!r})\n"
+                        f"Note: TransientError retries exhausted ({max_transient_retries} attempts). "
+                        "This likely means sustained transaction contention under parallel load. "
+                        "Increase retries or tune the load before treating it as a product bug or a flaw in the stress scenario."
+                    )
+                    raise
+            else:
+                print(f"\nFATAL: {safe_err} (instance={instance_name}, protocol={protocol.value}, query={safe_query!r})")
                 raise
-            print(f"\nFATAL: {e} (instance={instance_name}, protocol={protocol.value}, query={query!r})")
-            raise
+        finally:
+            _release_driver(driver)
+        if retry_delay is not None:
+            time.sleep(retry_delay)
 
 
 def execute_query(
@@ -301,9 +432,9 @@ def execute_query(
     apply_retry_mechanism: bool = False,
     database: str | None = None,
     auth: tuple[str, str] = ("", ""),
-) -> None:
-    """Execute a query on a specific instance. Discards results."""
-    _run_query(
+) -> Any:
+    """Execute a query on a specific instance and return its ResultSummary (or None on SYNC replica error)."""
+    return _run_query(
         instance_name,
         query,
         params,
@@ -338,23 +469,26 @@ def _run_with_manual_retries(
     Neo4j driver's auto-retry.
 
     - SYNC_REPLICA_ERROR: not retriable — log and return fallback.
-    - TransientError, ServiceUnavailable, WRITE_ON_REPLICA_ERROR: retriable
-      with exponential backoff.
+    - TransientError, ServiceUnavailable, SessionExpired, WRITE_ON_REPLICA_ERROR:
+      retriable with exponential backoff; re-raised when retries are exhausted.
     - All other exceptions are re-raised.
     """
     for attempt in range(max_retries + 1):
+        key, driver = _acquire_driver(instance_name, protocol, auth=auth)
+        retry_delay = None
         try:
-            driver = _get_or_create_driver(instance_name, protocol, auth=auth)
             with driver.session(database=database) as session:
                 return session_fn(session)
         except Exception as e:
+            safe_query = _redact_credentials(query)
+            safe_err = _redact_credentials(str(e))
             if SYNC_REPLICA_ERROR in str(e):
                 # The main instance committed the transaction successfully.
                 # The error only means that at least one SYNC replica did not
                 # confirm replication in time. Retrying would execute the
                 # operation a second time on main, which is wrong. The user
                 # should investigate the replica to understand why it lagged.
-                print(f"\nWARN: SYNC_REPLICA_ERROR (instance={instance_name}, query={query!r}): {e}")
+                print(f"\nWARN: SYNC_REPLICA_ERROR (instance={instance_name}, query={safe_query!r}): {safe_err}")
                 return fallback
             retriable = isinstance(
                 e, (TransientError, ServiceUnavailable, SessionExpired)
@@ -362,20 +496,21 @@ def _run_with_manual_retries(
             if not retriable:
                 raise
             if isinstance(e, (ServiceUnavailable, SessionExpired)) or WRITE_ON_REPLICA_ERROR in str(e):
-                pid = os.getpid()
-                key = (pid, instance_name, protocol.value, auth[0], auth[1])
-                _driver_cache.pop(key, None)
+                _evict_driver(key, driver)
             if attempt == max_retries:
                 print(
-                    f"\nWARN: Retriable error after {max_retries} retries (instance={instance_name}, query={query!r}): {e}"
+                    f"\nFATAL: Retriable error after {max_retries} retries (instance={instance_name}, query={safe_query!r}): {safe_err}"
                 )
-                return fallback
-            delay = base_delay * (2**attempt)
+                raise
+            retry_delay = base_delay * (2**attempt)
             print(
                 f"\nWARN: Retriable error (attempt {attempt + 1}/{max_retries + 1}), "
-                f"retrying in {delay:.1f}s... (instance={instance_name}, query={query!r}): {e}"
+                f"retrying in {retry_delay:.1f}s... (instance={instance_name}, query={safe_query!r}): {safe_err}"
             )
-            time.sleep(delay)
+        finally:
+            _release_driver(driver)
+        if retry_delay is not None:
+            time.sleep(retry_delay)
     return fallback
 
 

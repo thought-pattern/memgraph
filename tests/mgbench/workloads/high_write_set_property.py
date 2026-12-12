@@ -48,11 +48,11 @@ class HighWriteSetProperty(Workload):
             queries.append(
                 (
                     """CREATE
-(:Node {prop1: $id, prop2: $id, prop3: $id,
-prop4: $id, prop5: $id, prop6: $id, prop7: $id, prop8: $id,
-prop9: $id, prop10: $id, prop11: $id, prop12: $id, prop13: $id,
-prop14: $id, prop15: $id, prop16: $id, prop17: $id, prop18: $id,
-prop19: $id, prop20: $id});
+(:Node {prop1: $id, prop2: $id + 1, prop3: $id + 2,
+prop4: $id + 3, prop5: $id + 4, prop6: $id + 5, prop7: $id + 6, prop8: $id + 7,
+prop9: $id + 8, prop10: $id + 9, prop11: $id + 10, prop12: $id + 11, prop13: $id + 12,
+prop14: $id + 13, prop15: $id + 14, prop16: $id + 15, prop17: $id + 16, prop18: $id + 17,
+prop19: $id + 18, prop20: $id + 19});
 """,
                     {"id": i},
                 )
@@ -64,7 +64,7 @@ prop19: $id, prop20: $id});
         match self._vendor:
             case GraphVendors.MEMGRAPH:
                 return (
-                    "MATCH (n:Node) SET n.prop1 = n.prop2, n.prop2 = n.prop3, n.prop3 = n.prop4, n.prop4 = n.prop5, n.prop5 = n.prop6, n.prop6 = n.prop7, n.prop7 = n.prop8, n.prop8 = n.prop9, n.prop9 = n.prop10, n.prop10 = n.prop11, n.prop11 = n.prop12, n.prop12 = n.prop13, n.prop13 = n.prop14, n.prop14 = n.prop15, n.prop15 = n.prop16, n.prop16 = n.prop17, n.prop17 = n.prop18, n.prop18 = n.prop19, n.prop19 = n.prop20, n.prop20 = n.prop1;",
+                    "MATCH (n:Node) WITH n, n.prop1 AS p1 SET n.prop1 = n.prop2, n.prop2 = n.prop3, n.prop3 = n.prop4, n.prop4 = n.prop5, n.prop5 = n.prop6, n.prop6 = n.prop7, n.prop7 = n.prop8, n.prop8 = n.prop9, n.prop9 = n.prop10, n.prop10 = n.prop11, n.prop11 = n.prop12, n.prop12 = n.prop13, n.prop13 = n.prop14, n.prop14 = n.prop15, n.prop15 = n.prop16, n.prop16 = n.prop17, n.prop17 = n.prop18, n.prop18 = n.prop19, n.prop19 = n.prop20, n.prop20 = p1;",
                     {},
                 )
             case _:

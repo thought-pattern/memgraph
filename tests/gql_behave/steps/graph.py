@@ -46,6 +46,80 @@ def graph_name(context, name):
     create_graph(name, context)
 
 
+def split_cypher_statements(content):
+    """Split a Cypher fixture script into statements while preserving newlines and respecting quotes and comments."""
+    q_marks = ("'", '"', "`")
+    statements = []
+    buf = []
+    quote = None
+    in_line_comment = False
+    in_block_comment = False
+    has_code = False
+    i = 0
+    length = len(content)
+
+    while i < length:
+        ch = content[i]
+        next_ch = content[i + 1] if i + 1 < length else ""
+
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+        elif in_block_comment:
+            if ch == "*" and next_ch == "/":
+                buf.append("*/")
+                in_block_comment = False
+                i += 2
+            else:
+                buf.append(ch)
+                i += 1
+        elif quote is not None:
+            if quote in ("'", '"') and ch == "\\" and i + 1 < length:
+                buf.append(ch)
+                buf.append(next_ch)
+                i += 2
+            elif quote == "`" and ch == "`" and next_ch == "`":
+                buf.append("``")
+                i += 2
+            else:
+                buf.append(ch)
+                if ch == quote:
+                    quote = None
+                i += 1
+        else:
+            if ch == "/" and next_ch == "/":
+                buf.append("//")
+                in_line_comment = True
+                i += 2
+            elif ch == "/" and next_ch == "*":
+                buf.append("/*")
+                in_block_comment = True
+                i += 2
+            elif ch in q_marks:
+                quote = ch
+                has_code = True
+                buf.append(ch)
+                i += 1
+            elif ch == ";":
+                buf.append(ch)
+                if has_code:
+                    statements.append("".join(buf))
+                buf = []
+                has_code = False
+                i += 1
+            else:
+                buf.append(ch)
+                if not ch.isspace():
+                    has_code = True
+                i += 1
+
+    if has_code:
+        statements.append("".join(buf))
+    return statements
+
+
 def create_graph(name, context):
     """
     Function deletes everything from database and creates a new
@@ -56,27 +130,6 @@ def create_graph(name, context):
     clear_graph(context)
     path = os.path.join(context.config.test_directory, "graphs", name + ".cypher")
 
-    q_marks = ["'", '"', "`"]
-
     with open(path, "r") as f:
-        content = f.read().replace("\n", " ")
-        single_query = ""
-        quote = None
-        i = 0
-        while i < len(content):
-            ch = content[i]
-            if ch == "\\" and i != len(content) - 1 and content[i + 1] in q_marks:
-                single_query += ch + content[i + 1]
-                i += 2
-            else:
-                single_query += ch
-                if quote == ch:
-                    quote = None
-                elif ch in q_marks and quote is None:
-                    quote = ch
-                if ch == ";" and quote is None:
-                    database.query(single_query, context)
-                    single_query = ""
-                i += 1
-        if single_query.strip() != "":
-            database.query(single_query, context)
+        for statement in split_cypher_statements(f.read()):
+            database.query(statement, context)

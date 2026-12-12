@@ -7,6 +7,7 @@ One JSON line per sample. Stops cleanly on SIGTERM/SIGINT.
 """
 import argparse
 import json
+import math
 import os
 import signal
 import sys
@@ -45,7 +46,8 @@ def read_cpu():
         fields = f.readline().split()[1:]
     values = [int(x) for x in fields]
     idle = values[3] + (values[4] if len(values) > 4 else 0)
-    return idle, sum(values)
+    # Linux's user/nice counters already include guest/guest_nice (fields 8 and 9).
+    return idle, sum(values[:8])
 
 
 def read_optional(path):
@@ -76,6 +78,8 @@ def main():
     ap.add_argument("--log", required=True)
     ap.add_argument("--interval", type=float, default=0.5)
     args = ap.parse_args()
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        ap.error("--interval must be a positive finite number")
 
     stop = []
     for sig in (signal.SIGTERM, signal.SIGINT):

@@ -13,6 +13,29 @@
 # licenses/APL.txt.
 
 from neo4j import GraphDatabase, basic_auth
+from neo4j.exceptions import ClientError
+
+
+def is_query_size_limit_error(exc):
+    if isinstance(exc, OverflowError):
+        return True
+    if not isinstance(exc, ClientError):
+        return False
+    msg = str(exc).lower()
+    return any(
+        phrase in msg
+        for phrase in (
+            "too large",
+            "too big",
+            "too long",
+            "size limit",
+            "length limit",
+            "max length",
+            "maximum length",
+            "exceeds maximum",
+        )
+    )
+
 
 driver = GraphDatabase.driver("bolt://localhost:7687", auth=None, encrypted=False)
 
@@ -36,6 +59,8 @@ while True:
             break
         min_len = property_size + 1
     except Exception as e:
+        if not is_query_size_limit_error(e):
+            raise
         print("Query size %s is too big!" % (template_size + property_size))
         max_len = property_size - 1
 

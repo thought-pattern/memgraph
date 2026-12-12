@@ -87,6 +87,7 @@ def test_index_survives_snapshot_recovery(test_name):
             "args": [
                 "--log-level=TRACE",
                 "--data-recovery-on-startup=true",
+                "--storage-wal-enabled=false",
             ],
             "storage_snapshot_on_exit": True,
             "log_file": "snapshot_recovery.log",
@@ -103,6 +104,11 @@ def test_index_survives_snapshot_recovery(test_name):
 
     # Graceful shutdown triggers snapshot-on-exit
     interactive_mg_runner.stop(desc, "main")
+
+    snapshots_dir = os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "data", data_directory, "snapshots")
+    snapshot_files = [f for f in os.listdir(snapshots_dir) if os.path.isfile(os.path.join(snapshots_dir, f))]
+    assert len(snapshot_files) >= 1, f"Expected snapshot-on-exit to write a snapshot in {snapshots_dir}"
+
     interactive_mg_runner.start(desc, "main")
     cursor = connect(host="localhost", port=7687).cursor()
 

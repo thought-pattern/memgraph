@@ -111,7 +111,7 @@ with GraphDatabase.driver("bolt://localhost:7687", auth=("", ""), encrypted=Fals
         assert_data(session, "db2")
         failed = False
         try:
-            session.run("USE DATABASE db2").consume()
+            session.run("USE DATABASE memgraph").consume()
         except:
             failed = True
         assert failed

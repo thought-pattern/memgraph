@@ -143,38 +143,74 @@ def test_single_delete(query_server):
     setup_result = query_server.send_query(setup)
     (user_id, post_id) = get_uuid_from_response(setup_result)
 
-    query = dedent(
-        """
-        mutation {
-            deletePosts(where: {
-                id: { eq: \""""
-        + post_id
-        + """\" }
-            }) {
-                nodesDeleted
-                relationshipsDeleted
-            }
-        }
-        """
-    ).strip()
-
-    gotten = query_server.send_query(query)
-    expected_result = dedent(
-        """\
-        {
-            "data": {
-                "deletePosts": {
-                    "nodesDeleted": 1,
-                    "relationshipsDeleted": 1
+    try:
+        query = dedent(
+            """
+            mutation {
+                deletePosts(where: {
+                    id: { eq: \""""
+            + post_id
+            + """\" }
+                }) {
+                    nodesDeleted
+                    relationshipsDeleted
                 }
             }
-        }
-        """
-    ).strip()
+            """
+        ).strip()
 
-    assert server_returned_expected(expected_result, gotten)
+        gotten = query_server.send_query(query)
+        expected_result = dedent(
+            """\
+            {
+                "data": {
+                    "deletePosts": {
+                        "nodesDeleted": 1,
+                        "relationshipsDeleted": 1
+                    }
+                }
+            }
+            """
+        ).strip()
 
-    query_server.send_query("mutation { teardown }")
+        assert server_returned_expected(expected_result, gotten)
+
+        verify_query = dedent(
+            f"""\
+            query {{
+                posts(where: {{ id: {{ eq: "{post_id}" }} }}) {{
+                    id
+                }}
+                users(where: {{ id: {{ eq: "{user_id}" }} }}) {{
+                    id
+                    name
+                    posts {{
+                        id
+                    }}
+                }}
+            }}
+            """
+        ).strip()
+        verify_gotten = query_server.send_query(verify_query)
+        verify_expected = dedent(
+            f"""\
+            {{
+                "data": {{
+                    "posts": [],
+                    "users": [
+                        {{
+                            "id": "{user_id}",
+                            "name": "John Doe",
+                            "posts": []
+                        }}
+                    ]
+                }}
+            }}
+            """
+        ).strip()
+        assert server_returned_expected(verify_expected, verify_gotten)
+    finally:
+        query_server.send_query("mutation { teardown }")
 
 
 def test_nested_delete(query_server):
@@ -214,35 +250,61 @@ def test_nested_delete(query_server):
     ).strip()
 
     setup_result = query_server.send_query(setup)
-    (user_id, _, _) = get_uuid_from_response(setup_result)
+    (user_id, post_1_id, post_2_id) = get_uuid_from_response(setup_result)
 
-    query = dedent(
-        """
-        mutation {
-            deleteUsers(where: { name: { eq: "John Doe" } }, delete: { posts: {} }) {
-                nodesDeleted
-                relationshipsDeleted
-            }
-        }
-        """
-    ).strip()
-    gotten = query_server.send_query(query)
-
-    expected_result = dedent(
-        """\
-        {
-            "data": {
-                "deleteUsers": {
-                "nodesDeleted": 3,
-                "relationshipsDeleted": 2
+    try:
+        query = dedent(
+            """
+            mutation {
+                deleteUsers(where: { name: { eq: "John Doe" } }, delete: { posts: {} }) {
+                    nodesDeleted
+                    relationshipsDeleted
                 }
             }
-        }
-        """
-    ).strip()
-    assert server_returned_expected(expected_result, gotten)
+            """
+        ).strip()
+        gotten = query_server.send_query(query)
 
-    query_server.send_query("mutation { teardown }")
+        expected_result = dedent(
+            """\
+            {
+                "data": {
+                    "deleteUsers": {
+                    "nodesDeleted": 3,
+                    "relationshipsDeleted": 2
+                    }
+                }
+            }
+            """
+        ).strip()
+        assert server_returned_expected(expected_result, gotten)
+
+        verify_query = dedent(
+            f"""\
+            query {{
+                users(where: {{ id: {{ eq: "{user_id}" }} }}) {{
+                    id
+                }}
+                posts(where: {{ id: {{ in: ["{post_1_id}", "{post_2_id}"] }} }}) {{
+                    id
+                }}
+            }}
+            """
+        ).strip()
+        verify_gotten = query_server.send_query(verify_query)
+        verify_expected = dedent(
+            """\
+            {
+                "data": {
+                    "users": [],
+                    "posts": []
+                }
+            }
+            """
+        ).strip()
+        assert server_returned_expected(verify_expected, verify_gotten)
+    finally:
+        query_server.send_query("mutation { teardown }")
 
 
 def test_single_update(query_server):

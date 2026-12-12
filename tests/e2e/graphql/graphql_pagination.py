@@ -16,7 +16,7 @@ def test_pagination_limit(query_server):
     query = dedent(
         """\
         query {
-            users(limit: 5) {
+            users(sort: [{ name: ASC }], limit: 5) {
                 name
             }
         }
@@ -60,7 +60,7 @@ def test_pagination_offset(query_server):
     query = dedent(
         """\
         query {
-            users(limit: 5, offset: 7) {
+            users(sort: [{ name: ASC }], limit: 5, offset: 7) {
                 name
             }
         }

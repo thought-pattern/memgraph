@@ -39,6 +39,7 @@ costs are not measured here.
 import argparse
 import multiprocessing
 import os
+import queue
 import random
 import statistics
 import time
@@ -144,21 +145,41 @@ def trial(args, ids, rng, writers):
     for process in processes:
         process.start()
 
-    # Every writer ends with a completion message, so blocking reads until all of them have arrived
-    # drain the queue deterministically; Queue.empty() is not reliable for that.
+    # Every writer ends with a completion message, so reading until all of them have arrived
+    # drains the queue deterministically; a periodic timeout lets us detect writers that exit
+    # abnormally (e.g. SIGKILL or crash) without sending their completion message.
     latencies, errors = [], []
     remaining = writers
-    while remaining:
-        kind, value = results.get()
+
+    def record_message(kind, value):
+        nonlocal remaining
         if kind == "done":
             remaining -= 1
         elif kind == "latency":
             latencies.append(value)
         else:
             errors.append(value)
+
+    while remaining:
+        try:
+            kind, value = results.get(timeout=0.5)
+        except queue.Empty:
+            if all(not process.is_alive() for process in processes):
+                while True:
+                    try:
+                        record_message(*results.get_nowait())
+                    except queue.Empty:
+                        break
+                break
+            continue
+        record_message(kind, value)
     wall = time.perf_counter() - wall_started
     for process in processes:
         process.join()
+        if process.exitcode != 0:
+            errors.append(f"writer pid {process.pid} exited with code {process.exitcode}")
+    if remaining:
+        errors.append(f"{remaining} writer(s) exited without reporting completion")
     cpu = process_cpu_seconds(args.pid) - cpu_before
 
     assert not errors and len(latencies) == BATCHES, (errors, len(latencies))

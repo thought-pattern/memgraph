@@ -141,7 +141,7 @@ def test_enum_replication(connection, test_name):
     assert replica_2_enums == [("Location", ["York", "Zagreb"])]
 
     # 3/
-    execute_and_fetch_all(cursor, "CREATE ({ prop: Location::York });")
+    execute_and_fetch_all(cursor, "CREATE ({ id: 1, prop: Location::York });")
 
     # 4/
     expected_data = [
@@ -164,7 +164,7 @@ def test_enum_replication(connection, test_name):
     mg_sleep_and_assert_collection(expected_data, show_replicas_func(cursor))
 
     def get_props(cursor):
-        return execute_and_fetch_all(cursor, f"MATCH (n) RETURN n.prop;")
+        return execute_and_fetch_all(cursor, "MATCH (n) RETURN n.prop ORDER BY n.id;")
 
     cursor_replica = connection(BOLT_PORTS["replica_1"], "replica").cursor()
     replica_1_enums = get_props(cursor_replica)
@@ -208,10 +208,9 @@ def test_enum_replication(connection, test_name):
     replica_2_enums = get_enums(cursor_replica2)
     assert replica_2_enums == [("Location", ["York", "Zagreb", "London"])]
 
-    # 7/
-    execute_and_fetch_all(cursor, "ALTER ENUM Location UPDATE VALUE London TO `New York`;")
+    # Store the enum value that will be renamed so readback verifies stored properties reflect the rename.
+    execute_and_fetch_all(cursor, "CREATE ({ id: 2, prop: Location::London });")
 
-    # 8/
     expected_data = [
         (
             "replica_1",
@@ -231,16 +230,59 @@ def test_enum_replication(connection, test_name):
 
     mg_sleep_and_assert_collection(expected_data, show_replicas_func(cursor))
 
+    cursor_replica = connection(BOLT_PORTS["replica_1"], "replica").cursor()
+    assert get_props(cursor_replica) == [
+        ({"__type": "mg_enum", "__value": "Location::York"},),
+        ({"__type": "mg_enum", "__value": "Location::London"},),
+    ]
+
+    cursor_replica2 = connection(BOLT_PORTS["replica_2"], "replica").cursor()
+    assert get_props(cursor_replica2) == [
+        ({"__type": "mg_enum", "__value": "Location::York"},),
+        ({"__type": "mg_enum", "__value": "Location::London"},),
+    ]
+
+    # 7/
+    execute_and_fetch_all(cursor, "ALTER ENUM Location UPDATE VALUE London TO `New York`;")
+
+    # 8/
+    expected_data = [
+        (
+            "replica_1",
+            f"127.0.0.1:{REPLICATION_PORTS['replica_1']}",
+            "sync",
+            {"behind": None, "status": "ready", "ts": 0},
+            {"memgraph": {"behind": 0, "status": "ready", "ts": 10}},
+        ),
+        (
+            "replica_2",
+            f"127.0.0.1:{REPLICATION_PORTS['replica_2']}",
+            "async",
+            {"behind": None, "status": "ready", "ts": 0},
+            {"memgraph": {"behind": 0, "status": "ready", "ts": 10}},
+        ),
+    ]
+
+    mg_sleep_and_assert_collection(expected_data, show_replicas_func(cursor))
+
     def get_enums(cursor):
         return execute_and_fetch_all(cursor, f"SHOW ENUMS;")
 
     cursor_replica = connection(BOLT_PORTS["replica_1"], "replica").cursor()
     replica_1_enums = get_enums(cursor_replica)
     assert replica_1_enums == [("Location", ["York", "Zagreb", "New York"])]
+    assert get_props(cursor_replica) == [
+        ({"__type": "mg_enum", "__value": "Location::York"},),
+        ({"__type": "mg_enum", "__value": "Location::New York"},),
+    ]
 
     cursor_replica2 = connection(BOLT_PORTS["replica_2"], "replica").cursor()
     replica_2_enums = get_enums(cursor_replica2)
     assert replica_2_enums == [("Location", ["York", "Zagreb", "New York"])]
+    assert get_props(cursor_replica2) == [
+        ({"__type": "mg_enum", "__value": "Location::York"},),
+        ({"__type": "mg_enum", "__value": "Location::New York"},),
+    ]
 
     execute_and_fetch_all(cursor, "USING PERIODIC COMMIT 1 UNWIND range(1, 3) AS x CREATE (:A {id: x})")
 

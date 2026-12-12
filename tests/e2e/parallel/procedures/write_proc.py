@@ -51,13 +51,15 @@ def set_property(ctx: mgp.ProcCtx, node: mgp.Vertex, prop_name: str, prop_value:
 
 @mgp.write_proc
 def increment_property(
-    ctx: mgp.ProcCtx, node: mgp.Vertex, prop_name: str, increment: int
-) -> mgp.Record(old_value=mgp.Any, new_value=int):
+    ctx: mgp.ProcCtx, node: mgp.Vertex, prop_name: str, increment: mgp.Number
+) -> mgp.Record(old_value=mgp.Any, new_value=mgp.Number):
     """Increment a numeric property on a node."""
     old_value = node.properties.get(prop_name)
     if old_value is None:
         old_value = 0
-    new_value = int(old_value) + increment
+    if isinstance(old_value, bool) or not isinstance(old_value, (int, float)):
+        raise ValueError(f"Property '{prop_name}' is not numeric: {old_value!r}")
+    new_value = old_value + increment
     node.properties.set(prop_name, new_value)
     return mgp.Record(old_value=old_value, new_value=new_value)
 

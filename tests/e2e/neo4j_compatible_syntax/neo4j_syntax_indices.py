@@ -110,16 +110,19 @@ def test_neo4j_syntax_create_and_drop_constraints(cursor):
     execute_and_fetch_all(cursor, "CREATE (:Person {email: 'alice@example.com', name: 'Alice', age: 30})")
 
     # Unique violation: another Person with the same email.
-    with pytest.raises(mgclient.DatabaseError):
+    with pytest.raises(mgclient.DatabaseError) as unique_exc:
         execute_and_fetch_all(cursor, "CREATE (:Person {email: 'alice@example.com', name: 'Alice2', age: 31})")
+    assert "unique constraint violation on :Person(email)" in str(unique_exc.value)
 
     # Exists violation: Person without `name`.
-    with pytest.raises(mgclient.DatabaseError):
+    with pytest.raises(mgclient.DatabaseError) as exists_exc:
         execute_and_fetch_all(cursor, "CREATE (:Person {email: 'bob@example.com', age: 25})")
+    assert "existence constraint violation on :Person(name)" in str(exists_exc.value)
 
     # Type violation: `age` is not an INTEGER.
-    with pytest.raises(mgclient.DatabaseError):
+    with pytest.raises(mgclient.DatabaseError) as type_exc:
         execute_and_fetch_all(cursor, "CREATE (:Person {email: 'carol@example.com', name: 'Carol', age: 'thirty'})")
+    assert "IS TYPED INTEGER violation on Person(age)" in str(type_exc.value)
 
     execute_and_fetch_all(cursor, "DROP CONSTRAINT ON (n:Person) ASSERT n.email IS UNIQUE")
     execute_and_fetch_all(cursor, "DROP CONSTRAINT ON (n:Person) ASSERT EXISTS (n.name)")

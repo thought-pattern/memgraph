@@ -25,7 +25,6 @@ from pathlib import Path
 import platform
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -62,14 +61,12 @@ _PIN_MAP_SH = _SCRIPT_DIR / "ha_pin_map.sh"
 _RUSTLG = _SCRIPT_DIR / "rust_loadgen" / "target" / "release" / "rustlg"
 _CLUSTER_YAML = "ha_cluster_2_replicas_pinned.yaml"
 
-_HA_PORTS = (7687, 7688, 7689, 7690, 7691, 7692)
-
 _BATCH_SIZE = 10_000
 _NUM_BATCHES = 50
 _EXPECTED_NODES = _BATCH_SIZE * _NUM_BATCHES
 
-# Replica to poll for sync completion (port 7688 = instance_2 in the yaml)
-_REPLICA_PORT = 7688
+# Default replica bolt ports in ha_cluster_2_replicas_pinned.yaml (instance_2, instance_3)
+_REPLICA_PORTS = (7688, 7689)
 
 # Retry bounds for transient "cannot get read-only access" errors during writes
 _WRITE_MAX_RETRIES = 60
@@ -156,112 +153,209 @@ def _run_query(conn, query: str, params: Optional[dict] = None):
     return cursor.fetchall()
 
 
-def _reset_and_seed(main_port: int, replica_port: int) -> None:
+def _get_replica_ports(runner, main_port: int) -> list[int]:
+    """Return the bolt ports of all non-main data instances in the HA cluster."""
+    data_instances = getattr(runner, "_data_instances", None)
+    bolt_ports = getattr(runner, "_bolt_ports", None)
+    main_name = getattr(runner, "_main_name", None)
+    if data_instances and bolt_ports:
+        ports = [
+            int(bolt_ports[name])
+            for name in data_instances
+            if name != main_name and int(bolt_ports[name]) != main_port
+        ]
+        if ports:
+            return ports
+    return [port for port in _REPLICA_PORTS if port != main_port]
+
+
+def _reset_and_seed(main_port: int, replica_ports: list[int]) -> None:
     """Wipe ALL nodes (batched), recreate 500 K :Bench nodes + :Bench(id) index, wait for replica sync.
 
     DROP GRAPH is analytical-only; batched DETACH DELETE is used instead.
     """
     logger.info("Resetting graph on MAIN (port %d) …", main_port)
     conn = _mgclient_connect(main_port)
+    try:
+        for iteration in range(_WIPE_MAX_ITERS):
+            for attempt in range(_WRITE_MAX_RETRIES):
+                try:
+                    _run_query(conn, f"MATCH (n) WITH n LIMIT {_WIPE_BATCH_LIMIT} DETACH DELETE n")
+                    break
+                except Exception as exc:
+                    if attempt >= _WRITE_MAX_RETRIES - 1:
+                        raise RuntimeError(f"Wipe batch {iteration} failed after {_WRITE_MAX_RETRIES} attempts") from exc
+                    logger.debug("Wipe batch %d transient error (attempt %d): %s", iteration, attempt, exc)
+                    time.sleep(_WRITE_RETRY_DELAY_S)
 
-    for iteration in range(_WIPE_MAX_ITERS):
+            rows = _run_query(conn, "MATCH (n) RETURN count(n) AS c")
+            remaining = rows[0][0] if rows else 0
+            logger.debug("  After wipe batch %d: %d nodes remaining", iteration, remaining)
+            if remaining == 0:
+                break
+        else:
+            raise RuntimeError(
+                f"Graph wipe did not complete within {_WIPE_MAX_ITERS} batches "
+                f"(safety cap: {_WIPE_MAX_ITERS * _WIPE_BATCH_LIMIT} nodes)"
+            )
+
+        logger.info("Graph wiped; seeding %d :Bench nodes …", _EXPECTED_NODES)
+
+        for batch in range(_NUM_BATCHES):
+            lo = batch * _BATCH_SIZE
+            hi = lo + _BATCH_SIZE - 1
+            for attempt in range(_WRITE_MAX_RETRIES):
+                try:
+                    _run_query(
+                        conn,
+                        "UNWIND range($a, $b) AS i CREATE (:Bench {id: i, x: i % 1000})",
+                        {"a": lo, "b": hi},
+                    )
+                    break
+                except Exception as exc:
+                    if attempt >= _WRITE_MAX_RETRIES - 1:
+                        raise RuntimeError(f"Batch {batch} failed after {_WRITE_MAX_RETRIES} attempts") from exc
+                    logger.debug("Batch %d transient error (attempt %d): %s", batch, attempt, exc)
+                    time.sleep(_WRITE_RETRY_DELAY_S)
+
+            if (batch + 1) % 10 == 0:
+                logger.info("  … inserted %d / %d nodes", (batch + 1) * _BATCH_SIZE, _EXPECTED_NODES)
+
+        # The :Bench(id) index may already exist if the previous cell's wipe only removed nodes
+        # (schema objects survive a data wipe).  Tolerate "already exists" errors.
         for attempt in range(_WRITE_MAX_RETRIES):
             try:
-                _run_query(conn, f"MATCH (n) WITH n LIMIT {_WIPE_BATCH_LIMIT} DETACH DELETE n")
+                _run_query(conn, "CREATE INDEX ON :Bench(id)")
                 break
             except Exception as exc:
+                exc_str = str(exc).lower()
+                if "already exists" in exc_str or "index already" in exc_str:
+                    logger.debug("CREATE INDEX ON :Bench(id) — index already exists, skipping.")
+                    break
                 if attempt >= _WRITE_MAX_RETRIES - 1:
-                    raise RuntimeError(f"Wipe batch {iteration} failed after {_WRITE_MAX_RETRIES} attempts") from exc
-                logger.debug("Wipe batch %d transient error (attempt %d): %s", iteration, attempt, exc)
+                    raise RuntimeError("Could not create :Bench(id) index") from exc
+                logger.debug("CREATE INDEX transient error (attempt %d): %s", attempt, exc)
                 time.sleep(_WRITE_RETRY_DELAY_S)
 
-        rows = _run_query(conn, "MATCH (n) RETURN count(n) AS c")
-        remaining = rows[0][0] if rows else 0
-        logger.debug("  After wipe batch %d: %d nodes remaining", iteration, remaining)
-        if remaining == 0:
-            break
-    else:
-        raise RuntimeError(
-            f"Graph wipe did not complete within {_WIPE_MAX_ITERS} batches "
-            f"(safety cap: {_WIPE_MAX_ITERS * _WIPE_BATCH_LIMIT} nodes)"
-        )
-
-    logger.info("Graph wiped; seeding %d :Bench nodes …", _EXPECTED_NODES)
-
-    for batch in range(_NUM_BATCHES):
-        lo = batch * _BATCH_SIZE
-        hi = lo + _BATCH_SIZE - 1
-        for attempt in range(_WRITE_MAX_RETRIES):
-            try:
-                _run_query(
-                    conn,
-                    "UNWIND range($a, $b) AS i CREATE (:Bench {id: i, x: i % 1000})",
-                    {"a": lo, "b": hi},
-                )
-                break
-            except Exception as exc:
-                if attempt >= _WRITE_MAX_RETRIES - 1:
-                    raise RuntimeError(f"Batch {batch} failed after {_WRITE_MAX_RETRIES} attempts") from exc
-                logger.debug("Batch %d transient error (attempt %d): %s", batch, attempt, exc)
-                time.sleep(_WRITE_RETRY_DELAY_S)
-
-        if (batch + 1) % 10 == 0:
-            logger.info("  … inserted %d / %d nodes", (batch + 1) * _BATCH_SIZE, _EXPECTED_NODES)
-
-    # The :Bench(id) index may already exist if the previous cell's wipe only removed nodes
-    # (schema objects survive a data wipe).  Tolerate "already exists" errors.
-    for attempt in range(_WRITE_MAX_RETRIES):
-        try:
-            _run_query(conn, "CREATE INDEX ON :Bench(id)")
-            break
-        except Exception as exc:
-            exc_str = str(exc).lower()
-            if "already exists" in exc_str or "index already" in exc_str:
-                logger.debug("CREATE INDEX ON :Bench(id) — index already exists, skipping.")
-                break
-            if attempt >= _WRITE_MAX_RETRIES - 1:
-                raise RuntimeError("Could not create :Bench(id) index") from exc
-            logger.debug("CREATE INDEX transient error (attempt %d): %s", attempt, exc)
-            time.sleep(_WRITE_RETRY_DELAY_S)
+        total_rows = _run_query(conn, "MATCH (n) RETURN count(n) AS c")
+        bench_rows = _run_query(conn, "MATCH (n:Bench) RETURN count(n) AS c")
+        main_total = total_rows[0][0] if total_rows else 0
+        main_bench = bench_rows[0][0] if bench_rows else 0
+        if main_total != _EXPECTED_NODES or main_bench != _EXPECTED_NODES:
+            raise RuntimeError(
+                f"MAIN (port {main_port}) holds unexpected node counts after seeding: "
+                f"total={main_total}, bench={main_bench}, expected={_EXPECTED_NODES}"
+            )
+    finally:
+        conn.close()
 
     logger.info(":Bench dataset and index ready on MAIN.")
-    _wait_for_replica_sync(replica_port, _EXPECTED_NODES)
+    _wait_for_replica_sync(main_port, replica_ports, _EXPECTED_NODES)
 
 
-def _wait_for_replica_sync(replica_port: int, expected_nodes: int) -> None:
-    """Poll the replica until it reports `expected_nodes` :Bench nodes."""
-    logger.info("Waiting for replica (port %d) to hold %d :Bench nodes …", replica_port, expected_nodes)
+def _replicas_ready_on_main(conn, expected_replicas: int) -> tuple[bool, str]:
+    """Return (ready, detail) from SHOW REPLICAS on MAIN."""
+    rows = _run_query(conn, "SHOW REPLICAS;")
+    if len(rows) != expected_replicas:
+        return False, f"main reports {len(rows)} replicas, expected {expected_replicas}"
+    for row in rows:
+        statuses = [field["status"] for field in row if isinstance(field, dict) and "status" in field]
+        if not statuses or any(status != "ready" for status in statuses):
+            return False, f"replica {row[0]} not ready: {row}"
+    return True, "ready"
+
+
+def _wait_for_replica_sync(main_port: int, replica_ports: list[int], expected_nodes: int) -> None:
+    """Poll MAIN and every replica until all replicas are ready and hold exact `expected_nodes`."""
+    if not replica_ports:
+        raise RuntimeError("No replica ports configured for sync verification")
+
+    logger.info(
+        "Waiting for replicas %s to be ready and hold exactly %d :Bench nodes …",
+        replica_ports,
+        expected_nodes,
+    )
     deadline = time.monotonic() + _REPLICA_SYNC_TIMEOUT_S
-    conn = _mgclient_connect(replica_port, retries=20, delay=2.0)
-    last_count = -1
+    main_conn = _mgclient_connect(main_port, retries=20, delay=2.0)
+    replica_conns = {port: _mgclient_connect(port, retries=20, delay=2.0) for port in replica_ports}
+    last_state: dict[int, tuple[int, int]] = {}
+    last_problem = "not checked yet"
 
-    while time.monotonic() < deadline:
-        try:
-            rows = _run_query(conn, "MATCH (n:Bench) RETURN count(n) AS c")
-            count = rows[0][0] if rows else 0
-        except Exception as exc:
-            logger.debug("Replica count query failed: %s — reconnecting", exc)
+    try:
+        while time.monotonic() < deadline:
             try:
-                conn = _mgclient_connect(replica_port, retries=5, delay=1.0)
+                ready, detail = _replicas_ready_on_main(main_conn, len(replica_ports))
+            except Exception as exc:
+                logger.debug("MAIN SHOW REPLICAS failed: %s — reconnecting", exc)
+                ready, detail = False, f"SHOW REPLICAS failed ({exc})"
+                try:
+                    main_conn.close()
+                except Exception:
+                    pass
+                try:
+                    main_conn = _mgclient_connect(main_port, retries=5, delay=1.0)
+                except Exception:
+                    pass
+
+            not_synced = {}
+            for port in replica_ports:
+                try:
+                    total_rows = _run_query(replica_conns[port], "MATCH (n) RETURN count(n) AS c")
+                    bench_rows = _run_query(replica_conns[port], "MATCH (n:Bench) RETURN count(n) AS c")
+                    total_count = total_rows[0][0] if total_rows else 0
+                    bench_count = bench_rows[0][0] if bench_rows else 0
+                except Exception as exc:
+                    logger.debug("Replica (port %d) count query failed: %s — reconnecting", port, exc)
+                    not_synced[port] = f"query failed ({exc})"
+                    try:
+                        replica_conns[port].close()
+                    except Exception:
+                        pass
+                    try:
+                        replica_conns[port] = _mgclient_connect(port, retries=5, delay=1.0)
+                    except Exception:
+                        pass
+                    continue
+
+                state = (total_count, bench_count)
+                if last_state.get(port) != state:
+                    logger.info(
+                        "  Replica port %d counts: total=%d, bench=%d / %d",
+                        port,
+                        total_count,
+                        bench_count,
+                        expected_nodes,
+                    )
+                    last_state[port] = state
+
+                if total_count != expected_nodes or bench_count != expected_nodes:
+                    not_synced[port] = f"total={total_count}, bench={bench_count}"
+
+            if ready and not not_synced:
+                logger.info(
+                    "All replicas %s are ready and in exact sync (%d nodes).",
+                    replica_ports,
+                    expected_nodes,
+                )
+                return
+
+            last_problem = f"main={detail}, replicas={not_synced}"
+            time.sleep(_REPLICA_SYNC_POLL_S)
+
+        raise RuntimeError(
+            f"Replicas {replica_ports} did not reach exact sync ({expected_nodes} nodes) and ready state "
+            f"within {_REPLICA_SYNC_TIMEOUT_S}s ({last_problem})"
+        )
+    finally:
+        try:
+            main_conn.close()
+        except Exception:
+            pass
+        for conn in replica_conns.values():
+            try:
+                conn.close()
             except Exception:
                 pass
-            time.sleep(_REPLICA_SYNC_POLL_S)
-            continue
-
-        if count != last_count:
-            logger.info("  Replica :Bench count = %d / %d", count, expected_nodes)
-            last_count = count
-
-        if count >= expected_nodes:
-            logger.info("Replica is in sync (%d nodes).", count)
-            return
-
-        time.sleep(_REPLICA_SYNC_POLL_S)
-
-    raise RuntimeError(
-        f"Replica did not reach {expected_nodes} :Bench nodes within "
-        f"{_REPLICA_SYNC_TIMEOUT_S}s (last count: {last_count})"
-    )
 
 
 def _run_rustlg(
@@ -320,38 +414,28 @@ def _run_rustlg(
     return {"combined_qps": combined_qps, "read_qps": read_qps, "write_qps": write_qps}
 
 
-def _kill_leftover_ha_processes() -> None:
-    """Best-effort: kill any memgraph processes listening on the HA ports."""
-    for port in _HA_PORTS:
+def _collect_runner_procs(runner, tracked_procs: dict[int, subprocess.Popen]) -> None:
+    """Record subprocess.Popen handles currently owned by the HA runner."""
+    mg_runner = getattr(runner, "_mg_runner", None)
+    if mg_runner is None:
+        return
+    for instance in getattr(mg_runner, "MEMGRAPH_INSTANCES", {}).values():
+        proc = getattr(instance, "proc_mg", None)
+        if proc is not None:
+            tracked_procs[proc.pid] = proc
+
+
+def _kill_leftover_ha_processes(tracked_procs: dict[int, subprocess.Popen]) -> None:
+    """Best-effort: terminate any processes started by this benchmark that are still running."""
+    for pid, proc in tracked_procs.items():
+        if proc.poll() is not None:
+            continue
         try:
-            result = subprocess.run(
-                ["fuser", str(port) + "/tcp"],
-                capture_output=True,
-                text=True,
-            )
-            pids = result.stdout.split()
-            for pid_str in pids:
-                try:
-                    os.kill(int(pid_str), signal.SIGKILL)
-                    logger.info("Killed leftover process %s on port %d", pid_str, port)
-                except ProcessLookupError:
-                    pass
-        except FileNotFoundError:
-            # fuser not available; try lsof
-            try:
-                result = subprocess.run(
-                    ["lsof", "-t", f"-i:{port}"],
-                    capture_output=True,
-                    text=True,
-                )
-                for pid_str in result.stdout.split():
-                    try:
-                        os.kill(int(pid_str), signal.SIGKILL)
-                        logger.info("Killed leftover process %s on port %d (lsof)", pid_str, port)
-                    except ProcessLookupError:
-                        pass
-            except FileNotFoundError:
-                logger.debug("Neither fuser nor lsof available; skipping port-kill sweep")
+            proc.kill()
+            proc.wait(timeout=10)
+            logger.info("Killed leftover benchmark process %d", pid)
+        except (ProcessLookupError, subprocess.TimeoutExpired):
+            pass
 
 
 def _build_result_json(
@@ -480,29 +564,34 @@ def main() -> None:
 
     # init phase registers instances and coordinators; measurement phase re-starts with existing Raft state.
     results: dict[tuple[str, str], dict[str, float]] = {}
+    tracked_procs: dict[int, subprocess.Popen] = {}
 
     try:
         logger.info("Starting HA cluster (init phase) …")
         runner.start_db_init("rust_bench_init")
+        _collect_runner_procs(runner, tracked_procs)
         logger.info("Cluster init phase up; stopping to checkpoint …")
         runner.stop_db_init("rust_bench_init")
 
         logger.info("Starting HA cluster (measurement phase) …")
         runner.start_db("rust_bench")
+        _collect_runner_procs(runner, tracked_procs)
 
         main_port = runner.get_database_port()
-        logger.info("MAIN is on bolt port %d.", main_port)
+        replica_ports = _get_replica_ports(runner, main_port)
+        logger.info("MAIN is on bolt port %d; replicas on ports %s.", main_port, replica_ports)
 
         for label, rustlg_mode, write_batch, arm_nthreads in _BENCH_ARMS:
             nthreads = arm_nthreads if arm_nthreads is not None else args.threads
             for target in ("direct", "routing"):
-                _reset_and_seed(main_port, _REPLICA_PORT)
+                _reset_and_seed(main_port, replica_ports)
                 results[(label, target)] = _run_rustlg(
                     rustlg_mode, target, nthreads, args.duration, _SPLIT_WRITERS, client_pin, write_batch
                 )
 
     finally:
         logger.info("Tearing down HA cluster …")
+        _collect_runner_procs(runner, tracked_procs)
         try:
             runner.stop_db("rust_bench")
         except Exception as exc:
@@ -515,7 +604,7 @@ def main() -> None:
             runner._cleanup()
         except Exception as exc:
             logger.warning("_cleanup raised (ignored during teardown): %s", exc)
-        _kill_leftover_ha_processes()
+        _kill_leftover_ha_processes(tracked_procs)
 
     result = _build_result_json(
         threads=args.threads,

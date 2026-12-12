@@ -52,7 +52,16 @@ def parse_args():
         "max_property_value - 1.",
     )
     parser.add_argument("--create-pack-size", type=int, default=1, help="Number of CREATE clauses in a query")
-    return parser.parse_args()
+    parsed_args = parser.parse_args()
+    if parsed_args.worker_count <= 0:
+        parser.error("--worker-count must be a positive integer")
+    if parsed_args.vertex_count <= 0:
+        parser.error("--vertex-count must be a positive integer")
+    if parsed_args.max_property_value <= 0:
+        parser.error("--max-property-value must be a positive integer")
+    if parsed_args.create_pack_size <= 0:
+        parser.error("--create-pack-size must be a positive integer")
+    return parsed_args
 
 
 log = logging.getLogger(__name__)

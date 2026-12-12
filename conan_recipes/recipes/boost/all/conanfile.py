@@ -4,6 +4,7 @@ import os
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 
 from conan import ConanFile
@@ -191,7 +192,7 @@ class BoostConan(ConanFile):
             cppstd_flags.setdefault("11", "11" if gcc_version >= "4.7" else "0x" if gcc_version >= "4.3" else None)
             cppstd_flags.setdefault("14", "14" if gcc_version >= "4.9" else "1y" if gcc_version >= "4.8" else None)
             cppstd_flags.setdefault("17", "17" if gcc_version >= "5.2" else "1z" if gcc_version >= "5" else None)
-            cppstd_flags.setdefault("20", "2a" if gcc_version >= "8" else "20" if gcc_version >= "12" else None)
+            cppstd_flags.setdefault("20", "20" if gcc_version >= "12" else "2a" if gcc_version >= "8" else None)
             cppstd_flags.setdefault("23", "2b" if gcc_version >= "11" else None)
             return cppstd_flags.get(cppstd.lstrip("gnu"))
 
@@ -202,8 +203,8 @@ class BoostConan(ConanFile):
             cppstd_flags.setdefault("11", "11" if clang_version >= "3.1" else "0x" if clang_version >= "2.1" else None)
             cppstd_flags.setdefault("14", "14" if clang_version >= "3.5" else "1y" if clang_version >= "3.4" else None)
             cppstd_flags.setdefault("17", "17" if clang_version >= "5" else "1z" if clang_version >= "3.5" else None)
-            cppstd_flags.setdefault("20", "2a" if clang_version >= "6" else "20" if clang_version >= "12" else None)
-            cppstd_flags.setdefault("23", "2b" if clang_version >= "13"  else "23" if clang_version >= "17" else None)
+            cppstd_flags.setdefault("20", "20" if clang_version >= "12" else "2a" if clang_version >= "6" else None)
+            cppstd_flags.setdefault("23", "23" if clang_version >= "17" else "2b" if clang_version >= "13" else None)
             return cppstd_flags.get(cppstd.lstrip("gnu"))
 
 
@@ -1505,7 +1506,10 @@ class BoostConan(ConanFile):
             flags.append(f"--python-buildid={self.options.python_buildid}")
 
         if self.options.extra_b2_flags:
-            flags.extend(shlex.split(str(self.options.extra_b2_flags)))
+            flags.extend(
+                subprocess.list2cmdline([flag]) if os.name == "nt" else shlex.quote(flag)
+                for flag in shlex.split(str(self.options.extra_b2_flags))
+            )
 
         njobs = build_jobs(self)
         njobs = f"-j{njobs}" if njobs else ""  # boost.build doesn't take -j0 as valid
@@ -1808,7 +1812,8 @@ class BoostConan(ConanFile):
         for bc_file in os.listdir(staged_libs):
             if bc_file.startswith("lib") and bc_file.endswith(".bc"):
                 a_file = bc_file[:-3] + ".a"
-                cmd = f"emar q {os.path.join(staged_libs, a_file)} {os.path.join(staged_libs, bc_file)}"
+                args = ["emar", "q", os.path.join(staged_libs, a_file), os.path.join(staged_libs, bc_file)]
+                cmd = subprocess.list2cmdline(args) if os.name == "nt" else shlex.join(args)
                 self.output.info(cmd)
                 self.run(cmd)
 

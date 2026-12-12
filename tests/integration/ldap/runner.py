@@ -52,10 +52,14 @@ roles:
 """
 
 
-def wait_for_server(port, delay=0.1):
+def wait_for_server(port, process=None, name="server", delay=0.1):
     cmd = ["nc", "-z", "-w", "1", "127.0.0.1", str(port)]
     while subprocess.call(cmd) != 0:
+        if process is not None and process.poll() is not None:
+            raise RuntimeError(f"{name} process exited prematurely with code {process.returncode}")
         time.sleep(0.01)
+    if process is not None and process.poll() is not None:
+        raise RuntimeError(f"{name} process exited prematurely with code {process.returncode}")
     time.sleep(delay)
 
 
@@ -133,21 +137,18 @@ class Memgraph:
         self._process = subprocess.Popen(args)
         time.sleep(0.1)
         assert self._process.poll() is None, "Memgraph process died prematurely!"
-        wait_for_server(BOLT_PORT)
+        wait_for_server(BOLT_PORT, self._process, name="Memgraph")
 
     def stop(self, check=True):
         if self._process is None:
             return 0
-        pid = self._process.pid
-        try:
-            os.kill(pid, SIGNAL_SIGTERM)
-        except os.OSError:
-            if check:
-                assert False
-            return -1
-        self._process.wait()
+        if self._process.poll() is None:
+            self._process.terminate()
+        ret = self._process.wait()
         self._process = None
-        return 0
+        if check and ret != 0:
+            assert False, f"Memgraph process exited with code {ret}"
+        return ret
 
 
 def initialize_test(memgraph, tester_binary, **kwargs):
@@ -325,11 +326,8 @@ if __name__ == "__main__":
     # Start the slapd binary
     slapd_args = [os.path.join(args.openldap_dir, "exe", "libexec", "slapd"), "-h", "ldap://127.0.0.1:1389/", "-d", "0"]
     slapd = subprocess.Popen(slapd_args)
-    time.sleep(0.1)
-    assert slapd.poll() is None, "slapd process died prematurely!"
-    wait_for_server(1389)
 
-    # Register cleanup function
+    # Register cleanup function before waiting for readiness
     @atexit.register
     def cleanup():
         mg_stat = memgraph.stop(check=False)
@@ -343,6 +341,10 @@ if __name__ == "__main__":
             print("slapd process didn't exit cleanly!")
 
         assert mg_stat == 0 and slapd_stat == 0, "Some of the processes " "(memgraph, slapd) crashed!"
+
+    time.sleep(0.1)
+    assert slapd.poll() is None, "slapd process died prematurely!"
+    wait_for_server(1389, slapd, name="slapd")
 
     # Execute tests
     names = sorted(globals().keys())

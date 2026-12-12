@@ -12,6 +12,7 @@
 from functools import partial
 from itertools import chain
 from multiprocessing import Barrier, Process, Value
+from multiprocessing.connection import wait as wait_sentinels
 import time
 import typing
 
@@ -41,6 +42,10 @@ class SerializationFixture:
         execute_and_fetch_all(cursor, query)
         self.primary_connection.commit()
 
+    def query(self, query, params=None):
+        cursor = self.primary_connection.cursor()
+        return execute_and_fetch_all(cursor, query, params or {})
+
     def run(self, phase1_txs, phase2_txs):
         processes = []
         barrier = Barrier(len(phase1_txs) + len(phase2_txs))
@@ -58,8 +63,32 @@ class SerializationFixture:
         for process in processes:
             process.start()
 
-        for process in processes:
-            process.join()
+        remaining = {process.sentinel: process for process in processes}
+        abnormal_exits = []
+        try:
+            while remaining:
+                ready = wait_sentinels(list(remaining.keys()))
+                for sentinel in ready:
+                    process = remaining.pop(sentinel)
+                    process.join()
+                    if process.exitcode != 0:
+                        abnormal_exits.append(process.exitcode)
+                        barrier.abort()
+                if abnormal_exits and remaining:
+                    for process in remaining.values():
+                        if process.is_alive():
+                            process.terminate()
+                    for process in remaining.values():
+                        process.join()
+                    remaining.clear()
+        finally:
+            for process in remaining.values():
+                if process.is_alive():
+                    process.terminate()
+                process.join()
+
+        if abnormal_exits:
+            raise RuntimeError(f"Serialization worker exited abnormally with code(s): {abnormal_exits}")
 
         return (self.passes.value, self.fails.value)
 
@@ -72,11 +101,14 @@ class SerializationFixture:
         """Phase 1 transactions execute the query, hit a barrier, and then
         sleep for `wait` seconds
         """
+        connection = None
+        reached_barrier = False
         try:
             connection = self._make_connection()
             cursor = connection.cursor()
             cursor.execute(query, args)
             barrier.wait()
+            reached_barrier = True
             if sleep_duration:
                 time.sleep(sleep_duration)
             connection.commit()
@@ -86,11 +118,19 @@ class SerializationFixture:
             print(str(e))
             with self.fails.get_lock():
                 self.fails.value += 1
+        finally:
+            if not reached_barrier:
+                barrier.abort()
+            if connection is not None:
+                connection.close()
 
     def _execute_phase_2(self, query, args, barrier):
         """Phase 2 transactions hit the barrier, and the execute the query"""
+        connection = None
+        reached_barrier = False
         try:
             barrier.wait()
+            reached_barrier = True
             connection = self._make_connection()
             cursor = connection.cursor()
             cursor.execute(query, args)
@@ -101,6 +141,11 @@ class SerializationFixture:
             print(str(e))
             with self.fails.get_lock():
                 self.fails.value += 1
+        finally:
+            if not reached_barrier:
+                barrier.abort()
+            if connection is not None:
+                connection.close()
 
 
 @pytest.fixture

@@ -405,18 +405,22 @@ def test_json_counters_are_aggregate_across_databases(populated_databases, secti
     """Counters aggregate across all databases."""
     conn = mgclient.connect(host="localhost", port=7687)
     conn.autocommit = True
-    cursor = conn.cursor()
+    try:
+        cursor = conn.cursor()
 
-    before = scrape_json()[section][counter]
+        execute(cursor, "USE DATABASE memgraph")
+        before_memgraph = scrape_json()[section][counter]
+        execute(cursor, "CREATE ()")
+        after_memgraph = scrape_json()[section][counter]
+        assert after_memgraph - before_memgraph >= 1
 
-    execute(cursor, "USE DATABASE memgraph")
-    execute(cursor, "CREATE ()")
-    execute(cursor, "USE DATABASE db2")
-    execute(cursor, "CREATE ()")
-
-    after = scrape_json()[section][counter]
-    assert after - before >= 2
-    conn.close()
+        execute(cursor, "USE DATABASE db2")
+        before_db2 = scrape_json()[section][counter]
+        execute(cursor, "CREATE ()")
+        after_db2 = scrape_json()[section][counter]
+        assert after_db2 - before_db2 >= 1
+    finally:
+        conn.close()
 
 
 if __name__ == "__main__":

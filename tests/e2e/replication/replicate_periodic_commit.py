@@ -14,6 +14,7 @@ import sys
 
 from common import execute_and_fetch_all
 import interactive_mg_runner
+import mgclient
 from mg_utils import mg_sleep_and_assert_collection
 import pytest
 
@@ -79,6 +80,13 @@ def test_periodic_commit_replication(connection):
     cursor_replica_2 = connection(7689, "replica").cursor()
     replica_2_data = get_periodic_commit_data(cursor_replica_2)
     assert replica_2_data == [(1,), (2,), (3,)]
+
+    # 3/
+    periodic_write = "USING PERIODIC COMMIT 1 UNWIND range(4, 6) AS x CREATE (:A {id: x})"
+    for replica_cursor in (cursor_replica, cursor_replica_2):
+        with pytest.raises(mgclient.DatabaseError, match="Write queries are forbidden on the replica instance"):
+            execute_and_fetch_all(replica_cursor, periodic_write)
+        assert get_periodic_commit_data(replica_cursor) == [(1,), (2,), (3,)]
 
 
 if __name__ == "__main__":

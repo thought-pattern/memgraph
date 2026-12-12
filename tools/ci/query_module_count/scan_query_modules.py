@@ -31,6 +31,11 @@ def strip_comments_preserve_strings(text: str) -> str:
         nxt = text[i + 1] if i + 1 < n else ""
 
         if state == "code":
+            raw_end = find_cpp_raw_string_end(text, i)
+            if raw_end is not None:
+                result.append(text[i:raw_end])
+                i = raw_end
+                continue
             if ch == "/" and nxt == "/":
                 result.extend("  ")
                 i += 2
@@ -173,13 +178,123 @@ def split_top_level_args(arg_text: str) -> list[str]:
     return args
 
 
+def find_cpp_raw_string_end(text: str, start_idx: int) -> int | None:
+    """Return index immediately after a C++ raw string `R"delim(...)delim"` starting at `start_idx`."""
+    n = len(text)
+    if start_idx + 1 >= n or text[start_idx] != "R" or text[start_idx + 1] != '"':
+        return None
+    if start_idx > 0 and (text[start_idx - 1].isalnum() or text[start_idx - 1] == "_"):
+        return None
+    paren_idx = text.find("(", start_idx + 2)
+    if paren_idx == -1:
+        return None
+    delimiter = text[start_idx + 2 : paren_idx]
+    if any(ch.isspace() or ch in {")", "\\"} for ch in delimiter):
+        return None
+    closing = f"){delimiter}\""
+    close_idx = text.find(closing, paren_idx + 1)
+    if close_idx == -1:
+        return None
+    return close_idx + len(closing)
+
+
+def mask_string_literals(text: str) -> str:
+    """Replace string and character literals with spaces while preserving offsets and newlines."""
+    result: list[str] = []
+    i = 0
+    n = len(text)
+
+    while i < n:
+        ch = text[i]
+        raw_end = find_cpp_raw_string_end(text, i)
+        if raw_end is not None:
+            result.extend("\n" if c == "\n" else " " for c in text[i:raw_end])
+            i = raw_end
+            continue
+
+        if ch == '"':
+            result.append(" ")
+            i += 1
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    result.append(" ")
+                    result.append("\n" if text[i + 1] == "\n" else " ")
+                    i += 2
+                    continue
+                result.append("\n" if c == "\n" else " ")
+                i += 1
+                if c == '"':
+                    break
+            continue
+
+        if ch == "'" and i + 2 < n:
+            if text[i + 1] == "\\" and i + 3 < n and text[i + 3] == "'":
+                result.extend("    ")
+                i += 4
+                continue
+            if text[i + 1] not in {"'", "\n"} and text[i + 2] == "'":
+                result.extend("   ")
+                i += 3
+                continue
+
+        result.append(ch)
+        i += 1
+
+    return "".join(result)
+
+
+ESCAPE_SEQUENCE_RE = re.compile(
+    r"\\(?:u\{([0-9A-Fa-f]+)\}|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|x([0-9A-Fa-f]{2})|([0-7]{1,3})|(.))",
+    flags=re.DOTALL,
+)
+
+SIMPLE_ESCAPES = {
+    "a": "\a",
+    "b": "\b",
+    "f": "\f",
+    "n": "\n",
+    "r": "\r",
+    "t": "\t",
+    "v": "\v",
+    "\\": "\\",
+    '"': '"',
+    "'": "'",
+}
+
+
+def decode_string_literal(raw: str) -> str:
+    """Decode C/C++/Rust escape sequences without corrupting non-ASCII UTF-8 text."""
+
+    def replace_escape(match: re.Match[str]) -> str:
+        rust_u, u4, u8, hex2, octal, simple = match.groups()
+        if rust_u is not None:
+            return chr(int(rust_u, 16))
+        if u4 is not None:
+            return chr(int(u4, 16))
+        if u8 is not None:
+            return chr(int(u8, 16))
+        if hex2 is not None:
+            return chr(int(hex2, 16))
+        if octal is not None:
+            return chr(int(octal, 8))
+        if simple is not None:
+            return SIMPLE_ESCAPES.get(simple, "\\" + simple)
+        return match.group(0)
+
+    return ESCAPE_SEQUENCE_RE.sub(replace_escape, raw)
+
+
 def iter_calls(text: str, pattern: str) -> list[tuple[str, list[str]]]:
     """Find matching call sites and return the callee plus parsed arguments."""
     compiled = re.compile(pattern)
+    search_text = mask_string_literals(text)
     calls: list[tuple[str, list[str]]] = []
-    for match in compiled.finditer(text):
+    for match in compiled.finditer(search_text):
         callee = match.group("callee").strip()
-        open_idx = text.find("(", match.start())
+        open_idx = search_text.find("(", match.start())
+        if open_idx == -1:
+            continue
         close_idx = find_matching_paren(text, open_idx)
         if close_idx is None:
             continue
@@ -193,7 +308,7 @@ def extract_string_literal(expr: str) -> str | None:
     match = re.search(r'"((?:\\.|[^"\\])*)"', expr, flags=re.DOTALL)
     if not match:
         return None
-    return bytes(match.group(1), "utf-8").decode("unicode_escape")
+    return decode_string_literal(match.group(1))
 
 
 def simplify_name_expression(expr: str) -> str:
@@ -237,7 +352,7 @@ def build_local_string_constants(text: str) -> dict[str, str]:
     mapping: dict[str, str] = {}
     for pattern in patterns:
         for name, value in re.findall(pattern, text):
-            mapping[name] = bytes(value, "utf-8").decode("unicode_escape")
+            mapping[name] = decode_string_literal(value)
     return mapping
 
 
@@ -422,6 +537,48 @@ def append_item(result: dict[str, Any], category: str, language: str, item: dict
     result[category][language].append(item)
 
 
+def is_main_guard(node: ast.If) -> bool:
+    """Return True for `if __name__ == '__main__':` blocks that do not run at import."""
+    test = node.test
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return False
+    if not isinstance(test.ops[0], ast.Eq):
+        return False
+    left, right = test.left, test.comparators[0]
+    is_left_name = isinstance(left, ast.Name) and left.id == "__name__"
+    is_right_main = isinstance(right, ast.Constant) and right.value == "__main__"
+    is_right_name = isinstance(right, ast.Name) and right.id == "__name__"
+    is_left_main = isinstance(left, ast.Constant) and left.value == "__main__"
+    return (is_left_name and is_right_main) or (is_right_name and is_left_main)
+
+
+def iter_module_statements(statements: list[ast.stmt], conditional: bool = False) -> list[tuple[ast.stmt, bool]]:
+    """Collect statements executed at module import time, tracking conditional status."""
+    collected: list[tuple[ast.stmt, bool]] = []
+    try_types: tuple[type[ast.AST], ...] = (ast.Try, ast.TryStar) if hasattr(ast, "TryStar") else (ast.Try,)
+    for stmt in statements:
+        collected.append((stmt, conditional))
+        if isinstance(stmt, ast.If):
+            if not is_main_guard(stmt):
+                collected.extend(iter_module_statements(stmt.body, conditional=True))
+            collected.extend(iter_module_statements(stmt.orelse, conditional=True))
+        elif isinstance(stmt, try_types):
+            collected.extend(iter_module_statements(stmt.body, conditional=True))
+            for handler in stmt.handlers:
+                collected.extend(iter_module_statements(handler.body, conditional=True))
+            collected.extend(iter_module_statements(stmt.orelse, conditional=True))
+            collected.extend(iter_module_statements(stmt.finalbody, conditional=True))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            collected.extend(iter_module_statements(stmt.body, conditional=conditional))
+        elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+            collected.extend(iter_module_statements(stmt.body, conditional=True))
+            collected.extend(iter_module_statements(stmt.orelse, conditional=True))
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                collected.extend(iter_module_statements(case.body, conditional=True))
+    return collected
+
+
 def parse_python_file(path: Path, result: dict[str, Any]) -> None:
     """Parse Python decorators and batch registration calls into result entries."""
     text = path.read_text(encoding="utf-8")
@@ -433,7 +590,8 @@ def parse_python_file(path: Path, result: dict[str, Any]) -> None:
     module_name = module_name_from_path(path)
     rel_path = relative_path(path)
 
-    for node in tree.body:
+    for node, is_conditional in iter_module_statements(tree.body):
+        conditional_flag = True if is_conditional else None
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for decorator in node.decorator_list:
                 decorator_name = full_attr_name(decorator)
@@ -447,6 +605,7 @@ def parse_python_file(path: Path, result: dict[str, Any]) -> None:
                             "name": node.name,
                             "kind": "read",
                             "path": rel_path,
+                            "conditional": conditional_flag,
                         },
                     )
                 elif decorator_name == "mgp.write_proc":
@@ -459,6 +618,7 @@ def parse_python_file(path: Path, result: dict[str, Any]) -> None:
                             "name": node.name,
                             "kind": "write",
                             "path": rel_path,
+                            "conditional": conditional_flag,
                         },
                     )
                 elif decorator_name == "mgp.function":
@@ -471,6 +631,7 @@ def parse_python_file(path: Path, result: dict[str, Any]) -> None:
                             "name": node.name,
                             "kind": "function",
                             "path": rel_path,
+                            "conditional": conditional_flag,
                         },
                     )
 
@@ -492,6 +653,7 @@ def parse_python_file(path: Path, result: dict[str, Any]) -> None:
                     "name": callback_name,
                     "kind": "batch_read" if call_name.endswith("batch_read_proc") else "batch_write",
                     "path": rel_path,
+                    "conditional": conditional_flag,
                 },
             )
 
@@ -717,7 +879,7 @@ def parse_cpp_mg_registered_procedures(path: Path, result: dict[str, Any]) -> No
         flags=re.DOTALL,
     )
     for value in proc_name_pattern.findall(clean):
-        found_names.add(bytes(value, "utf-8").decode("unicode_escape"))
+        found_names.add(decode_string_literal(value))
 
     constants = build_local_string_constants(clean)
 

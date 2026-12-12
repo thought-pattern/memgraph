@@ -70,7 +70,8 @@ def dump_database(output_file):
 
 
 def execute_test(memgraph_binary: Path, test_directory, test_type, write_expected, light_edge=False):
-    assert test_type in ["SNAPSHOT", "WAL"], "Test type should be either 'SNAPSHOT' or 'WAL'."
+    if test_type not in ("SNAPSHOT", "WAL"):
+        raise ValueError("Test type should be either 'SNAPSHOT' or 'WAL'.")
     mode_label = " [light-edge]" if light_edge else ""
     print(
         "\033[1;36m~~ Executing test {} ({}){} ~~\033[0m".format(
@@ -115,12 +116,16 @@ def execute_test(memgraph_binary: Path, test_directory, test_type, write_expecte
     else:
         # Compare dump files (sort so that non-deterministic order, e.g. of indices, does not fail the test)
         expected_dump_file = os.path.join(test_directory, dump_file_name)
-        assert os.path.exists(expected_dump_file), "Could not find expected dump path {}".format(expected_dump_file)
+        if not os.path.exists(expected_dump_file):
+            raise FileNotFoundError("Could not find expected dump path {}".format(expected_dump_file))
         queries_got = sorted(read_content(dump_output_file.name))
         queries_expected = sorted(read_content(expected_dump_file))
-        assert queries_got == queries_expected, "Expected\n{}\nto be equal to\n" "{}".format(
-            list_to_string(queries_got), list_to_string(queries_expected)
-        )
+        if queries_got != queries_expected:
+            raise AssertionError(
+                "Expected\n{}\nto be equal to\n{}".format(
+                    list_to_string(queries_got), list_to_string(queries_expected)
+                )
+            )
 
     print("\033[1;32m~~ Test successful ~~\033[0m\n")
 
@@ -174,10 +179,12 @@ if __name__ == "__main__":
     # The expected dumps are authored from a heavy instance; a light-edge run can
     # only validate that heavy->light recovery produces identical output, never
     # (re)author the expected files.
-    assert not (args.light_edge and args.write_expected), "--light-edge cannot be combined with --write-expected"
+    if args.light_edge and args.write_expected:
+        parser.error("--light-edge cannot be combined with --write-expected")
 
     test_directories = find_test_directories(TESTS_DIR, args.write_expected)
-    assert len(test_directories) > 0, "No tests have been found!"
+    if len(test_directories) == 0:
+        raise RuntimeError("No tests have been found!")
 
     # To reduce confusion, test in version order
     test_directories.sort()

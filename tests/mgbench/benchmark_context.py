@@ -49,7 +49,7 @@ class BenchmarkContext:
         performance_tracking: bool = False,
         authorization: bool = True,
         customer_workloads: str = None,
-        vendor_args: dict = {},
+        vendor_args: dict = None,
         use_parallel_execution: bool = False,
     ) -> None:
         self.benchmark_target_workload = benchmark_target_workload
@@ -96,7 +96,7 @@ class BenchmarkContext:
         self.warm_up = warm_up
         self.authorization = authorization
         self.customer_workloads = customer_workloads
-        self.vendor_args = vendor_args
+        self.vendor_args = {} if vendor_args is None else dict(vendor_args)
         self.use_parallel_execution = use_parallel_execution
         self.active_workload = None
         self.active_variant = None

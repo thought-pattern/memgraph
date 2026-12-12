@@ -70,6 +70,31 @@ def _advance_quote_state(ch, quote_char, escaped):
     return None, False
 
 
+def _normalize_label_token(token):
+    if not token.startswith(":"):
+        return token
+    raw = token[1:]
+    if len(raw) >= 2 and raw[0] == "`" and raw[-1] == "`":
+        unescaped = raw[1:-1].replace("``", "`")
+    else:
+        unescaped = raw
+    if (
+        not unescaped
+        or any(ch in unescaped for ch in (":", "`", "{", "}", "(", ")", "[", "]"))
+        or any(ch.isspace() for ch in unescaped)
+    ):
+        return ":`" + unescaped.replace("`", "``") + "`"
+    return ":" + unescaped
+
+
+def _child_ignore_order(ignore_order, for_map_value=False):
+    if ignore_order is True:
+        return True
+    if for_map_value and ignore_order == "shallow":
+        return "shallow_list"
+    return False
+
+
 def parse_path(path, ignore_order):
     """
     Function used to parse path.
@@ -82,22 +107,40 @@ def parse_path(path, ignore_order):
     dif_open_closed_brackets = 0
     quote_char = None
     escaped = False
+    in_backticks = False
     start = 1
-    for i in range(1, len(path) - 1):
+    child_ignore = _child_ignore_order(ignore_order)
+    i = 1
+    end = len(path) - 1
+    while i < end:
+        ch = path[i]
         was_quoted = quote_char is not None
-        quote_char, escaped = _advance_quote_state(path[i], quote_char, escaped)
-        if was_quoted or quote_char is not None:
+        if not in_backticks:
+            quote_char, escaped = _advance_quote_state(ch, quote_char, escaped)
+            if was_quoted or quote_char is not None:
+                i += 1
+                continue
+        if ch == "`":
+            if in_backticks and i + 1 < end and path[i + 1] == "`":
+                i += 2
+                continue
+            in_backticks = not in_backticks
+            i += 1
             continue
-        if path[i] in ("(", "{", "["):
+        if in_backticks:
+            i += 1
+            continue
+        if ch in ("(", "{", "["):
             dif_open_closed_brackets += 1
             if dif_open_closed_brackets == 1:
                 start = i
-        if path[i] in (")", "}", "]"):
+        if ch in (")", "}", "]"):
             dif_open_closed_brackets -= 1
             if dif_open_closed_brackets == 0:
-                parsed_path += parse(path[start : (i + 1)], ignore_order)
+                parsed_path += parse(path[start : (i + 1)], child_ignore)
         elif dif_open_closed_brackets == 0:
-            parsed_path += path[i]
+            parsed_path += ch
+        i += 1
     parsed_path += ">"
     return parsed_path
 
@@ -113,23 +156,43 @@ def parse_node(node_str, ignore_order):
     label = ""
     labels = []
     props_start = None
-    for i in range(1, len(node_str)):
-        if node_str[i] in (":", ")", "{"):
+    in_backticks = False
+    i = 1
+    n = len(node_str)
+    while i < n:
+        ch = node_str[i]
+        if in_backticks:
+            label += ch
+            if ch == "`":
+                if i + 1 < n and node_str[i + 1] == "`":
+                    label += node_str[i + 1]
+                    i += 1
+                else:
+                    in_backticks = False
+            i += 1
+            continue
+        if ch == "`":
+            in_backticks = True
+            label += ch
+            i += 1
+            continue
+        if ch in (":", ")", "{"):
             if label.startswith(":"):
-                labels.append(label)
+                labels.append(_normalize_label_token(label))
                 label = ""
-        label += node_str[i]
+        label += ch
 
-        if node_str[i] == "{":
+        if ch == "{":
             props_start = i
             break
+        i += 1
 
     labels.sort()
     parsed_node = "("
     for label in labels:
         parsed_node += label
     if props_start is not None:
-        parsed_node += parse_map(node_str[props_start : len(node_str) - 1], ignore_order)
+        parsed_node += parse_map(node_str[props_start : len(node_str) - 1], _child_ignore_order(ignore_order))
     parsed_node += ")"
     return parsed_node
 
@@ -147,13 +210,14 @@ def parse_map(props, ignore_order):
     escaped = False
     prop = ""
     list_props = []
+    child_ignore = _child_ignore_order(ignore_order, for_map_value=True)
     for i in range(1, len(props) - 1):
         ch = props[i]
         was_quoted = quote_char is not None
         quote_char, escaped = _advance_quote_state(ch, quote_char, escaped)
         in_quotes = was_quoted or quote_char is not None
         if not in_quotes and ch == "," and dif_open_closed_brackets == 0:
-            list_props.append(prop_to_str(prop, ignore_order))
+            list_props.append(prop_to_str(prop, child_ignore))
             prop = ""
         else:
             prop += ch
@@ -163,7 +227,7 @@ def parse_map(props, ignore_order):
             elif ch in (")", "}", "]"):
                 dif_open_closed_brackets -= 1
     if prop != "":
-        list_props.append(prop_to_str(prop, ignore_order))
+        list_props.append(prop_to_str(prop, child_ignore))
 
     list_props.sort()
     return "{" + ",".join(list_props) + "}"
@@ -205,13 +269,14 @@ def parse_list(l, ignore_order):
     escaped = False
     el = ""
     list_el = []
+    child_ignore = _child_ignore_order(ignore_order)
     for i in range(1, len(l) - 1):
         ch = l[i]
         was_quoted = quote_char is not None
         quote_char, escaped = _advance_quote_state(ch, quote_char, escaped)
         in_quotes = was_quoted or quote_char is not None
         if not in_quotes and ch == "," and dif_open_closed_brackets == 0:
-            list_el.append(parse(el, ignore_order))
+            list_el.append(parse(el, child_ignore))
             el = ""
         else:
             el += ch
@@ -221,9 +286,9 @@ def parse_list(l, ignore_order):
             elif ch in (")", "}", "]"):
                 dif_open_closed_brackets -= 1
     if el != "":
-        list_el.append(parse(el, ignore_order))
+        list_el.append(parse(el, child_ignore))
 
-    if ignore_order:
+    if ignore_order in (True, "shallow", "shallow_list"):
         list_el.sort()
 
     return "[" + ",".join(list_el) + "]"
@@ -240,22 +305,42 @@ def parse_rel(rel, ignore_order):
     label = ""
     labels = []
     props_start = None
-    for i in range(1, len(rel)):
-        if rel[i] in (":", "]", "{"):
+    in_backticks = False
+    i = 1
+    n = len(rel)
+    while i < n:
+        ch = rel[i]
+        if in_backticks:
+            label += ch
+            if ch == "`":
+                if i + 1 < n and rel[i + 1] == "`":
+                    label += rel[i + 1]
+                    i += 1
+                else:
+                    in_backticks = False
+            i += 1
+            continue
+        if ch == "`":
+            in_backticks = True
+            label += ch
+            i += 1
+            continue
+        if ch in (":", "]", "{"):
             if label.startswith(":"):
-                labels.append(label)
+                labels.append(_normalize_label_token(label))
                 label = ""
-        label += rel[i]
+        label += ch
 
-        if rel[i] == "{":
+        if ch == "{":
             props_start = i
             break
+        i += 1
 
     labels.sort()
     parsed_rel = "["
     for label in labels:
         parsed_rel += label
     if props_start is not None:
-        parsed_rel += parse_map(rel[props_start : len(rel) - 1], ignore_order)
+        parsed_rel += parse_map(rel[props_start : len(rel) - 1], _child_ignore_order(ignore_order))
     parsed_rel += "]"
     return parsed_rel

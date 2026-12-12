@@ -165,6 +165,9 @@ def test_durability_with_vector_edge_index_property_changes(connection, test_nam
     assert len(original) == 1
     assert original[0][0] == [5.0, 6.0]
 
+    cleared = execute_and_fetch_all(cursor, "MATCH ({id: 1})-[r:REL]->({id: 2}) RETURN r.emb;")
+    assert cleared == [(None,)]
+
 
 def test_durability_with_vector_edge_index_snapshot_basic(connection, test_name):
     MEMGRAPH_INSTANCE_DESCRIPTION_MANUAL = {
@@ -283,6 +286,9 @@ def test_durability_with_vector_edge_index_snapshot_property_changes(connection,
     original = execute_and_fetch_all(cursor, "MATCH ()-[r:REL {emb: [5.0, 6.0]}]->() RETURN r.emb;")
     assert len(original) == 1
     assert original[0][0] == [5.0, 6.0]
+
+    cleared = execute_and_fetch_all(cursor, "MATCH ({id: 1})-[r:REL]->({id: 2}) RETURN r.emb;")
+    assert cleared == [(None,)]
 
 
 def test_durability_with_vector_edge_index_snapshot_and_wal(connection, test_name):
@@ -673,7 +679,7 @@ def test_durability_vector_edge_index_membership_after_replay(
         assert len(search_results) == 1
         assert search_results[0][0] == 0.0
 
-    interactive_mg_runner.stop(MEMGRAPH_INSTANCE_DESCRIPTION_MANUAL, "main")
+    interactive_mg_runner.stop(MEMGRAPH_INSTANCE_DESCRIPTION_MANUAL, "main", keep_directories=False)
 
 
 @pytest.mark.parametrize(

@@ -174,7 +174,7 @@ def test_can_remove_vertex_label_when_given_remove_label(switch):
         switch_db(test_cursor)
     result = execute_and_fetch_all(test_cursor, remove_label_vertex_query)
 
-    assert result[0][0] != ":create_delete_label"
+    assert "create_delete_label" not in result[0][0]
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -195,7 +195,7 @@ def test_can_remove_vertex_label_when_given_global_remove_label(switch):
         switch_db(test_cursor)
     result = execute_and_fetch_all(test_cursor, remove_label_vertex_query)
 
-    assert result[0][0] != ":create_delete_label"
+    assert "create_delete_label" not in result[0][0]
 
 
 @pytest.mark.parametrize("switch", [False, True])

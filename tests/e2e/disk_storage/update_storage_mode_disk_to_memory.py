@@ -12,17 +12,20 @@
 import sys
 
 from common import connect, execute_and_fetch_all
+import mgclient
 import pytest
 
 
 def test_forbid_switching_from_disk_to_memory(connect):
     cursor = connect.cursor()
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
-    try:
+    with pytest.raises(
+        mgclient.DatabaseError,
+        match="cannot switch from the on-disk storage mode to an in-memory storage mode",
+    ):
         execute_and_fetch_all(cursor, "STORAGE MODE IN_MEMORY_TRANSACTIONAL")
-        assert False
-    except:
-        assert True
+    storage_info = dict(execute_and_fetch_all(cursor, "SHOW STORAGE INFO ON CURRENT DATABASE"))
+    assert storage_info["storage_mode"] == "ON_DISK_TRANSACTIONAL"
 
 
 if __name__ == "__main__":

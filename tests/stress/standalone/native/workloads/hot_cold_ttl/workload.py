@@ -524,8 +524,9 @@ def _probe_ttl_liveness(
             raise RuntimeError(f"TTL probe: could not read baseline count on {tenant_name}")
 
         # Step 2: write the probe node with ttl set ~2s in the future.
-        probe_ttl_us = int(time.time() * 1_000_000) + _TTL_PROBE_FUTURE_OFFSET_US
+        probe_ttl_us = 0
         for _attempt in range(MAX_RETRIES):
+            probe_ttl_us = int(time.time() * 1_000_000) + _TTL_PROBE_FUTURE_OFFSET_US
             try:
                 with drv.session() as sess:
                     run_query(sess, f"USE DATABASE {tenant_name}")
@@ -551,11 +552,19 @@ def _probe_ttl_liveness(
         else:
             raise RuntimeError(f"TTL probe: could not write probe node on {tenant_name}")
 
-        # Step 3: sanity-check — count must have gone up by at least 1.
+        # Step 3: sanity-check — the specific probe node must be observed before
+        # waiting for TTL to delete it (otherwise an already-empty tenant would
+        # falsely confirm deletion).
         for _attempt in range(MAX_RETRIES):
             try:
                 with drv.session() as sess:
                     run_query(sess, f"USE DATABASE {tenant_name}")
+                    probe_rows = run_query(
+                        sess,
+                        "MATCH (n:TTL {probe: true, ttl: $ttl_epoch}) RETURN count(n) AS cnt",
+                        ttl_epoch=probe_ttl_us,
+                    )
+                    probe_count = int(probe_rows[0]["cnt"])
                     rows = run_query(sess, "MATCH (n:TTL) RETURN count(n) AS cnt")
                     after_write_count = int(rows[0]["cnt"])
                 break
@@ -567,15 +576,15 @@ def _probe_ttl_liveness(
         else:
             raise RuntimeError(f"TTL probe: could not read post-write count on {tenant_name}")
 
-        if after_write_count <= baseline_count:
-            # The probe node did not appear — write race or wrong database context.
+        if probe_count == 0 or after_write_count == 0:
+            # The probe node was not observed — cannot confirm that a subsequent
+            # zero count was caused by TTL deletion.
             print(
-                f"  [ttl_probe:{tenant_name}] WARNING: post-write count={after_write_count} "
-                f"<= baseline={baseline_count}; probe write may have not landed",
+                f"  [ttl_probe:{tenant_name}] FAIL: probe node not observed after write "
+                f"(probe_count={probe_count}, after_write_count={after_write_count}, baseline={baseline_count})",
                 flush=True,
             )
-            # Still proceed to the deletion poll: if TTL already deleted it
-            # that would be OK (very fast TTL), but we cannot confirm liveness.
+            return False
 
         # Step 4: poll until all :TTL nodes (including the probe) are gone.
         # The probe's ttl is 2s in the future, so we must wait at least 2s
@@ -670,64 +679,66 @@ def main() -> None:
     futures = []
 
     with ThreadPoolExecutor(max_workers=total_workers) as pool:
-        # PERM-WRITER: one per tenant (counts for integrity).
-        for i, tname in enumerate(tenant_names):
+        try:
+            # PERM-WRITER: one per tenant (counts for integrity).
+            for i, tname in enumerate(tenant_names):
+                f = pool.submit(
+                    _perm_writer_worker,
+                    tname,
+                    endpoint,
+                    username,
+                    password,
+                    stop_flag,
+                    committed_counts,
+                    counts_lock,
+                    error_collector,
+                )
+                futures.append(("perm_writer", tname, f))
+
+            # EPHEMERAL-WRITER: one shared thread for all tenants (picks randomly).
             f = pool.submit(
-                _perm_writer_worker,
-                tname,
+                _ephemeral_writer_worker,
+                tenant_names,
                 endpoint,
                 username,
                 password,
                 stop_flag,
-                committed_counts,
-                counts_lock,
                 error_collector,
+                base_seed + num_tenants,
             )
-            futures.append(("perm_writer", tname, f))
+            futures.append(("ephemeral_writer", "shared", f))
 
-        # EPHEMERAL-WRITER: one shared thread for all tenants (picks randomly).
-        f = pool.submit(
-            _ephemeral_writer_worker,
-            tenant_names,
-            endpoint,
-            username,
-            password,
-            stop_flag,
-            error_collector,
-            base_seed + num_tenants,
-        )
-        futures.append(("ephemeral_writer", "shared", f))
+            # SUSPENDER thread (all tenants) — burst variant.
+            f = pool.submit(
+                _suspender_worker,
+                endpoint,
+                username,
+                password,
+                tenant_names,
+                stop_flag,
+                error_collector,
+                base_seed + num_tenants + 1,
+            )
+            futures.append(("suspender", "all", f))
 
-        # SUSPENDER thread (all tenants) — burst variant.
-        f = pool.submit(
-            _suspender_worker,
-            endpoint,
-            username,
-            password,
-            tenant_names,
-            stop_flag,
-            error_collector,
-            base_seed + num_tenants + 1,
-        )
-        futures.append(("suspender", "all", f))
+            # RESUMER thread (all tenants).
+            f = pool.submit(
+                resumer_worker,
+                endpoint,
+                username,
+                password,
+                tenant_names,
+                stop_flag,
+                error_collector,
+                base_seed + num_tenants + 2,
+            )
+            futures.append(("resumer", "all", f))
 
-        # RESUMER thread (all tenants).
-        f = pool.submit(
-            resumer_worker,
-            endpoint,
-            username,
-            password,
-            tenant_names,
-            stop_flag,
-            error_collector,
-            base_seed + num_tenants + 2,
-        )
-        futures.append(("resumer", "all", f))
-
-        # Run for duration_sec then signal all workers to stop.
-        time.sleep(duration_sec)
-        stop_flag[0] = True
-        print("  stop signal sent, waiting for workers...", flush=True)
+            # Run for duration_sec then signal all workers to stop.
+            time.sleep(duration_sec)
+        finally:
+            stop_flag[0] = True
+            print("  stop signal sent, waiting for workers...", flush=True)
 
         # Collect results / exceptions.
         suspends_ok, resumes_ok = collect_worker_results(futures, timeout=120.0)
@@ -900,6 +911,11 @@ def main() -> None:
             "ttl_deletions_observed=0: the TTL-liveness probe never confirmed a deletion "
             "post-resume on any tenant.  Either TTL did not restart after resume, or the "
             "probe poll window is too short.  Check ENABLE TTL and --storage-wal-enabled."
+        )
+    if total_expected_perm == 0:
+        vacuity_failures.append(
+            "total_expected_perm=0: no permanent (:Perm) nodes were committed during the "
+            "churn window.  The permanent-data integrity check is vacuous."
         )
 
     if vacuity_failures:

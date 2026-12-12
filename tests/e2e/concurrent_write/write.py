@@ -1,6 +1,5 @@
 import sys
 import threading
-import time
 import typing
 
 import mgclient
@@ -12,65 +11,71 @@ def execute_and_fetch_all(cursor: mgclient.Cursor, query: str, params: dict = {}
     return cursor.fetchall()
 
 
-class AtomicInteger:
-    def __init__(self, value=0):
-        self._value = int(value)
-        self._lock = threading.Lock()
+class SyncState:
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.step = 0
+        self.errors = []
 
-    def inc(self, d=1):
-        with self._lock:
-            self._value += int(d)
-            return self._value
+    def advance(self):
+        with self.cond:
+            self.step += 1
+            self.cond.notify_all()
+            return self.step
 
-    def dec(self, d=1):
-        return self.inc(-d)
+    def wait_until(self, wanted_step):
+        with self.cond:
+            self.cond.wait_for(lambda: self.step >= wanted_step or bool(self.errors))
+            return not self.errors
 
-    @property
-    def value(self):
-        with self._lock:
-            return self._value
-
-    @value.setter
-    def value(self, v):
-        with self._lock:
-            self._value = int(v)
-            return self._value
+    def fail(self, exc):
+        with self.cond:
+            self.errors.append(exc)
+            self.cond.notify_all()
 
 
-def sleep_until(wanted_cnt):
-    while cnt.value != wanted_cnt:
-        time.sleep(0.1)
-
-
-def client_success():
-    connection = mgclient.connect(host="localhost", port=7687)
-    connection.autocommit = False
-    cursor = connection.cursor()
-
-    execute_and_fetch_all(cursor, "MATCH (n1:N1) DELETE n1;")
-    cnt.inc()  # 1
-    sleep_until(2)
-
-    connection.commit()
-    cnt.inc()  # 3
-
-
-def client_fail():
-    connection = mgclient.connect(host="localhost", port=7687)
-    connection.autocommit = False
-    cursor = connection.cursor()
-
+def client_success(sync: SyncState):
+    connection = None
     try:
-        sleep_until(1)
-        execute_and_fetch_all(cursor, "MATCH (n1:N1), (n2:N2) CREATE (n1)-[:R]->(n2);")
-        cnt.inc()  # 2
+        connection = mgclient.connect(host="localhost", port=7687)
+        connection.autocommit = False
+        cursor = connection.cursor()
 
-        sleep_until(3)
-        connection.commit()  # this should fail
-    except mgclient.DatabaseError:
-        return
-    except Exception:
-        assert False
+        execute_and_fetch_all(cursor, "MATCH (n1:N1) DELETE n1;")
+        sync.advance()  # 1
+        if not sync.wait_until(2):
+            return
+
+        connection.commit()
+        sync.advance()  # 3
+    except BaseException as exc:
+        sync.fail(exc)
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def client_fail(sync: SyncState):
+    connection = None
+    try:
+        connection = mgclient.connect(host="localhost", port=7687)
+        connection.autocommit = False
+        cursor = connection.cursor()
+
+        if not sync.wait_until(1):
+            return
+        execute_and_fetch_all(cursor, "MATCH (n1:N1), (n2:N2) CREATE (n1)-[:R]->(n2);")
+        sync.advance()  # 2
+
+        if not sync.wait_until(3):
+            return
+        with pytest.raises(mgclient.DatabaseError):
+            connection.commit()  # this should fail
+    except BaseException as exc:
+        sync.fail(exc)
+    finally:
+        if connection is not None:
+            connection.close()
 
 
 def test_concurrent_write():
@@ -81,17 +86,18 @@ def test_concurrent_write():
     execute_and_fetch_all(cursor, "MATCH (n) DETACH DELETE n;")
     execute_and_fetch_all(cursor, "CREATE (:N1), (:N2);")
 
-    t1 = threading.Thread(target=client_success)
-    t2 = threading.Thread(target=client_fail)
-
-    global cnt
-    cnt = AtomicInteger(0)
+    sync = SyncState()
+    t1 = threading.Thread(target=client_success, args=(sync,))
+    t2 = threading.Thread(target=client_fail, args=(sync,))
 
     t1.start()
     t2.start()
 
     t1.join()
     t2.join()
+
+    if sync.errors:
+        raise sync.errors[0]
 
     assert execute_and_fetch_all(cursor, "MATCH (n:N1) RETURN inDegree(n);") == []
     assert execute_and_fetch_all(cursor, "MATCH (n:N1) RETURN outDegree(n);") == []

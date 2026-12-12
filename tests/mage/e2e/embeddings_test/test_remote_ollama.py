@@ -30,8 +30,8 @@ OLLAMA_MODEL = os.environ.get("MAGE_E2E_OLLAMA_MODEL", "nomic-embed-text")
 MODEL = f"ollama/{OLLAMA_MODEL}"
 
 pytestmark = pytest.mark.skipif(
-    not os.environ.get("MAGE_E2E_OLLAMA"),
-    reason="MAGE_E2E_OLLAMA not set — skipping opt-in Ollama e2e test",
+    os.environ.get("MAGE_E2E_OLLAMA") != "1",
+    reason="MAGE_E2E_OLLAMA not set to '1' — skipping opt-in Ollama e2e test",
 )
 
 
@@ -60,26 +60,32 @@ def db():
         )
     try:
         conn = _connect()
-        cur = conn.cursor()
-        cur.execute("CALL mg.procedures() YIELD name RETURN name")
-        names = {row[0] for row in cur.fetchall()}
+        try:
+            cur = conn.cursor()
+            cur.execute("CALL mg.procedures() YIELD name RETURN name")
+            names = {row[0] for row in cur.fetchall()}
+        finally:
+            conn.close()
         if "embeddings.text" not in names:
             pytest.skip("embeddings module not loaded in Memgraph")
     except Exception as e:
         pytest.skip(f"Memgraph not reachable: {e}")
     yield
     c = _connect()
-    c.cursor().execute("MATCH (n:E2ETestOllama) DETACH DELETE n")
-    c.close()
+    try:
+        c.cursor().execute("MATCH (n:E2ETestOllama) DETACH DELETE n")
+    finally:
+        c.close()
 
 
 def _run(cypher, params=None):
     conn = _connect()
-    cur = conn.cursor()
-    cur.execute(cypher, params or {})
-    rows = cur.fetchall()
-    conn.close()
-    return rows
+    try:
+        cur = conn.cursor()
+        cur.execute(cypher, params or {})
+        return cur.fetchall()
+    finally:
+        conn.close()
 
 
 def test_text_returns_normalized_embeddings(db):

@@ -272,7 +272,7 @@ def test_ttl_high_availability_failover(test_name):
     mg_sleep_and_assert(True, v_checker.is_less_edges, max_duration=20)
 
     # Verify TTL index is present
-    check_index(instance2_cursor)
+    mg_sleep_and_assert(True, partial(check_index, instance2_cursor))
 
     # 6. Bring old main back and wait until it becomes replica
     interactive_mg_runner.start(instances_description, "instance_1")
@@ -294,7 +294,7 @@ def test_ttl_high_availability_failover(test_name):
     mg_sleep_and_assert(True, v_checker.is_less_edges, max_duration=20)
 
     # Verify TTL index is replicated
-    check_index(instance1_cursor)
+    mg_sleep_and_assert(True, partial(check_index, instance1_cursor))
 
 
 # Test TTL behavior during role transitions in HA setup

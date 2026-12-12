@@ -12,12 +12,13 @@
 import sys
 
 from common import connect, execute_and_fetch_all
+import mgclient
 import pytest
 
 
 def test_import_mode_disabled_for_in_memory_storages():
     cursor = connect().cursor()
-    with pytest.raises(Exception):
+    with pytest.raises(mgclient.DatabaseError, match="Edge import mode is not supported"):
         execute_and_fetch_all(cursor, "EDGE IMPORT MODE ACTIVE")
 
 
@@ -155,7 +156,9 @@ def test_throw_on_vertex_add_label_during_edge_import_mode():
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
     execute_and_fetch_all(cursor, "CREATE (u:User {id: 1})")
     execute_and_fetch_all(cursor, "EDGE IMPORT MODE ACTIVE")
-    with pytest.raises(Exception):
+    with pytest.raises(
+        mgclient.DatabaseError, match="Write operations on nodes are forbidden while the edge import mode is active"
+    ):
         execute_and_fetch_all(cursor, "MATCH (u:User {id: 1}) SET u:User:Person RETURN u")
     execute_and_fetch_all(cursor, "EDGE IMPORT MODE INACTIVE")
     execute_and_fetch_all(cursor, "MATCH (n:User) DETACH DELETE n")
@@ -166,7 +169,9 @@ def test_throw_on_vertex_remove_label_during_edge_import_mode():
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
     execute_and_fetch_all(cursor, "CREATE (u:User:Person {id: 1})")
     execute_and_fetch_all(cursor, "EDGE IMPORT MODE ACTIVE")
-    with pytest.raises(Exception):
+    with pytest.raises(
+        mgclient.DatabaseError, match="Write operations on nodes are forbidden while the edge import mode is active"
+    ):
         execute_and_fetch_all(cursor, "MATCH (u:User {id: 1}) REMOVE u:Person RETURN u")
     execute_and_fetch_all(cursor, "EDGE IMPORT MODE INACTIVE")
     execute_and_fetch_all(cursor, "MATCH (n:User) DETACH DELETE n")
@@ -177,7 +182,9 @@ def test_throw_on_vertex_set_property_during_edge_import_mode():
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
     execute_and_fetch_all(cursor, "CREATE (u:User {id: 1, balance: 1000})")
     execute_and_fetch_all(cursor, "EDGE IMPORT MODE ACTIVE")
-    with pytest.raises(Exception):
+    with pytest.raises(
+        mgclient.DatabaseError, match="Write operations on nodes are forbidden while the edge import mode is active"
+    ):
         execute_and_fetch_all(cursor, "MATCH (u:User {id: 1}) SET u.balance = 2000")
     execute_and_fetch_all(cursor, "EDGE IMPORT MODE INACTIVE")
     execute_and_fetch_all(cursor, "MATCH (n:User) DETACH DELETE n")
@@ -188,7 +195,9 @@ def test_throw_on_vertex_create_vertex_during_edge_import_mode():
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
     execute_and_fetch_all(cursor, "CREATE (u:User {id: 1, balance: 1000})")
     execute_and_fetch_all(cursor, "EDGE IMPORT MODE ACTIVE")
-    with pytest.raises(Exception):
+    with pytest.raises(
+        mgclient.DatabaseError, match="Write operations on nodes are forbidden while the edge import mode is active"
+    ):
         execute_and_fetch_all(cursor, "CREATE (m:Mother {id: 10})")
     execute_and_fetch_all(cursor, "EDGE IMPORT MODE INACTIVE")
     execute_and_fetch_all(cursor, "MATCH (n:User) DETACH DELETE n")
@@ -199,7 +208,9 @@ def test_throw_changing_import_mode_while_in_explicit_tx():
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
     execute_and_fetch_all(cursor, "CREATE (u:User {id: 1, balance: 1000})")
     execute_and_fetch_all(cursor, "BEGIN")
-    with pytest.raises(Exception):
+    with pytest.raises(
+        mgclient.DatabaseError, match="Changing the edge import mode is not allowed in multicommand transactions"
+    ):
         execute_and_fetch_all(cursor, "EDGE IMPORT MODE ACTIVE")
     execute_and_fetch_all(cursor, "MATCH (n:User) DETACH DELETE n")
 

@@ -17,10 +17,13 @@ def _load_role_mappings(raw_role_mappings: str) -> dict:
             if len(mapping_list) != 2:
                 raise ValueError(f"Invalid role mapping: {mapping}")
             idp_role, mg_roles = mapping_list
+            idp_key = idp_role.strip()
             roles = [role.strip() for role in mg_roles.split(",") if role.strip()]
             if not roles:
                 raise ValueError(f"No valid roles specified for: {idp_role}")
-            role_mapping[idp_role.strip()] = roles
+            if idp_key in role_mapping:
+                raise ValueError(f"Duplicate role mapping key: {idp_key}")
+            role_mapping[idp_key] = roles
         return role_mapping
     raise ValueError("Missing role mappings")
 
@@ -84,6 +87,20 @@ def _resolve_roles_principal(client_principal: str, role_mapping: dict) -> dict:
     return {"roles": roles}
 
 
+def _ldap_search_error(result) -> str:
+    if not isinstance(result, dict):
+        return ""
+    code = result.get("result")
+    description = result.get("description")
+    message = result.get("message")
+    if code is not None and code != 0:
+        detail = description or f"code {code}"
+        return f"{detail} ({message})" if message else str(detail)
+    if description and str(description).lower() != "success":
+        return f"{description} ({message})" if message else str(description)
+    return ""
+
+
 def _resolve_roles_ldap(client_principal: str, role_mapping: dict, config: dict) -> dict:
     """Query AD/LDAP for the user's group membership, then map groups to roles."""
     try:
@@ -124,6 +141,9 @@ def _resolve_roles_ldap(client_principal: str, role_mapping: dict, config: dict)
                 search_filter = f"(&(objectClass={user_obj_class})({user_attr}={ldap3.utils.conv.escape_filter_chars(principal_name)}))"
             group_attr = config["ldap_group_membership_attribute"]
             conn.search(search_base, search_filter, attributes=[group_attr])
+            search_error = _ldap_search_error(conn.result)
+            if search_error:
+                return {"error": f"LDAP user search failed under {search_base}: {search_error}"}
 
             if not conn.entries:
                 return {"error": f"User {principal_name} not found in LDAP under {search_base}"}
@@ -138,6 +158,9 @@ def _resolve_roles_ldap(client_principal: str, role_mapping: dict, config: dict)
                     "{user_dn}", ldap3.utils.conv.escape_filter_chars(user_dn)
                 )
                 conn.search(base_dn, nested_filter, attributes=["cn"])
+                nested_error = _ldap_search_error(conn.result)
+                if nested_error:
+                    return {"error": f"LDAP nested group search failed under {base_dn}: {nested_error}"}
                 user_groups = {entry.cn.value for entry in conn.entries if entry.cn}
             else:
                 group_entry = conn.entries[0][group_attr] if group_attr in conn.entries[0] else None

@@ -38,22 +38,19 @@ INFRASTRUCTURE_OR_SCHEMA_ERROR_MARKERS = (
     "enterprise license",
 )
 
-EXPECTED_CONVERSION_OR_QUERY_ERROR_MARKERS = (
-    "unsupported pyobject conversion",
-    "database query parameter values",
-    "already running",
-    "enum type is not yet supported",
-    "tostring",
-    "valuetype",
-    "argument",
-    "invalid type",
-    "must be",
-    "cannot convert",
-    "unsupported",
-)
+EXPECTED_FAILURE_MARKERS_BY_CASE = {
+    "already_running_failure": ("already running",),
+    "enum_failure": ("enum type is not yet supported",),
+    "vertex_failure": ("unsupported pyobject conversion",),
+    "relationship_failure": ("unsupported pyobject conversion",),
+    "bytea_failure": ("unsupported pyobject conversion",),
+    "range_failure": ("unsupported pyobject conversion",),
+    "array_failure": ("tostring",),
+    "bad_params_type_failure": ("database query parameter values",),
+}
 
 
-def is_expected_migration_failure(exc: Exception, test_config: Dict[str, Any]) -> bool:
+def is_expected_migration_failure(exc: Exception, test_config: Dict[str, Any], test_file: str = "") -> bool:
     """Return True only when exc represents the expected conversion/query rejection rather than an outage."""
     if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
         return False
@@ -66,15 +63,20 @@ def is_expected_migration_failure(exc: Exception, test_config: Dict[str, Any]) -
     if any(marker in msg_lower for marker in INFRASTRUCTURE_OR_SCHEMA_ERROR_MARKERS):
         return False
 
+    if "exception_contains" in test_config:
+        expected_contains = test_config.get("exception_contains")
+        if not isinstance(expected_contains, str) or not expected_contains.strip():
+            return False
+        return expected_contains.strip().lower() in msg_lower
+
     expected_spec = test_config.get("exception", False)
     if isinstance(expected_spec, str) and expected_spec.strip():
         return expected_spec.strip().lower() in msg_lower
 
-    expected_contains = test_config.get("exception_contains")
-    if isinstance(expected_contains, str) and expected_contains.strip():
-        return expected_contains.strip().lower() in msg_lower
-
-    return any(marker in msg_lower for marker in EXPECTED_CONVERSION_OR_QUERY_ERROR_MARKERS)
+    case_markers = EXPECTED_FAILURE_MARKERS_BY_CASE.get(Path(test_file).stem) if test_file else None
+    if case_markers is None:
+        return False
+    return any(marker in msg_lower for marker in case_markers)
 
 
 def load_test_config(test_file_path: str) -> Dict[str, Any]:
@@ -141,7 +143,7 @@ def test_migration(test_dir: str, test_file: str, db: Memgraph):
         migration_query = test_config["query"]
         memgraph_results = list(db.execute_and_fetch(migration_query))
     except Exception as e:
-        if expect_exception and is_expected_migration_failure(e, test_config):
+        if expect_exception and is_expected_migration_failure(e, test_config, test_file=test_file):
             logger.info(f"Migration failed as expected: {e}")
             return
         raise

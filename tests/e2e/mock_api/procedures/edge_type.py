@@ -23,11 +23,13 @@ def compare_apis(ctx: mgp.ProcCtx) -> mgp.Record(results_dict=mgp.Map):
         target_edge_type == "IS_PART_OF",
         target_mock_edge_type == target_mock_edge_type,
         target_mock_edge_type == "IS_PART_OF",
+        True,
     )
 
     results["__ne__"] = test_utils.all_equal(
         target_edge_type != "HAS_TEAM",
         target_mock_edge_type != "HAS_TEAM",
+        True,
     )
 
     return mgp.Record(results_dict=results)

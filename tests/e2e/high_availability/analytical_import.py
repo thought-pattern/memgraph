@@ -271,18 +271,35 @@ def test_analytical_import_with_stale_replica_and_main_restart(test_name):
     mg_sleep_and_assert(115, partial(get_vertex_count, replica_cursor))
     assert get_vertex_count(replica_cursor) == get_vertex_count(main_cursor)
 
-    # Restart both data instances. The replica goes down first and is confirmed down before the main
-    # follows, so the coordinator has no promotion candidate and instance_1 comes back as MAIN.
+    # Restart both data instances and verify each recovers the full dataset from its own durability
+    # files before they can exchange data. The coordinator is also stopped across the isolated
+    # replica restart so it does not promote instance_2 while instance_1 is down; setup_queries is
+    # cleared so the coordinator restores cluster state from its Raft log on restart.
     interactive_mg_runner.kill(instances, "instance_2")
     mg_sleep_and_assert(CLUSTER_WITH_REPLICA_DOWN, partial(show_instances, coord_cursor))
     interactive_mg_runner.kill(instances, "instance_1")
+    instances["coordinator_1"]["setup_queries"] = []
+    interactive_mg_runner.kill(instances, "coordinator_1")
 
-    interactive_mg_runner.start(instances, "instance_1")
+    # Bring the replica up alone while the main is still down, proving it recovers all vertices
+    # (including the imported ones, which live only in the switch-back snapshot) from its own
+    # durability files rather than catching up from the main.
     interactive_mg_runner.start(instances, "instance_2")
+    replica_cursor = connect(host="localhost", port=7688).cursor()
+    assert get_vertex_count(replica_cursor) == 115
+    assert get_label_counts(replica_cursor) == EXPECTED_LABEL_COUNTS
+
+    # Bring the main up and verify its own local recovery as well.
+    interactive_mg_runner.start(instances, "instance_1")
+    main_cursor = connect(host="localhost", port=7687).cursor()
+    assert get_vertex_count(main_cursor) == 115
+    assert get_label_counts(main_cursor) == EXPECTED_LABEL_COUNTS
+
+    # Bring the coordinator back and verify the cluster re-forms with both instances intact.
+    interactive_mg_runner.start(instances, "coordinator_1")
+    coord_cursor = connect(host="localhost", port=7690).cursor()
     mg_sleep_and_assert(CLUSTER_WITH_REPLICA, partial(show_instances, coord_cursor))
 
-    # Both instances recovered the full dataset from their own durability files, the imported vertices
-    # included -- those live only in the switch-back snapshot, in no WAL on either side.
     main_cursor = connect(host="localhost", port=7687).cursor()
     replica_cursor = connect(host="localhost", port=7688).cursor()
     mg_sleep_and_assert(115, partial(get_vertex_count, main_cursor))

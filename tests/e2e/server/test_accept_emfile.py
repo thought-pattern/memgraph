@@ -179,7 +179,10 @@ def scenario():
             pytest.skip(f"could not reach fd limit, at {fd_count(proc.pid)}/{FD_LIMIT}")
 
         # Connections to the other listeners complete in the kernel backlog; their accept() fails with EMFILE.
-        for name in ("ws", "metrics", "rpc"):
+        listeners = ["ws", "rpc"]
+        if have_metrics:
+            listeners.append("metrics")
+        for name in listeners:
             pokes.append(socket.create_connection(("127.0.0.1", ports[name]), timeout=2))
 
         if not retry(lambda: accept_log_lines(log_path) > 0, 3):

@@ -17,6 +17,7 @@ import pytest
 
 def test_to_set_unduplicates_values(memgraph):
     result = next(memgraph.execute_and_fetch("RETURN toSet([1, 2, 3, 1, 2, 3, 4]) as l"))["l"]
+    assert len(result) == 4
     assert set(result) == {1, 2, 3, 4}
 
 

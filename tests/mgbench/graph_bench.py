@@ -14,6 +14,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 
 from constants import BenchmarkClientLanguage, BenchmarkInstallationType, GraphVendors
@@ -151,6 +152,11 @@ def parse_arguments():
     return args
 
 
+def _result_prefix(vendor, workers, dataset, dataset_size, dataset_group):
+    group_part = re.sub(r"[^A-Za-z0-9._-]+", "_", dataset_group) if dataset_group else "all"
+    return f"{vendor}_{workers}_{dataset}_{dataset_size}_{group_part}"
+
+
 def run_full_benchmarks(
     vendor,
     installation_type,
@@ -168,13 +174,14 @@ def run_full_benchmarks(
     run_isolated_hot,
     run_isolated_vulcanic,
 ):
+    prefix = _result_prefix(vendor, workers, dataset, dataset_size, dataset_group)
     configurations = []
     if run_isolated_cold:
         # Basic isolated test cold
         configurations.append(
             [
                 "--export-results",
-                f"{vendor}_{str(workers)}_{dataset}_{dataset_size}_cold_isolated.json",
+                f"{prefix}_cold_isolated.json",
             ]
         )
     if run_isolated_hot:
@@ -182,7 +189,7 @@ def run_full_benchmarks(
         configurations.append(
             [
                 "--export-results",
-                f"{vendor}_{str(workers)}_{dataset}_{dataset_size}_hot_isolated.json",
+                f"{prefix}_hot_isolated.json",
                 "--warm-up",
                 "hot",
             ]
@@ -192,7 +199,7 @@ def run_full_benchmarks(
         configurations.append(
             [
                 "--export-results",
-                f"{vendor}_{str(workers)}_{dataset}_{dataset_size}_vulcanic_isolated.json",
+                f"{prefix}_vulcanic_isolated.json",
                 "--warm-up",
                 "vulcanic",
             ]
@@ -203,7 +210,7 @@ def run_full_benchmarks(
         for count, write, read, update, analytical in realistic:
             cold = [
                 "--export-results",
-                f"{vendor}_{str(workers)}_{dataset}_{dataset_size}_cold_realistic_{count}_{write}_{read}_{update}_{analytical}.json",
+                f"{prefix}_cold_realistic_{count}_{write}_{read}_{update}_{analytical}.json",
                 "--workload-realistic",
                 count,
                 write,
@@ -214,7 +221,7 @@ def run_full_benchmarks(
 
             hot = [
                 "--export-results",
-                f"{vendor}_{str(workers)}_{dataset}_{dataset_size}_hot_realistic_{count}_{write}_{read}_{update}_{analytical}.json",
+                f"{prefix}_hot_realistic_{count}_{write}_{read}_{update}_{analytical}.json",
                 "--warm-up",
                 "hot",
                 "--workload-realistic",
@@ -233,7 +240,7 @@ def run_full_benchmarks(
         for count, write, read, update, analytical, query in mixed:
             cold = [
                 "--export-results",
-                f"{vendor}_{str(workers)}_{dataset}_{dataset_size}_cold_mixed_{count}_{write}_{read}_{update}_{analytical}_{query}.json",
+                f"{prefix}_cold_mixed_{count}_{write}_{read}_{update}_{analytical}_{query}.json",
                 "--workload-mixed",
                 count,
                 write,
@@ -244,7 +251,7 @@ def run_full_benchmarks(
             ]
             hot = [
                 "--export-results",
-                f"{vendor}_{str(workers)}_{dataset}_{dataset_size}_hot_mixed_{count}_{write}_{read}_{update}_{analytical}_{query}.json",
+                f"{prefix}_hot_mixed_{count}_{write}_{read}_{update}_{analytical}_{query}.json",
                 "--warm-up",
                 "hot",
                 "--workload-mixed",
@@ -293,33 +300,32 @@ def run_full_benchmarks(
 def collect_all_results(vendor_name, dataset, dataset_size, dataset_group, workers):
     working_directory = Path().absolute()
     print(working_directory)
+    prefix = _result_prefix(vendor_name, workers, dataset, dataset_size, dataset_group)
+    file_prefix = f"{prefix}_"
+    conditions = ("cold_", "hot_", "vulcanic_")
     results = sorted(
-        working_directory.glob(vendor_name + "_" + str(workers) + "_" + dataset + "_" + dataset_size + "_*.json")
+        file
+        for file in working_directory.glob("*.json")
+        if file.name.startswith(file_prefix) and file.name[len(file_prefix) :].startswith(conditions)
     )
     summary = {dataset: {dataset_size: {dataset_group: {}}}}
 
     for file in results:
-        if "summary" in file.name:
+        with file.open() as f:
+            data = json.load(f)
+        group_data = data.get(dataset, {}).get(dataset_size, {}).get(dataset_group)
+        if group_data is None:
             continue
-        f = file.open()
-        data = json.loads(f.read())
-        if data["__run_configuration__"]["condition"] == "hot":
-            for key, value in data[dataset][dataset_size][dataset_group].items():
-                key_condition = key + "_hot"
-                summary[dataset][dataset_size][dataset_group][key_condition] = value
-        elif data["__run_configuration__"]["condition"] == "cold":
-            for key, value in data[dataset][dataset_size][dataset_group].items():
-                key_condition = key + "_cold"
-                summary[dataset][dataset_size][dataset_group][key_condition] = value
-        elif data["__run_configuration__"]["condition"] == "vulcanic":
-            for key, value in data[dataset][dataset_size][dataset_group].items():
-                key_condition = key + "_vulcanic"
+        condition = data.get("__run_configuration__", {}).get("condition")
+        if condition in ("hot", "cold", "vulcanic"):
+            for key, value in group_data.items():
+                key_condition = f"{key}_{condition}"
                 summary[dataset][dataset_size][dataset_group][key_condition] = value
     print(summary)
 
     json_object = json.dumps(summary, indent=4)
     print(json_object)
-    with open(vendor_name + "_" + str(workers) + "_" + dataset + "_" + dataset_size + "_summary.json", "w") as f:
+    with open(f"{prefix}_summary.json", "w") as f:
         json.dump(summary, f, indent=4)
 
 

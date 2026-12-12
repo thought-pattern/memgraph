@@ -11,12 +11,16 @@ def extract_cursor_from_response(response):
 
 
 @pytest.fixture
-def query_server() -> GraphQLServer:
-    return GraphQLServer("./cursor_based_pagination.js")
+def query_server():
+    server = GraphQLServer("./cursor_based_pagination.js")
+    setup_result = server.send_query("mutation { setup }")
+    assert server_returned_expected('{"data": {"setup": true}}', setup_result)
+    yield server
+    teardown_result = server.send_query("mutation { teardown }")
+    assert server_returned_expected('{"data": {"teardown": 14}}', teardown_result)
 
 
 def test_cursor_based_pagination(query_server):
-    query_server.send_query("mutation { setup }")
 
     query = dedent(
         """\
@@ -213,8 +217,6 @@ def test_cursor_based_pagination(query_server):
     ).strip()
 
     assert server_returned_expected(expected_result, gotten)
-
-    query_server.send_query("mutation { teardown }")
 
 
 if __name__ == "__main__":

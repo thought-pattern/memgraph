@@ -55,7 +55,18 @@ def parse_args():
         default=100,
         help="Number of edges in a batch when edges " "are created in batches.",
     )
-    return parser.parse_args()
+    parsed_args = parser.parse_args()
+    if parsed_args.worker_count <= 0:
+        parser.error("--worker-count must be a positive integer")
+    if parsed_args.u_count < 0:
+        parser.error("--u-count must be a non-negative integer")
+    if parsed_args.v_count < 0:
+        parser.error("--v-count must be a non-negative integer")
+    if parsed_args.vertex_batch_size <= 0:
+        parser.error("--vertex-batch-size must be a positive integer")
+    if parsed_args.edge_batch_size <= 0:
+        parser.error("--edge-batch-size must be a positive integer")
+    return parsed_args
 
 
 log = logging.getLogger(__name__)

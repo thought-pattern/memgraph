@@ -142,42 +142,43 @@ def execute_test(memgraph_binary: str, tester_binary: str, flag_checker_binary: 
         *PORT_ARGS,
     ]
 
-    # Start the memgraph binary
-    with open(os.path.join(os.getcwd(), "dummy_init_file.cypherl"), "w") as temp_file:
-        temp_file.write("CREATE USER admin IDENTIFIED BY 'admin';\n")
-        temp_file.write("CREATE USER user IDENTIFIED BY 'user';\n")
-        temp_file.write("GRANT MATCH TO user;\n")
-        temp_file.write("GRANT READ ON NODES CONTAINING LABELS * TO user;\n")
+    # Write temporary fixture files in an isolated directory instead of cwd
+    with tempfile.TemporaryDirectory() as fixtures_dir:
+        init_file = os.path.join(fixtures_dir, "dummy_init_file.cypherl")
+        init_data_file = os.path.join(fixtures_dir, "dummy_init_data_file.cypherl")
 
-    with open(os.path.join(os.getcwd(), "dummy_init_data_file.cypherl"), "w") as temp_file:
-        temp_file.write("CREATE (n:RANDOM) RETURN n;\n")
-        temp_file.write("CREATE (n:RANDOM {name:'1'}) RETURN n;\n")
+        with open(init_file, "w") as temp_file:
+            temp_file.write("CREATE USER admin IDENTIFIED BY 'admin';\n")
+            temp_file.write("CREATE USER user IDENTIFIED BY 'user';\n")
+            temp_file.write("GRANT MATCH TO user;\n")
+            temp_file.write("GRANT READ ON NODES CONTAINING LABELS * TO user;\n")
 
-    # Run the test with all combinations of permissions
-    print("\033[1;36m~~ Starting env variable check test ~~\033[0m")
-    test_without_any_files(tester_binary, memgraph_args)
-    memgraph_args_with_init_file = memgraph_args + [
-        "--init-file",
-        os.path.join(os.getcwd(), "dummy_init_file.cypherl"),
-    ]
-    test_init_file(tester_binary, memgraph_args_with_init_file)
-    memgraph_args_with_init_data_file = memgraph_args + [
-        "--init-data-file",
-        os.path.join(os.getcwd(), "dummy_init_data_file.cypherl"),
-    ]
+        with open(init_data_file, "w") as temp_file:
+            temp_file.write("CREATE (n:RANDOM) RETURN n;\n")
+            temp_file.write("CREATE (n:RANDOM {name:'1'}) RETURN n;\n")
 
-    test_init_data_file(flag_checker_binary, memgraph_args_with_init_data_file)
-    memgraph_args_with_init_file_and_init_data_file = memgraph_args + [
-        "--init-file",
-        os.path.join(os.getcwd(), "dummy_init_file.cypherl"),
-        "--init-data-file",
-        os.path.join(os.getcwd(), "dummy_init_data_file.cypherl"),
-    ]
-    test_init_and_init_data_file(flag_checker_binary, tester_binary, memgraph_args_with_init_file_and_init_data_file)
-    print("\033[1;36m~~ Ended env variable check test ~~\033[0m")
+        # Run the test with all combinations of permissions
+        print("\033[1;36m~~ Starting env variable check test ~~\033[0m")
+        test_without_any_files(tester_binary, memgraph_args)
+        memgraph_args_with_init_file = memgraph_args + [
+            "--init-file",
+            init_file,
+        ]
+        test_init_file(tester_binary, memgraph_args_with_init_file)
+        memgraph_args_with_init_data_file = memgraph_args + [
+            "--init-data-file",
+            init_data_file,
+        ]
 
-    os.remove(os.path.join(os.getcwd(), "dummy_init_data_file.cypherl"))
-    os.remove(os.path.join(os.getcwd(), "dummy_init_file.cypherl"))
+        test_init_data_file(flag_checker_binary, memgraph_args_with_init_data_file)
+        memgraph_args_with_init_file_and_init_data_file = memgraph_args + [
+            "--init-file",
+            init_file,
+            "--init-data-file",
+            init_data_file,
+        ]
+        test_init_and_init_data_file(flag_checker_binary, tester_binary, memgraph_args_with_init_file_and_init_data_file)
+        print("\033[1;36m~~ Ended env variable check test ~~\033[0m")
 
 
 if __name__ == "__main__":

@@ -36,6 +36,23 @@ from memgraph import connectable_port
 
 # Base port for Memgraph instances
 BASE_BOLT_PORT = 7687
+WORKER_PORT_STRIDE = 10
+
+
+def get_pytest_worker_id(request=None) -> str:
+    """Return the pytest-xdist worker id (e.g., 'gw0') or 'master' when running single-process."""
+    if request is not None:
+        workerinput = getattr(request.config, "workerinput", None)
+        if isinstance(workerinput, dict) and workerinput.get("workerid"):
+            return str(workerinput["workerid"])
+    return os.environ.get("PYTEST_XDIST_WORKER") or "master"
+
+
+def get_pytest_worker_index(worker_id: str) -> int:
+    """Return a non-negative integer offset index for a pytest-xdist worker id."""
+    if worker_id.startswith("gw") and worker_id[2:].isdigit():
+        return int(worker_id[2:])
+    return 0
 
 
 def pytest_addoption(parser):
@@ -55,9 +72,10 @@ def num_workers(request) -> int:
 
 
 @pytest.fixture(scope="session")
-def memgraph_port() -> int:
-    """Get the Memgraph port."""
-    return BASE_BOLT_PORT
+def memgraph_port(request) -> int:
+    """Get the Memgraph port bound to the current pytest worker identity."""
+    worker_id = get_pytest_worker_id(request)
+    return BASE_BOLT_PORT + get_pytest_worker_index(worker_id) * WORKER_PORT_STRIDE
 
 
 class MemgraphWrapper:
@@ -101,11 +119,12 @@ class MemgraphWrapper:
 
 
 @pytest.fixture(scope="session")
-def memgraph_instance(memgraph_port: int, num_workers: int) -> Generator[MemgraphWrapper, None, None]:
+def memgraph_instance(request, memgraph_port: int, num_workers: int) -> Generator[MemgraphWrapper, None, None]:
     """
     Session-scoped fixture that provides a Memgraph instance via interactive_mg_runner.
     """
-    instance_name = "parallel_e2e_instance"
+    worker_id = get_pytest_worker_id(request)
+    instance_name = f"parallel_e2e_instance_{worker_id}"
 
     # Configure runner paths for the current environment
     build_root = E2E_ROOT.parent.parent
@@ -124,8 +143,8 @@ def memgraph_instance(memgraph_port: int, num_workers: int) -> Generator[Memgrap
                 f"--bolt-num-workers={num_workers}",
             ],
             # Runner prepends BUILD_DIR/e2e/logs/ and BUILD_DIR/e2e/data/
-            "log_file": "parallel_e2e.log",
-            "data_directory": "parallel_e2e_data",
+            "log_file": f"parallel_e2e_{worker_id}.log",
+            "data_directory": f"parallel_e2e_data_{worker_id}",
         }
     }
 
@@ -167,7 +186,7 @@ def memgraph(memgraph_instance: MemgraphWrapper) -> Generator[MemgraphWrapper, N
 
 
 @pytest.fixture
-def fresh_memgraph(num_workers: int) -> Generator[MemgraphWrapper, None, None]:
+def fresh_memgraph(request, num_workers: int) -> Generator[MemgraphWrapper, None, None]:
     """
     Function-scoped fixture that provides a completely fresh Memgraph instance.
 
@@ -178,8 +197,9 @@ def fresh_memgraph(num_workers: int) -> Generator[MemgraphWrapper, None, None]:
     """
     import uuid
 
-    instance_name = f"fresh_instance_{uuid.uuid4().hex[:8]}"
-    port = 7690  # Use a different port to avoid conflicts
+    worker_id = get_pytest_worker_id(request)
+    instance_name = f"fresh_instance_{worker_id}_{uuid.uuid4().hex[:8]}"
+    port = 7690 + get_pytest_worker_index(worker_id) * WORKER_PORT_STRIDE
 
     # Configure runner paths
     build_root = E2E_ROOT.parent.parent
@@ -269,8 +289,10 @@ class MemgraphInstanceFactory:
     Instances are automatically cleaned up when the factory goes out of scope.
     """
 
-    def __init__(self, num_workers: int = 8):
+    def __init__(self, num_workers: int = 8, worker_id: Optional[str] = None):
         self.num_workers = num_workers
+        self.worker_id = worker_id or get_pytest_worker_id()
+        self.port_offset = get_pytest_worker_index(self.worker_id) * WORKER_PORT_STRIDE
         self.instances = {}
         self._instance_counter = 0
 
@@ -297,10 +319,11 @@ class MemgraphInstanceFactory:
             MemgraphWrapper for the new instance
         """
         self._instance_counter += 1
-        instance_name = f"custom_instance_{self._instance_counter}"
+        effective_port = port + self.port_offset
+        instance_name = f"custom_instance_{self.worker_id}_{self._instance_counter}"
 
         args = [
-            f"--bolt-port={port}",
+            f"--bolt-port={effective_port}",
             "--log-level=WARNING",
             "--storage-wal-enabled=true",
             "--storage-snapshot-interval-sec=300",
@@ -326,7 +349,7 @@ class MemgraphInstanceFactory:
         interactive_mg_runner.start(config, instance_name)
         runner = interactive_mg_runner.MEMGRAPH_INSTANCES[instance_name]
 
-        wrapper = MemgraphWrapper(runner, port)
+        wrapper = MemgraphWrapper(runner, effective_port)
         self.instances[instance_name] = (config, wrapper)
 
         return wrapper
@@ -350,7 +373,7 @@ class MemgraphInstanceFactory:
 
 
 @pytest.fixture
-def memgraph_factory(num_workers: int) -> Generator[MemgraphInstanceFactory, None, None]:
+def memgraph_factory(request, num_workers: int) -> Generator[MemgraphInstanceFactory, None, None]:
     """
     Fixture providing a factory for creating custom Memgraph instances.
 
@@ -362,6 +385,6 @@ def memgraph_factory(num_workers: int) -> Generator[MemgraphInstanceFactory, Non
             mg = memgraph_factory.create_instance(memory_limit_mb=100, port=7688)
             # ... test with memory-limited instance ...
     """
-    factory = MemgraphInstanceFactory(num_workers)
+    factory = MemgraphInstanceFactory(num_workers, worker_id=get_pytest_worker_id(request))
     yield factory
     factory.stop_all()

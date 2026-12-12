@@ -214,6 +214,10 @@ def create_test_graph(driver, graph_type: str = "simple") -> None:
         driver: Neo4j driver instance
         graph_type: Type of graph to create ('simple', 'chain', 'tree')
     """
+    valid_graph_types = ("simple", "chain", "tree")
+    if graph_type not in valid_graph_types:
+        raise ValueError(f"Unknown graph type: {graph_type!r}. Expected one of {valid_graph_types}")
+
     # Clear existing data
     execute_query(driver, "MATCH (n) DETACH DELETE n")
 
@@ -309,7 +313,7 @@ def setup_thread_count_db(memgraph, thread_count: Optional[int] = None) -> int:
     Returns:
         Number of elements created
     """
-    count = thread_count or DEFAULT_THREAD_COUNT
+    count = DEFAULT_THREAD_COUNT if thread_count is None else thread_count
     clear_database(memgraph)
     if count > 0:
         memgraph.execute_query(f"UNWIND range(1, {count}) AS i CREATE (:A{{p:i}})-[:E{{p:i}}]->(:B{{p:i}})")
@@ -330,7 +334,7 @@ def setup_large_db(memgraph, element_count: Optional[int] = None) -> int:
     Returns:
         Number of elements created
     """
-    count = element_count or DEFAULT_LARGE_COUNT
+    count = DEFAULT_LARGE_COUNT if element_count is None else element_count
     clear_database(memgraph)
     if count > 0:
         memgraph.execute_query(f"UNWIND range(1, {count}) AS i CREATE (:A{{p:i}})-[:E{{p:i}}]->(:B{{p:i}})")

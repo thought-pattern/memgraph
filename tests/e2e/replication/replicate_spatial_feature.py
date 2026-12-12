@@ -253,12 +253,22 @@ def test_point_index_replication(connection):
 
     # 4/
     expected_result = [("point", "Node", "location", 1)]
+    spatial_match_query = (
+        "MATCH (n:Node) WHERE point.distance(point({x: 1, y: 1}), n.location) < 1 "
+        "RETURN n.location.x, n.location.y, n.location.srid;"
+    )
+    spatial_miss_query = (
+        "MATCH (n:Node) WHERE point.distance(point({x: 10, y: 10}), n.location) < 1 "
+        "RETURN n.location.x, n.location.y, n.location.srid;"
+    )
 
-    replica_1_enums = get_show_index_info(get_replica_cursor("replica_1"))
-    assert replica_1_enums == expected_result
-
-    replica_2_enums = get_show_index_info(get_replica_cursor("replica_2"))
-    assert replica_2_enums == expected_result
+    for replica_name in ("replica_1", "replica_2"):
+        replica_cursor = get_replica_cursor(replica_name)
+        assert get_show_index_info(replica_cursor) == expected_result
+        plan = execute_and_fetch_all(replica_cursor, f"EXPLAIN {spatial_match_query}")
+        assert any("ScanAllByPointDistance" in row[0] for row in plan), f"Expected point index scan, got {plan}"
+        assert execute_and_fetch_all(replica_cursor, spatial_match_query) == [(1, 1, 7203)]
+        assert execute_and_fetch_all(replica_cursor, spatial_miss_query) == []
 
     # 5/
     execute_and_fetch_all(

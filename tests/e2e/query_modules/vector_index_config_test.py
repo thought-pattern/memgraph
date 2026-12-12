@@ -22,12 +22,16 @@ def test_create_vector_index_with_config_function_default(connection):
         cursor,
         "CREATE VECTOR INDEX idx_vec ON :Label(vec) WITH CONFIG vector_index_config.default_config();",
     )
-    info = execute_and_fetch_all(cursor, "SHOW VECTOR INDEX INFO;")
-    assert len(info) == 1
-    assert info[0][0] == "idx_vec"
-    assert info[0][1] == ":Label"
-    assert info[0][2] == "vec"
-    execute_and_fetch_all(cursor, "DROP VECTOR INDEX idx_vec;")
+    try:
+        info = execute_and_fetch_all(cursor, "SHOW VECTOR INDEX INFO;")
+        assert len(info) == 1
+        assert info[0][0] == "idx_vec"
+        assert info[0][1] == ":Label"
+        assert info[0][2] == "vec"
+        assert info[0][3] == 1000
+        assert info[0][4] == 128
+    finally:
+        execute_and_fetch_all(cursor, "DROP VECTOR INDEX idx_vec;")
 
 
 def test_create_vector_index_with_config_function_params(connection):
@@ -37,12 +41,18 @@ def test_create_vector_index_with_config_function_params(connection):
         cursor,
         "CREATE VECTOR INDEX idx_vec2 ON :Label2(vec) WITH CONFIG vector_index_config.config(4, 100);",
     )
-    info = execute_and_fetch_all(cursor, "SHOW VECTOR INDEX INFO;")
-    assert len(info) == 1
-    assert info[0][0] == "idx_vec2"
-    assert info[0][1] == ":Label2"
-    assert info[0][2] == "vec"
-    execute_and_fetch_all(cursor, "DROP VECTOR INDEX idx_vec2;")
+    try:
+        info = execute_and_fetch_all(cursor, "SHOW VECTOR INDEX INFO;")
+        assert len(info) == 1
+        assert info[0][0] == "idx_vec2"
+        assert info[0][1] == ":Label2"
+        assert info[0][2] == "vec"
+        assert info[0][3] == 100
+        assert info[0][4] == 4
+        assert info[0][5] == "l2sq"
+        assert info[0][7] == "f32"
+    finally:
+        execute_and_fetch_all(cursor, "DROP VECTOR INDEX idx_vec2;")
 
 
 if __name__ == "__main__":

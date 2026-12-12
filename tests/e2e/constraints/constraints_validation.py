@@ -243,10 +243,11 @@ def test_type_constraint_with_triggers_success(memgraph):
     memgraph.execute(
         "CREATE TRIGGER test_trigger ON () CREATE BEFORE COMMIT EXECUTE UNWIND createdVertices AS vertex SET vertex.prop = 42;"
     )
-    memgraph.execute("CREATE (n:label {prop:1});")
+    memgraph.execute("CREATE (n:Node {prop:1});")
 
-    properties = list(memgraph.execute_and_fetch("MATCH (n) RETURN n;"))[0]["n"]._properties
-    assert properties["prop"] == 42
+    rows = list(memgraph.execute_and_fetch("MATCH (n:Node) RETURN n;"))
+    assert len(rows) == 1
+    assert rows[0]["n"]._properties["prop"] == 42
 
     memgraph.execute("DROP TRIGGER test_trigger;")
     memgraph.execute("DROP CONSTRAINT ON (n:Node) ASSERT n.prop IS TYPED INTEGER;")

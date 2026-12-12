@@ -57,24 +57,6 @@ def test_can_update_vertex_when_given_update_grant_on_label(switch):
 
 
 @pytest.mark.parametrize("switch", [False, True])
-def test_can_update_vertex_when_given_update_grant_on_label(switch):
-    admin_cursor = connect(username="admin", password="test").cursor()
-    create_multi_db(admin_cursor)
-    if switch:
-        switch_db(admin_cursor)
-    reset_update_permissions(admin_cursor)
-
-    execute_and_fetch_all(admin_cursor, "GRANT READ, UPDATE ON NODES CONTAINING LABELS :update_label TO user;")
-
-    test_cursor = connect(username="user", password="test").cursor()
-    if switch:
-        switch_db(test_cursor)
-    result = execute_and_fetch_all(test_cursor, set_vertex_property_query)
-
-    assert result[0][0] == 2
-
-
-@pytest.mark.parametrize("switch", [False, True])
 def test_can_update_vertex_when_given_update_global_grant_on_label(switch):
     admin_cursor = connect(username="admin", password="test").cursor()
     create_multi_db(admin_cursor)
@@ -90,43 +72,6 @@ def test_can_update_vertex_when_given_update_global_grant_on_label(switch):
     result = execute_and_fetch_all(test_cursor, set_vertex_property_query)
 
     assert result[0][0] == 2
-
-
-@pytest.mark.parametrize("switch", [False, True])
-def test_can_update_vertex_when_given_update_global_grant_on_label(switch):
-    admin_cursor = connect(username="admin", password="test").cursor()
-    create_multi_db(admin_cursor)
-    if switch:
-        switch_db(admin_cursor)
-    reset_update_permissions(admin_cursor)
-
-    execute_and_fetch_all(admin_cursor, "GRANT READ, UPDATE ON NODES CONTAINING LABELS * TO user;")
-
-    test_cursor = connect(username="user", password="test").cursor()
-    if switch:
-        switch_db(test_cursor)
-    result = execute_and_fetch_all(test_cursor, set_vertex_property_query)
-
-    assert result[0][0] == 2
-
-
-@pytest.mark.parametrize("switch", [False, True])
-def test_can_not_update_vertex_when_denied_update_and_granted_global_update_on_label(switch):
-    admin_cursor = connect(username="admin", password="test").cursor()
-    create_multi_db(admin_cursor)
-    if switch:
-        switch_db(admin_cursor)
-    reset_update_permissions(admin_cursor)
-
-    execute_and_fetch_all(admin_cursor, "GRANT READ ON NODES CONTAINING LABELS :update_label TO user;")
-    execute_and_fetch_all(admin_cursor, "GRANT UPDATE ON NODES CONTAINING LABELS * TO user;")
-
-    test_cursor = connect(username="user", password="test").cursor()
-    if switch:
-        switch_db(test_cursor)
-    result = execute_and_fetch_all(test_cursor, set_vertex_property_query)
-
-    assert result[0][0] == 1
 
 
 @pytest.mark.parametrize("switch", [False, True])
@@ -219,7 +164,7 @@ def test_can_not_update_edge_when_denied_update_edge_type_but_granted_global_upd
     execute_and_fetch_all(admin_cursor, "GRANT READ ON NODES CONTAINING LABELS :update_label_1 TO user;")
     execute_and_fetch_all(admin_cursor, "GRANT READ ON NODES CONTAINING LABELS :update_label_2 TO user;")
     execute_and_fetch_all(admin_cursor, "GRANT READ ON EDGES OF TYPE :update_edge_type TO user;")
-    execute_and_fetch_all(admin_cursor, "GRANT READ ON EDGES OF TYPE * TO user;")
+    execute_and_fetch_all(admin_cursor, "GRANT UPDATE ON EDGES OF TYPE * TO user;")
 
     test_cursor = connect(username="user", password="test").cursor()
     if switch:
@@ -240,7 +185,7 @@ def test_can_not_update_edge_when_denied_update_edge_type_but_granted_global_cre
     execute_and_fetch_all(admin_cursor, "GRANT READ ON NODES CONTAINING LABELS :update_label_1 TO user;")
     execute_and_fetch_all(admin_cursor, "GRANT READ ON NODES CONTAINING LABELS :update_label_2 TO user;")
     execute_and_fetch_all(admin_cursor, "GRANT READ ON EDGES OF TYPE :update_edge_type TO user;")
-    execute_and_fetch_all(admin_cursor, "GRANT UPDATE ON EDGES OF TYPE * TO user;")
+    execute_and_fetch_all(admin_cursor, "GRANT CREATE, DELETE ON EDGES OF TYPE * TO user;")
 
     test_cursor = connect(username="user", password="test").cursor()
     if switch:

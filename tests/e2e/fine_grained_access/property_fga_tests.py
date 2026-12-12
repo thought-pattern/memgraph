@@ -111,11 +111,12 @@ def test_path_traversal_redacts_denied_property():
     assert len(result) == 1
     nodes = result[0][0]
     # The path goes Start -> Employee(Alice) -> End
-    # Middle node (Employee) should have ssn redacted
-    for node in nodes:
-        if "Employee" in node.labels:
-            assert "ssn" not in node.properties
-            assert node.properties["name"] == "Alice"
+    # Middle node (Employee) should be present and have ssn redacted
+    employee_nodes = [node for node in nodes if "Employee" in node.labels]
+    assert len(employee_nodes) == 1
+    employee = employee_nodes[0]
+    assert "ssn" not in employee.properties
+    assert employee.properties["name"] == "Alice"
 
 
 def test_path_filter_on_denied_property_returns_no_rows():

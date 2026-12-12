@@ -31,19 +31,19 @@ class LongRunningSuite:
 
     def run(self, scenario, group_name, scenario_name, runner):
         runner.start()
+        try:
+            log.info("Executing setup")
+            runner.setup(scenario.get("setup")())
 
-        log.info("Executing setup")
-        runner.setup(scenario.get("setup")())
-
-        config = next(scenario.get("config")())
-        duration = config["duration"]
-        if self.args.duration:
-            duration = self.args.duration
-        log.info("Executing run for {} seconds".format(
-                duration))
-        results = runner.run(next(scenario.get("run")()), duration, config["client"])
-
-        runner.stop()
+            config = next(scenario.get("config")())
+            duration = config["duration"]
+            if self.args.duration:
+                duration = self.args.duration
+            log.info("Executing run for {} seconds".format(
+                    duration))
+            results = runner.run(next(scenario.get("run")()), duration, config["client"])
+        finally:
+            runner.stop()
 
         measurements = []
         summary_format = "{:>15} {:>22} {:>22}\n"

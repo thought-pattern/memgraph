@@ -12,6 +12,7 @@
 import sys
 
 from common import connect, execute_and_fetch_all
+import mgclient
 import pytest
 
 num_entries = 100000
@@ -20,25 +21,26 @@ num_entries = 100000
 def test_disk_import_fail(connect):
     cursor = connect.cursor()
     execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
-    try:
-        execute_and_fetch_all(cursor, "FOREACH (i IN range(1, {num_entries}) | CREATE (n:DiskLabel {{id: i}}));")
-        assert False
-    except:
-        assert True
+    with pytest.raises(mgclient.DatabaseError, match=r"[Mm]emory limit exceeded"):
+        execute_and_fetch_all(cursor, f"FOREACH (i IN range(1, {num_entries}) | CREATE (n:DiskLabel {{id: i}}));")
 
 
 def test_batched_disk_import_passes(connect):
-    step = int(num_entries / 5)
-    for i in range(1, num_entries, step):
+    step = num_entries // 5
+    for start in range(1, num_entries + 1, step):
+        end = min(start + step - 1, num_entries)
         cursor = connect.cursor()
         execute_and_fetch_all(cursor, "STORAGE MODE ON_DISK_TRANSACTIONAL")
-        query = "FOREACH (i IN range({i}, {i} + {step}) | CREATE (n:DiskLabel {{id: {i}}}));".format(i=i, step=step)
-        try:
-            execute_and_fetch_all(cursor, query)
-        except:
-            assert False
+        query = f"FOREACH (i IN range({start}, {end}) | CREATE (n:DiskLabel {{id: i}}));"
+        execute_and_fetch_all(cursor, query)
         cursor.close()
-    assert True
+
+    cursor = connect.cursor()
+    result = execute_and_fetch_all(
+        cursor, "MATCH (n:DiskLabel) RETURN count(n), count(DISTINCT n.id), min(n.id), max(n.id);"
+    )
+    cursor.close()
+    assert result == [(num_entries, num_entries, 1, num_entries)]
 
 
 if __name__ == "__main__":

@@ -311,11 +311,19 @@ def test_durability_with_two_vector_indices(connection, test_name):
     prop2 = execute_and_fetch_all(cursor, "MATCH (n:L2) RETURN n.prop2 LIMIT 1;")
     assert prop2[0][0] in [[5.0, 6.0], [7.0, 8.0]]
 
-    search1 = execute_and_fetch_all(cursor, "CALL vector_search.search('test_index', 1, [1.0, 2.0]) YIELD * RETURN *;")
-    assert len(search1) == 1
+    search1 = execute_and_fetch_all(
+        cursor,
+        "CALL vector_search.search('test_index', 1, [1.0, 2.0]) YIELD node, distance "
+        "RETURN labels(node), node.prop1, distance;",
+    )
+    assert search1 == [(["L1"], [1.0, 2.0], 0.0)]
 
-    search2 = execute_and_fetch_all(cursor, "CALL vector_search.search('test_index2', 1, [5.0, 6.0]) YIELD * RETURN *;")
-    assert len(search2) == 1
+    search2 = execute_and_fetch_all(
+        cursor,
+        "CALL vector_search.search('test_index2', 1, [5.0, 6.0]) YIELD node, distance "
+        "RETURN labels(node), node.prop2, distance;",
+    )
+    assert search2 == [(["L2"], [5.0, 6.0], 0.0)]
 
     interactive_mg_runner.stop(MEMGRAPH_INSTANCE_DESCRIPTION_MANUAL, "main", keep_directories=False)
 
@@ -920,10 +928,19 @@ def test_durability_with_or_vector_index(connection, test_name):
     assert len(index_info) == 1
     assert index_info[0][6] == 2
 
+    expected_ids = {row[0] for row in execute_and_fetch_all(cursor, "MATCH (n) WHERE n:A OR n:B RETURN id(n);")}
+    assert len(expected_ids) == 2
+
     search = execute_and_fetch_all(
-        cursor, "CALL vector_search.search('or_idx', 10, [1.0, 2.0]) YIELD * RETURN * ORDER BY distance;"
+        cursor,
+        "CALL vector_search.search('or_idx', 10, [1.0, 2.0]) YIELD node, distance "
+        "RETURN id(node), labels(node), node.embedding, distance ORDER BY distance;",
     )
     assert len(search) == 2
+    assert {row[0] for row in search} == expected_ids
+    assert search[0][1:] == (["A"], [1.0, 2.0], 0.0)
+    assert search[1][1:3] == (["B"], [3.0, 4.0])
+    assert search[1][3] == pytest.approx(8.0)
 
     interactive_mg_runner.stop(MEMGRAPH_INSTANCE_DESCRIPTION_MANUAL, "main", keep_directories=False)
 
@@ -1277,12 +1294,17 @@ def test_durability_with_vector_index_rolled_back_map_write(connection, test_nam
     execute_and_fetch_all(cursor, "CREATE (:L1 {emb: [1.0, 2.0, 3.0]});")
 
     def assert_embedding_intact():
-        assert execute_and_fetch_all(cursor, "MATCH (n:L1) RETURN n.emb;") == [([1.0, 2.0, 3.0],)]
+        rows = execute_and_fetch_all(cursor, "MATCH (n:L1) RETURN id(n), n.emb;")
+        assert len(rows) == 1
+        node_id, emb = rows[0]
+        assert emb == [1.0, 2.0, 3.0]
         assert execute_and_fetch_all(cursor, "SHOW VECTOR INDEX INFO;")[0][6] == 1
         search = execute_and_fetch_all(
-            cursor, "CALL vector_search.search('test_index', 1, [1.0, 2.0, 3.0]) YIELD * RETURN *;"
+            cursor,
+            "CALL vector_search.search('test_index', 1, [1.0, 2.0, 3.0]) YIELD node, distance "
+            "RETURN id(node), labels(node), node.emb, distance;",
         )
-        assert len(search) == 1
+        assert search == [(node_id, ["L1"], [1.0, 2.0, 3.0], 0.0)]
 
     writer = connect(host="localhost", port=7687)
     writer.autocommit = False

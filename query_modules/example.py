@@ -58,7 +58,7 @@ def procedure(context: mgp.ProcCtx,
 @mgp.write_proc
 def write_procedure(context: mgp.ProcCtx,
                     property_name: str,
-                    property_value: mgp.Nullable[mgp.Any]
+                    property_value: mgp.Any
                     ) -> mgp.Record(created_vertex=mgp.Vertex):
     """
     This example procedure creates a new vertex with the specified property
@@ -78,6 +78,8 @@ def write_procedure(context: mgp.ProcCtx,
 
     Naturally, you may pass in different arguments.
     """
+    if property_value is None:
+        raise mgp.InvalidArgumentError("Property value cannot be None.")
     # Collect all the vertices that has the required property with the same
     # value
     vertices_to_connect = []

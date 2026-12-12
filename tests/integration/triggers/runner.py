@@ -109,14 +109,18 @@ def execute_test(memgraph_binary: Path, test_directory, write_expected):
     else:
         # Compare triggers from DUMP DATABASE
         expected_dump_file = os.path.join(test_directory, EXPECTED_DUMP_FILE_NAME)
-        assert os.path.exists(expected_dump_file), "Could not find expected dump file {}".format(expected_dump_file)
+        if not os.path.exists(expected_dump_file):
+            raise AssertionError("Could not find expected dump file {}".format(expected_dump_file))
         dump_triggers_expected = read_content(expected_dump_file)
         dump_triggers_expected = [line.strip() for line in dump_triggers_expected if line.strip()]
         dump_triggers_got = [line.strip() for line in dump_triggers_got if line.strip()]
 
-        assert dump_triggers_got == dump_triggers_expected, "Expected dump\n{}\nto be equal to\n{}".format(
-            list_to_string(dump_triggers_got), list_to_string(dump_triggers_expected)
-        )
+        if dump_triggers_got != dump_triggers_expected:
+            raise AssertionError(
+                "Expected dump\n{}\nto be equal to\n{}".format(
+                    list_to_string(dump_triggers_got), list_to_string(dump_triggers_expected)
+                )
+            )
 
     print("\033[1;32m~~ Test successful ~~\033[0m\n")
 
@@ -153,7 +157,8 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     test_directories = find_test_directories(TESTS_DIR, args.write_expected)
-    assert len(test_directories) > 0, "No tests have been found!"
+    if len(test_directories) == 0:
+        raise AssertionError("No tests have been found!")
 
     # To reduce confusion, test in version order
     test_directories.sort()

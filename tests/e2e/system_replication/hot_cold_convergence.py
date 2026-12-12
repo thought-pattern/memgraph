@@ -135,7 +135,7 @@ def execute_replication_ddl_with_retry(cursor, query, max_duration=30, time_betw
             return execute_and_fetch_all(cursor, query)
         except mgclient.DatabaseError as e:
             msg = str(e).lower()
-            transient = "unique access over the cluster state" in msg or "try again later" in msg
+            transient = "unique access over the cluster state" in msg
             if not transient or time.time() - start_time > max_duration:
                 raise
             time.sleep(time_between_attempt)
@@ -451,6 +451,13 @@ def test_promotion_cold_tenant_convergence(connection, test_name):
     execute_and_fetch_all(replica_cursor, "RESUME DATABASE A;")
     mg_sleep_and_assert(6, tenant_probe(replica_cursor, "A"))
 
+    # Write a fresh node on the promoted MAIN so convergence cannot be satisfied by the returning
+    # replica's local pre-promotion copy alone.
+    execute_and_fetch_all(replica_cursor, "USE DATABASE A;")
+    execute_and_fetch_all(replica_cursor, "CREATE ();")
+    execute_and_fetch_all(replica_cursor, "USE DATABASE memgraph;")
+    assert tenant_probe(replica_cursor, "A")() == 7
+
     # Bring the old MAIN back and demote it to a REPLICA of the new MAIN. It recovers A (COLD) at E1
     # from its own disk; --replication-restore-state is OFF so it does not try to resurrect its old
     # MAIN role / stale replica registration.
@@ -461,10 +468,16 @@ def test_promotion_cold_tenant_convergence(connection, test_name):
     execute_and_fetch_all(old_main_cursor, f"SET REPLICATION ROLE TO REPLICA WITH PORT {REPLICATION_PORTS['main']};")
 
     # The new MAIN registers the old main as a replica; SystemRecovery resumes A on it and streams the
-    # data. Both copies are at E1, so the continuous-history check matches and the replica converges to
-    # 6 nodes.
+    # post-promotion write. Both copies are at E1, so the continuous-history check matches and the
+    # replica converges to 7 nodes.
     execute_and_fetch_all(replica_cursor, f"REGISTER REPLICA old_main SYNC TO '127.0.0.1:{REPLICATION_PORTS['main']}';")
-    mg_sleep_and_assert(6, tenant_probe(old_main_cursor, "A"))
+    mg_sleep_and_assert(7, tenant_probe(old_main_cursor, "A"))
+
+    # Also verify live replication of fresh post-registration writes from the promoted MAIN.
+    execute_and_fetch_all(replica_cursor, "USE DATABASE A;")
+    execute_and_fetch_all(replica_cursor, "CREATE ();")
+    execute_and_fetch_all(replica_cursor, "USE DATABASE memgraph;")
+    mg_sleep_and_assert(8, tenant_probe(old_main_cursor, "A"))
 
 
 # The client-facing errors that are EXPECTED under the concurrent suspend/resume + memory-ceiling stress.
@@ -569,6 +582,7 @@ def test_concurrent_suspend_resume_under_memory_ceiling(connection, test_name):
     unexpected = []  # any non-allowlisted error => real failure
     suspends_ok = [0]
     resumes_ok = [0]
+    oom_hits = [0]  # times an allocation tripped the memory ceiling (proves the memory dimension is non-vacuous)
     stop = threading.Event()
 
     BATCH = 25  # nodes per committed tx
@@ -591,6 +605,9 @@ def test_concurrent_suspend_resume_under_memory_ceiling(connection, test_name):
             try:
                 execute_and_fetch_all(cur, "WITH range(1, 6000000) AS r RETURN size(r);")
             except mgclient.DatabaseError as e:
+                if "memory limit exceeded" in str(e).lower():
+                    with committed_lock:
+                        oom_hits[0] += 1
                 _classify(e, unexpected)
             # (b) A modest, counted write to the tenant — only when it is HOT and below the cap. On success
             #     (autocommit) the batch is durably committed, so we count it; any race/OOM error is
@@ -630,9 +647,9 @@ def test_concurrent_suspend_resume_under_memory_ceiling(connection, test_name):
     threads.append(threading.Thread(target=_supervised(lambda: churner("RESUME", resumes_ok), worker_errors)))
     for th in threads:
         th.start()
-    # Churn until both a SUSPEND and a RESUME have actually won (bounded), so the run is never vacuously
-    # green just because an arbitrary fixed slice happened to land no winning system op on a loaded host.
-    _run_churn(stop, lambda: suspends_ok[0] > 0 and resumes_ok[0] > 0)
+    # Churn until SUSPEND, RESUME, and the memory ceiling have all been exercised (bounded), so the run is
+    # never vacuously green just because an arbitrary fixed slice missed a winning op or an OOM.
+    _run_churn(stop, lambda: suspends_ok[0] > 0 and resumes_ok[0] > 0 and oom_hits[0] > 0)
     for th in threads:
         th.join(timeout=30)
     # Every worker must have actually stopped before we read the shared counters / committed map and start
@@ -651,9 +668,10 @@ def test_concurrent_suspend_resume_under_memory_ceiling(connection, test_name):
     #    "OOM/contention is never a terminate or a hard failure" assertion).
     assert not unexpected, f"non-retriable error(s) surfaced during the stress: {unexpected[:10]}"
 
-    # 3. The contention was actually exercised (otherwise the test is vacuously green).
+    # 3. The contention and memory ceiling were actually exercised (otherwise the test is vacuously green).
     assert suspends_ok[0] > 0, "no SUSPEND ever succeeded — the suspend/resume race was not exercised"
     assert resumes_ok[0] > 0, "no RESUME ever succeeded — the suspend/resume race was not exercised"
+    assert oom_hits[0] > 0, "the memory ceiling was never hit — the memory dimension is vacuous; tighten it"
 
     # 4. NO DATA LOSS: resume every tenant HOT and assert it holds EXACTLY the nodes the writer committed.
     #    RESUME is retried (via mg_sleep_and_assert) because a stray concurrent-system-query tail or a
@@ -721,8 +739,11 @@ def test_tenant_query_memory_pressure_with_churn(connection, test_name):
     unexpected = []
     suspends_ok = [0]
     resumes_ok = [0]
-    cold_hits = [0]  # times the heavy query lost the race and hit the cold seam (proves the on-tenant race fired)
-    oom_hits = [0]  # times an allocation tripped the ceiling (proves the memory dimension is non-vacuous)
+    cold_hits = [0]  # times selecting a tenant hit the cold seam
+    oom_hits = [0]  # times the heavy on-tenant allocation tripped the ceiling (proves the memory dimension is non-vacuous)
+    overlap_hits = [0]  # times SUSPEND collided with an in-flight heavy allocation on the same tenant
+    heavy_seq = {t: 0 for t in tenants}
+    heavy_active = {t: 0 for t in tenants}  # 0 when idle, monotonic generation id while heavy query is in flight
     stop = threading.Event()
 
     BATCH = 25
@@ -733,21 +754,32 @@ def test_tenant_query_memory_pressure_with_churn(connection, test_name):
         cur = connection(BOLT_PORTS["main"], "main").cursor()
         while not stop.is_set():
             # Switch the session's CURRENT database to the tenant, then run the ~96 MiB transient allocator
-            # IN THE TENANT'S CONTEXT. Four writers crossing the 512 MiB ceiling trip OOM (retriable); and
-            # the allocation now races a SUSPEND/RESUME of this very tenant — the gap the default-DB version
-            # could not reach. If the churner took the tenant COLD first, the USE/heavy query hits the cold
-            # seam; if the query is mid-flight, SUSPEND must wait for it (active connection), never tear out
-            # from under it.
+            # IN THE TENANT'S CONTEXT. Separating USE DATABASE from the heavy query ensures cold_hits only
+            # counts cold-seam rejections on selection, oom_hits only counts heavy-query OOMs, and
+            # heavy_active tracks when an allocation is genuinely in flight so SUSPEND collisions are proved.
+            selected = False
             try:
                 execute_and_fetch_all(cur, f"USE DATABASE {t};")
-                execute_and_fetch_all(cur, "WITH range(1, 6000000) AS r RETURN size(r);")
+                selected = True
             except mgclient.DatabaseError as e:
-                msg = str(e).lower()
-                if "is suspended (cold)" in msg:
-                    cold_hits[0] += 1
-                if "memory limit exceeded" in msg:
-                    oom_hits[0] += 1
+                if "is suspended (cold)" in str(e).lower():
+                    with committed_lock:
+                        cold_hits[0] += 1
                 _classify(e, unexpected)
+            if selected:
+                with committed_lock:
+                    heavy_seq[t] += 1
+                    heavy_active[t] = heavy_seq[t]
+                try:
+                    execute_and_fetch_all(cur, "WITH range(1, 6000000) AS r RETURN size(r);")
+                except mgclient.DatabaseError as e:
+                    if "memory limit exceeded" in str(e).lower():
+                        with committed_lock:
+                            oom_hits[0] += 1
+                    _classify(e, unexpected)
+                finally:
+                    with committed_lock:
+                        heavy_active[t] = 0
             # A modest counted write to the tenant when HOT and below the cap (data-loss accounting).
             try:
                 with committed_lock:
@@ -779,10 +811,16 @@ def test_tenant_query_memory_pressure_with_churn(connection, test_name):
         cur = connection(BOLT_PORTS["main"], "main").cursor()
         while not stop.is_set():
             t = random.choice(tenants)
+            with committed_lock:
+                gen_before = heavy_active[t]
             try:
                 execute_and_fetch_all(cur, f"{action} DATABASE {t};")
                 counter[0] += 1
             except mgclient.DatabaseError as e:
+                if action == "SUSPEND" and gen_before != 0 and "active connections" in str(e).lower():
+                    with committed_lock:
+                        if heavy_active[t] == gen_before:
+                            overlap_hits[0] += 1
                 _classify(e, unexpected)
             time.sleep(0.03)
 
@@ -792,11 +830,17 @@ def test_tenant_query_memory_pressure_with_churn(connection, test_name):
     threads.append(threading.Thread(target=_supervised(lambda: churner("RESUME", resumes_ok), worker_errors)))
     for th in threads:
         th.start()
-    # Churn until every non-vacuity condition has actually fired (a SUSPEND/RESUME won, the heavy query both
-    # OOMed and hit the cold seam), bounded — so the on-tenant race is provably exercised, not luck of a slice.
+    # Churn until every non-vacuity condition has actually fired (a SUSPEND/RESUME won, the heavy query OOMed,
+    # selection hit the cold seam, and an in-flight heavy allocation overlapped a SUSPEND), bounded.
     _run_churn(
         stop,
-        lambda: suspends_ok[0] > 0 and resumes_ok[0] > 0 and oom_hits[0] > 0 and cold_hits[0] > 0,
+        lambda: (
+            suspends_ok[0] > 0
+            and resumes_ok[0] > 0
+            and oom_hits[0] > 0
+            and cold_hits[0] > 0
+            and overlap_hits[0] > 0
+        ),
     )
     for th in threads:
         th.join(timeout=30)
@@ -813,12 +857,15 @@ def test_tenant_query_memory_pressure_with_churn(connection, test_name):
     # 3. The race was actually exercised on the tenants (not vacuously green):
     #    - suspends AND resumes both succeeded (system-tx churn happened),
     #    - the memory ceiling was genuinely hit (the heavy on-tenant query OOM'd at least once),
-    #    - and at least one heavy query lost the race to a suspend and hit the cold seam — i.e. a
-    #      memory-consuming query and a SUSPEND of the same tenant actually collided.
+    #    - a tenant selection hit the cold seam,
+    #    - and a SUSPEND collided with an in-flight heavy allocation on the same tenant.
     assert suspends_ok[0] > 0, "no SUSPEND ever succeeded — the race was not exercised"
     assert resumes_ok[0] > 0, "no RESUME ever succeeded — the race was not exercised"
     assert oom_hits[0] > 0, "the memory ceiling was never hit — the memory dimension is vacuous; tighten it"
-    assert cold_hits[0] > 0, "no heavy query ever raced a SUSPEND of its tenant — the on-tenant race did not fire"
+    assert cold_hits[0] > 0, "no tenant selection ever hit the cold seam — the cold-seam path did not fire"
+    assert (
+        overlap_hits[0] > 0
+    ), "no SUSPEND overlapped an in-flight heavy allocation on the same tenant — the on-tenant race did not fire"
     # 4. NO DATA LOSS: resume every tenant HOT and assert exactly the committed count.
     execute_and_fetch_all(live, "USE DATABASE memgraph;")
     for t in tenants:
@@ -914,15 +961,15 @@ def test_suspend_reclaims_memory_under_ceiling(connection, test_name):
     grew = 0
     MAX_NODES = 2_000_000  # safety bound
 
-    def grow_one_batch():
+    def grow_one_batch(batch_size):
         # Returns True if the batch committed, False if it tripped the ceiling (T is now near the limit).
         nonlocal grew
         execute_and_fetch_all(cur, "USE DATABASE T;")
         try:
             execute_and_fetch_all(
-                cur, f"UNWIND range(1, {BATCH}) AS i CREATE (n:N {{v: toString({grew} + i) + '{PAD}'}});"
+                cur, f"UNWIND range(1, {batch_size}) AS i CREATE (n:N {{v: toString({grew} + i) + '{PAD}'}});"
             )
-            grew += BATCH
+            grew += batch_size
             return True
         except mgclient.DatabaseError as e:
             assert "memory limit exceeded" in str(e).lower(), f"unexpected error while growing T: {e}"
@@ -936,11 +983,20 @@ def test_suspend_reclaims_memory_under_ceiling(connection, test_name):
     # Grow until Q steadily OOMs with T HOT (the tip). We STOP at the tip — never overshoot toward the
     # ceiling. Overshooting would leave no headroom for SUSPEND's own (small) teardown allocations, so SUSPEND
     # itself would OOM; stopping at the first steady tip keeps a full Q-worth of headroom for the suspend.
+    # A growth batch OOM is NOT assumed to mean Q fails (a batch can need more transient headroom than Q):
+    # always verify q_ooms_steady(), shrinking the batch size if Q still fits.
+    batch_size = BATCH
     tipped = False
     while grew < MAX_NODES:
-        if not grow_one_batch():
-            tipped = True  # a batch tripped the ceiling -> T is at the limit; Q will surely OOM
-            break
+        if not grow_one_batch(batch_size):
+            time.sleep(0.4)  # let rolled-back batch transients drain before probing Q
+            if q_ooms_steady():
+                tipped = True
+                break
+            if batch_size == 1:
+                break
+            batch_size = max(1, batch_size // 2)
+            continue
         time.sleep(0.4)  # settle WAL/delta transients so q_ooms() reads true resident pressure
         if q_ooms_steady():
             tipped = True
@@ -1036,6 +1092,8 @@ def test_tenant_churn_under_memory_pressure_replicated(connection, test_name):
     unexpected = []
     suspends_ok = [0]
     resumes_ok = [0]
+    replica_suspends_seen = [0]
+    replica_resumes_seen = [0]
     stop = threading.Event()
 
     BATCH = 25
@@ -1082,15 +1140,42 @@ def test_tenant_churn_under_memory_pressure_replicated(connection, test_name):
                 _classify(e, unexpected)
             time.sleep(0.03)
 
+    def replica_observer():
+        cur = connection(BOLT_PORTS["replica_1"], "replica_1").cursor()
+        prev_state = {t: "HOT" for t in tenants}
+        while not stop.is_set():
+            try:
+                rows = dict((r[0], r[1]) for r in execute_and_fetch_all(cur, "SHOW DATABASES;"))
+                for t in tenants:
+                    state = rows.get(t)
+                    if prev_state[t] == "HOT" and state == "COLD":
+                        replica_suspends_seen[0] += 1
+                    elif prev_state[t] == "COLD" and state == "HOT":
+                        replica_resumes_seen[0] += 1
+                    if state in ("HOT", "COLD"):
+                        prev_state[t] = state
+            except mgclient.DatabaseError as e:
+                _classify(e, unexpected)
+            time.sleep(0.02)
+
     worker_errors = []  # any exception that escapes a worker body (crash disconnect, assert, ...) -> hard fail
     threads = [threading.Thread(target=_supervised(lambda t=t: writer(t), worker_errors)) for t in tenants]
     threads.append(threading.Thread(target=_supervised(lambda: churner("SUSPEND", suspends_ok), worker_errors)))
     threads.append(threading.Thread(target=_supervised(lambda: churner("RESUME", resumes_ok), worker_errors)))
+    threads.append(threading.Thread(target=_supervised(replica_observer, worker_errors)))
     for th in threads:
         th.start()
-    # Churn until both a SUSPEND and a RESUME have actually won (bounded), so the replicated teardown/rebuild
-    # apply path is provably exercised rather than relying on an arbitrary fixed window landing a winner.
-    _run_churn(stop, lambda: suspends_ok[0] > 0 and resumes_ok[0] > 0)
+    # Churn until both MAIN and the live REPLICA have applied SUSPEND and RESUME transitions (bounded), so
+    # the live replicated teardown/rebuild apply path is provably exercised before forced re-registration.
+    _run_churn(
+        stop,
+        lambda: (
+            suspends_ok[0] > 0
+            and resumes_ok[0] > 0
+            and replica_suspends_seen[0] > 0
+            and replica_resumes_seen[0] > 0
+        ),
+    )
     for th in threads:
         th.join(timeout=30)
     assert all(not th.is_alive() for th in threads), "a stress worker did not stop within the join timeout"
@@ -1103,6 +1188,10 @@ def test_tenant_churn_under_memory_pressure_replicated(connection, test_name):
     assert execute_and_fetch_all(replica_live, "RETURN 1;")[0][0] == 1, "REPLICA must still be alive"
     assert not unexpected, f"non-retriable error(s) surfaced during the stress: {unexpected[:10]}"
     assert suspends_ok[0] > 0 and resumes_ok[0] > 0, "the suspend/resume churn was not exercised"
+    assert replica_suspends_seen[0] > 0 and replica_resumes_seen[0] > 0, (
+        f"replica never observed live suspend/resume transitions before re-registration: "
+        f"suspends={replica_suspends_seen[0]} resumes={replica_resumes_seen[0]}"
+    )
 
     # Quiesce MAIN to its committed state: resume every tenant HOT and confirm MAIN's own counts first.
     execute_and_fetch_all(main_live, "USE DATABASE memgraph;")
@@ -1538,6 +1627,7 @@ def test_suspend_is_isolated_from_other_databases(connection, test_name):
         stop.set()
         writer.join(timeout=30)
 
+    assert not writer.is_alive(), "B writer thread did not stop within the join timeout"
     assert not errors, f"B was disrupted by A's suspend/resume: {errors[:3]}"
     assert committed["n"] > 0, "writer made no progress — test is vacuous"
 
@@ -1647,13 +1737,13 @@ def test_drop_recreate_cold_tenant_uuid_fix_converges(connection, test_name):
     # Post-fix: SystemRecovery re-keys the COLD shell to the new UUID and the new data replicates.
     mg_sleep_and_assert(8, tenant_probe(replica_cursor, "tenant_x"))
 
-    # STRONG assertion: no :OldLabel nodes must be present (they belonged to the dropped tenant; if the
-    # replica mistakenly kept the old shell, at least 3 OldLabel nodes would be here instead).
-    def old_label_count():
+    # STRONG assertion: no :OldLabel nodes must be present (they belonged to the dropped tenant), and the
+    # recreated tenant must carry the exact expected label distribution (7 :NewLabel + 1 :MarkerLabel).
+    def label_count(label):
         def func():
             try:
                 execute_and_fetch_all(replica_cursor, "USE DATABASE tenant_x;")
-                return execute_and_fetch_all(replica_cursor, "MATCH (n:OldLabel) RETURN count(*);")[0][0]
+                return execute_and_fetch_all(replica_cursor, f"MATCH (n:{label}) RETURN count(*);")[0][0]
             except mgclient.DatabaseError as e:
                 msg = str(e)
                 if "suspended (cold)" in msg or "unknown database" in msg.lower() or "doesn't exist" in msg.lower():
@@ -1667,7 +1757,9 @@ def test_drop_recreate_cold_tenant_uuid_fix_converges(connection, test_name):
 
         return func
 
-    mg_sleep_and_assert(0, old_label_count())
+    mg_sleep_and_assert(0, label_count("OldLabel"))
+    mg_sleep_and_assert(7, label_count("NewLabel"))
+    mg_sleep_and_assert(1, label_count("MarkerLabel"))
 
     # Sanity: MAIN's own view of the new tenant is also correct.
     assert tenant_probe(main_cursor, "tenant_x")() == 8, "MAIN must also hold 8 nodes after the marker write"

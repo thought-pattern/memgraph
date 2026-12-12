@@ -23,13 +23,17 @@ def load_results(fname):
 def compute_diff(value_from, value_to):
     if value_from is None:
         return {"value": value_to}
+    if value_from == 0:
+        if value_to == 0:
+            return {"value": value_to, "diff": 0.0}
+        return {"value": value_to, "diff": None}
     diff = (value_to - value_from) / value_from
     return {"value": value_to, "diff": diff}
 
 
 def recursive_get(data, *args, value=None):
     for arg in args:
-        if arg not in data:
+        if not isinstance(data, dict) or arg not in data:
             return value
         data = data[arg]
     return data
@@ -49,11 +53,10 @@ def compare_results(results_from, results_to, fields, ignored, different_vendors
                         continue
 
                     summary_from = recursive_get(results_from, dataset, variant, group, scenario, value={})
-                    summary_from = summary_from["without_fine_grained_authorization"]
+                    summary_from = summary_from.get("without_fine_grained_authorization", {})
                     summary_to = summary_to["without_fine_grained_authorization"]
-                    if (
-                        len(summary_from) > 0
-                        and (summary_to["count"] != summary_from["count"] and not different_vendors)
+                    if len(summary_from) > 0 and (
+                        (summary_to["count"] != summary_from["count"] and not different_vendors)
                         or summary_to["num_workers"] != summary_from["num_workers"]
                     ):
                         raise Exception("Incompatible results!")
@@ -89,7 +92,10 @@ def compare_results(results_from, results_to, fields, ignored, different_vendors
                             )
                         if row.get(key) != None and (
                             "diff" not in row[key]
-                            or ("diff_treshold" in field and abs(row[key]["diff"]) >= field["diff_treshold"])
+                            or (
+                                "diff_treshold" in field
+                                and (row[key]["diff"] is None or abs(row[key]["diff"]) >= field["diff_treshold"])
+                            )
                         ):
                             performance_changed = True
                     if performance_changed:
@@ -193,15 +199,22 @@ def generate_remarkup(fields, data, results_from=None, results_to=None):
                     value = result["value"] * field["scaling"]
                     if "diff" in result:
                         diff = result["diff"]
-                        arrow = "arrow-up" if diff >= 0 else "arrow-down"
-                        if not (field["positive_diff_better"] ^ (diff >= 0)):
-                            color = "green"
+                        if diff is None:
+                            is_positive = result["value"] >= 0
+                            color = "green" if not (field["positive_diff_better"] ^ is_positive) else "red"
+                            ret += '    <td bgcolor="{}">{:.3f}{} (N/A, baseline 0)</td>\n'.format(
+                                color, value, field["unit"]
+                            )
                         else:
-                            color = "red"
-                        sign = "{{icon {} color={}}}".format(arrow, color)
-                        ret += '    <td bgcolor="{}">{:.3f}{} ({:+.2%})</td>\n'.format(
-                            color, value, field["unit"], diff
-                        )
+                            arrow = "arrow-up" if diff >= 0 else "arrow-down"
+                            if not (field["positive_diff_better"] ^ (diff >= 0)):
+                                color = "green"
+                            else:
+                                color = "red"
+                            sign = "{{icon {} color={}}}".format(arrow, color)
+                            ret += '    <td bgcolor="{}">{:.3f}{} ({:+.2%})</td>\n'.format(
+                                color, value, field["unit"], diff
+                            )
                     else:
                         ret += '<td bgcolor="blue">{:.3f}{} //(new)// </td>\n'.format(value, field["unit"])
             ret += "  </tr>\n"

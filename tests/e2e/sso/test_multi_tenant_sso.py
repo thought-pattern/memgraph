@@ -54,102 +54,103 @@ def multi_tenant_setup(request):
     instances = get_instances(test_name)
 
     # Start Memgraph without SSO first
-    interactive_mg_runner.start_all(instances)
+    try:
+        interactive_mg_runner.start_all(instances)
 
-    # Create roles, databases, and permissions
-    with GraphDatabase.driver(MG_URI, auth=("", "")) as client:
-        with client.session() as session:
-            # Create roles with different privilege levels
-            session.run("CREATE ROLE admin;").consume()
-            session.run("CREATE ROLE architect;").consume()
-            session.run("CREATE ROLE user;").consume()
-            session.run("CREATE ROLE readonly;").consume()
-            session.run("CREATE ROLE limited;").consume()
+        # Create roles, databases, and permissions
+        with GraphDatabase.driver(MG_URI, auth=("", "")) as client:
+            with client.session() as session:
+                # Create roles with different privilege levels
+                session.run("CREATE ROLE admin;").consume()
+                session.run("CREATE ROLE architect;").consume()
+                session.run("CREATE ROLE user;").consume()
+                session.run("CREATE ROLE readonly;").consume()
+                session.run("CREATE ROLE limited;").consume()
 
-            # Grant different privilege combinations
-            session.run("GRANT ALL PRIVILEGES TO admin;").consume()
-            session.run("GRANT ALL PRIVILEGES TO architect;").consume()
-            session.run("GRANT MATCH, CREATE, DELETE, SET, REMOVE, INDEX, MULTI_DATABASE_USE TO user;").consume()
-            session.run("GRANT MATCH, MULTI_DATABASE_USE TO readonly;").consume()
-            session.run("GRANT MATCH, CREATE, MULTI_DATABASE_USE TO limited;").consume()
+                # Grant different privilege combinations
+                session.run("GRANT ALL PRIVILEGES TO admin;").consume()
+                session.run("GRANT ALL PRIVILEGES TO architect;").consume()
+                session.run("GRANT MATCH, CREATE, DELETE, SET, REMOVE, INDEX, MULTI_DATABASE_USE TO user;").consume()
+                session.run("GRANT MATCH, MULTI_DATABASE_USE TO readonly;").consume()
+                session.run("GRANT MATCH, CREATE, MULTI_DATABASE_USE TO limited;").consume()
 
-            for role in ["admin", "architect", "user", "limited"]:
-                session.run(f"GRANT READ, SET PROPERTY {{*}} ON NODES CONTAINING LABELS * TO {role};").consume()
-                session.run(f"GRANT READ, SET PROPERTY {{*}} ON EDGES OF TYPE * TO {role};").consume()
-            session.run("GRANT READ {*} ON NODES CONTAINING LABELS * TO readonly;").consume()
-            session.run("GRANT READ {*} ON EDGES OF TYPE * TO readonly;").consume()
+                for role in ["admin", "architect", "user", "limited"]:
+                    session.run(f"GRANT READ, SET PROPERTY {{*}} ON NODES CONTAINING LABELS * TO {role};").consume()
+                    session.run(f"GRANT READ, SET PROPERTY {{*}} ON EDGES OF TYPE * TO {role};").consume()
+                session.run("GRANT READ {*} ON NODES CONTAINING LABELS * TO readonly;").consume()
+                session.run("GRANT READ {*} ON EDGES OF TYPE * TO readonly;").consume()
 
-            # Create databases
-            session.run("CREATE DATABASE admin_db;").consume()
-            session.run("CREATE DATABASE architect_db;").consume()
-            session.run("CREATE DATABASE user_db;").consume()
-            session.run("CREATE DATABASE readonly_db;").consume()
-            session.run("CREATE DATABASE limited_db;").consume()
+                # Create databases
+                session.run("CREATE DATABASE admin_db;").consume()
+                session.run("CREATE DATABASE architect_db;").consume()
+                session.run("CREATE DATABASE user_db;").consume()
+                session.run("CREATE DATABASE readonly_db;").consume()
+                session.run("CREATE DATABASE limited_db;").consume()
 
-            # Grant database access to roles
-            session.run("GRANT DATABASE * TO admin;").consume()
-            session.run("GRANT DATABASE architect_db TO architect;").consume()
-            session.run("GRANT DATABASE user_db TO user;").consume()
-            session.run("GRANT DATABASE readonly_db TO readonly;").consume()
-            session.run("GRANT DATABASE limited_db TO limited;").consume()
+                # Grant database access to roles
+                session.run("GRANT DATABASE * TO admin;").consume()
+                session.run("GRANT DATABASE architect_db TO architect;").consume()
+                session.run("GRANT DATABASE user_db TO user;").consume()
+                session.run("GRANT DATABASE readonly_db TO readonly;").consume()
+                session.run("GRANT DATABASE limited_db TO limited;").consume()
 
-            # Grant different label permissions per database
-            # Admin database - admin has full access
-            session.run("USE DATABASE admin_db;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
+                # Grant different label permissions per database
+                # Admin database - admin has full access
+                session.run("USE DATABASE admin_db;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
 
-            # Architect database - architect has full access, admin has full access
-            session.run("USE DATABASE architect_db;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO architect;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO architect;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
+                # Architect database - architect has full access, admin has full access
+                session.run("USE DATABASE architect_db;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO architect;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO architect;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
 
-            # User database - user has limited access, admin has full access
-            session.run("USE DATABASE user_db;").consume()
-            session.run("GRANT UPDATE ON NODES CONTAINING LABELS :Person, :Company, :Product TO user;").consume()
-            session.run("GRANT READ ON NODES CONTAINING LABELS :Review, :Audit TO user;").consume()
-            session.run(
-                "GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE :WORKS_FOR, CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE :OWNS, CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE :REVIEWS TO user;"
-            ).consume()
-            session.run("GRANT READ ON EDGES OF TYPE :AUDITS, READ ON EDGES OF TYPE :ADMIN_ACCESS TO user;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
+                # User database - user has limited access, admin has full access
+                session.run("USE DATABASE user_db;").consume()
+                session.run("GRANT UPDATE ON NODES CONTAINING LABELS :Person, :Company, :Product TO user;").consume()
+                session.run("GRANT READ ON NODES CONTAINING LABELS :Review, :Audit TO user;").consume()
+                session.run(
+                    "GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE :WORKS_FOR, CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE :OWNS, CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE :REVIEWS TO user;"
+                ).consume()
+                session.run("GRANT READ ON EDGES OF TYPE :AUDITS, READ ON EDGES OF TYPE :ADMIN_ACCESS TO user;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
 
-            # Readonly database - readonly has read-only access, admin has full access
-            session.run("USE DATABASE readonly_db;").consume()
-            session.run("GRANT READ ON NODES CONTAINING LABELS * TO readonly;").consume()
-            session.run("GRANT READ ON EDGES OF TYPE * TO readonly;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
+                # Readonly database - readonly has read-only access, admin has full access
+                session.run("USE DATABASE readonly_db;").consume()
+                session.run("GRANT READ ON NODES CONTAINING LABELS * TO readonly;").consume()
+                session.run("GRANT READ ON EDGES OF TYPE * TO readonly;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
 
-            # Limited database - limited has restricted access, admin has full access
-            session.run("USE DATABASE limited_db;").consume()
-            session.run("GRANT READ ON NODES CONTAINING LABELS :Person, :Company TO limited;").consume()
-            session.run("DENY * ON NODES CONTAINING LABELS :Audit, :Admin TO limited;").consume()
-            session.run("GRANT READ ON EDGES OF TYPE :WORKS_FOR, READ ON EDGES OF TYPE :OWNS TO limited;").consume()
-            session.run("DENY * ON EDGES OF TYPE :AUDITS, * ON EDGES OF TYPE :ADMIN_ACCESS TO limited;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
-            session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
+                # Limited database - limited has restricted access, admin has full access
+                session.run("USE DATABASE limited_db;").consume()
+                session.run("GRANT READ ON NODES CONTAINING LABELS :Person, :Company TO limited;").consume()
+                session.run("DENY * ON NODES CONTAINING LABELS :Audit, :Admin TO limited;").consume()
+                session.run("GRANT READ ON EDGES OF TYPE :WORKS_FOR, READ ON EDGES OF TYPE :OWNS TO limited;").consume()
+                session.run("DENY * ON EDGES OF TYPE :AUDITS, * ON EDGES OF TYPE :ADMIN_ACCESS TO limited;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON NODES CONTAINING LABELS * TO admin;").consume()
+                session.run("GRANT CREATE, READ, UPDATE, DELETE ON EDGES OF TYPE * TO admin;").consume()
 
-            # Set main databases for roles
-            session.run("SET MAIN DATABASE admin_db FOR admin;").consume()
-            session.run("SET MAIN DATABASE architect_db FOR architect;").consume()
-            session.run("SET MAIN DATABASE user_db FOR user;").consume()
-            session.run("SET MAIN DATABASE readonly_db FOR readonly;").consume()
-            session.run("SET MAIN DATABASE limited_db FOR limited;").consume()
+                # Set main databases for roles
+                session.run("SET MAIN DATABASE admin_db FOR admin;").consume()
+                session.run("SET MAIN DATABASE architect_db FOR architect;").consume()
+                session.run("SET MAIN DATABASE user_db FOR user;").consume()
+                session.run("SET MAIN DATABASE readonly_db FOR readonly;").consume()
+                session.run("SET MAIN DATABASE limited_db FOR limited;").consume()
 
-    interactive_mg_runner.stop(instances, INSTANCE_NAME)
+        interactive_mg_runner.stop(instances, INSTANCE_NAME)
 
-    # Restart with SSO enabled
-    instances[INSTANCE_NAME]["args"].append(f"--auth-module-mappings=saml-entra-id:{AUTH_MODULE_PATH}")
-    interactive_mg_runner.start_all(instances)
+        # Restart with SSO enabled
+        instances[INSTANCE_NAME]["args"].append(f"--auth-module-mappings=saml-entra-id:{AUTH_MODULE_PATH}")
+        interactive_mg_runner.start_all(instances)
 
-    yield instances
-
-    # Cleanup
-    interactive_mg_runner.stop(instances, INSTANCE_NAME, keep_directories=False)
+        yield instances
+    finally:
+        # Cleanup
+        interactive_mg_runner.stop(instances, INSTANCE_NAME, keep_directories=False)
 
 
 def test_admin_full_privileges(multi_tenant_setup):
@@ -311,12 +312,8 @@ def test_architect_privileges(multi_tenant_setup):
             ).consume()
 
             # Should NOT be able to access admin_db
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("USE DATABASE admin_db;").consume()
-                session.run("CREATE (n:TestNode {name: 'admin_test'})").consume()
-                assert False, "Architect should not have access to admin_db"
-            except Exception:
-                pass  # Expected to fail
 
             # Test label-based permissions for architect in architect_db - has full access
             session.run("USE DATABASE architect_db;").consume()
@@ -629,6 +626,28 @@ def test_readonly_privileges(multi_tenant_setup):
 def test_limited_privileges(multi_tenant_setup):
     """Test limited user with minimal privileges."""
 
+    # Seed allowed and restricted nodes and edges in limited_db as admin so read filtering is exercised.
+    admin_auth = Auth(scheme="saml-entra-id", credentials=base64.b64encode(b"admin_user").decode("utf-8"), principal="")
+    with GraphDatabase.driver(MG_URI, auth=admin_auth) as admin_client:
+        with admin_client.session() as admin_session:
+            admin_session.run("USE DATABASE limited_db;").consume()
+            admin_session.run("CREATE (p:Person {name: 'SeedPerson', age: 30})").consume()
+            admin_session.run("CREATE (c:Company {name: 'SeedCompany'})").consume()
+            admin_session.run("CREATE (a:Audit {action: 'seed_audit'})").consume()
+            admin_session.run("CREATE (admin:Admin {role: 'seed_admin'})").consume()
+            admin_session.run(
+                "CREATE (p1:Person {name: 'Emp'})-[:WORKS_FOR]->(c1:Company {name: 'Corp1'})"
+            ).consume()
+            admin_session.run(
+                "CREATE (p2:Person {name: 'Owner'})-[:OWNS]->(c2:Company {name: 'Corp2'})"
+            ).consume()
+            admin_session.run(
+                "CREATE (p3:Person {name: 'Auditor'})-[:AUDITS]->(c3:Company {name: 'Corp3'})"
+            ).consume()
+            admin_session.run(
+                "CREATE (adm:Admin {role: 'root'})-[:ADMIN_ACCESS]->(c4:Company {name: 'Corp4'})"
+            ).consume()
+
     response = base64.b64encode(b"multi_role_limited").decode("utf-8")
     MG_AUTH = Auth(scheme="saml-entra-id", credentials=response, principal="")
 
@@ -642,122 +661,85 @@ def test_limited_privileges(multi_tenant_setup):
             session.run("USE DATABASE limited_db;").consume()
 
             # Should be able to read data
-            session.run("MATCH (n) RETURN n LIMIT 1").consume()
+            assert len(list(session.run("MATCH (n) RETURN n LIMIT 1"))) == 1
 
             # Should NOT be able to create nodes
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (n:TestNode {name: 'limited_test'})").consume()
-                assert False, "Limited user should not be able to create nodes"
-            except Exception:
-                pass  # Expected to fail
 
             # Should NOT be able to create relationships
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (n1:Node1)-[:RELATES_TO]->(n2:Node2)").consume()
-                assert False, "Limited user should not be able to create relationships"
-            except Exception:
-                pass  # Expected to fail
 
             # Should NOT be able to create indexes
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE INDEX ON :TestNode(name)").consume()
-                assert False, "Limited user should not be able to create indexes"
-            except Exception:
-                pass  # Expected to fail
 
             # Test label-based permissions for limited user in limited_db - has READ-only access
             session.run("USE DATABASE limited_db;").consume()
 
             # Should NOT be able to CREATE Person and Company (has READ permission only)
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (p:Person {name: 'David', age: 45})").consume()
-                assert False, "Limited user should not be able to create Person with READ permission"
-            except Exception:
-                pass  # Expected to fail
 
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (c:Company {name: 'LimitedCorp'})").consume()
-                assert False, "Limited user should not be able to create Company with READ permission"
-            except Exception:
-                pass  # Expected to fail
 
-            # Should be able to READ Person and Company (if they exist)
-            session.run("MATCH (p:Person) RETURN p.name").consume()
-            session.run("MATCH (c:Company) RETURN c.name").consume()
+            # Should be able to READ Person and Company
+            person_rows = list(session.run("MATCH (p:Person) RETURN p.name"))
+            company_rows = list(session.run("MATCH (c:Company) RETURN c.name"))
+            assert len(person_rows) >= 1
+            assert len(company_rows) >= 1
 
-            # Should NOT be able to see Audit and Admin labels (NOTHING permission in limited_db)
-            try:
+            # Should NOT be able to see or create Audit and Admin labels (NOTHING permission in limited_db)
+            assert list(session.run("MATCH (a:Audit) RETURN a")) == []
+            assert list(session.run("MATCH (admin:Admin) RETURN admin")) == []
+
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (a:Audit {action: 'test'})").consume()
-                assert False, "Limited user should not be able to create Audit labels with NOTHING permission"
-            except Exception:
-                pass  # Expected to fail
 
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (admin:Admin {role: 'admin'})").consume()
-                assert False, "Limited user should not be able to create Admin labels with NOTHING permission"
-            except Exception:
-                pass  # Expected to fail
 
             # Should NOT be able to UPDATE any labels (only READ permission)
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("MATCH (p:Person) SET p.age = 46").consume()
-                assert False, "Limited user should not be able to update Person with READ permission"
-            except Exception:
-                pass  # Expected to fail
 
             # Should NOT be able to DELETE any labels (only READ permission)
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("MATCH (p:Person) DELETE p").consume()
-                assert False, "Limited user should not be able to delete Person with READ permission"
-            except Exception:
-                pass  # Expected to fail
 
             # Test edge type permissions for limited user in limited_db - has READ-only access
             # Should NOT be able to CREATE WORKS_FOR and OWNS (has READ permission only)
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE ()-[:WORKS_FOR]->()").consume()
-                assert False, "Limited user should not be able to create WORKS_FOR with READ permission"
-            except Exception:
-                pass  # Expected to fail
 
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE ()-[:OWNS]->()").consume()
-                assert False, "Limited user should not be able to create OWNS with READ permission"
-            except Exception:
-                pass  # Expected to fail
 
-            # Should be able to READ WORKS_FOR and OWNS (if they exist)
-            session.run("MATCH (p:Person)-[:WORKS_FOR]->(c:Company) RETURN p.name, c.name").consume()
-            session.run("MATCH (p:Person)-[:OWNS]->(c:Company) RETURN p.name, c.name").consume()
+            # Should be able to READ WORKS_FOR and OWNS
+            works_for_rows = list(session.run("MATCH (p:Person)-[:WORKS_FOR]->(c:Company) RETURN p.name, c.name"))
+            owns_rows = list(session.run("MATCH (p:Person)-[:OWNS]->(c:Company) RETURN p.name, c.name"))
+            assert len(works_for_rows) == 1
+            assert len(owns_rows) == 1
 
-            # Should NOT be able to see AUDITS and ADMIN_ACCESS edge types (NOTHING permission)
-            try:
+            # Should NOT be able to see or create AUDITS and ADMIN_ACCESS edge types (NOTHING permission)
+            assert list(session.run("MATCH ()-[r:AUDITS]->() RETURN r")) == []
+            assert list(session.run("MATCH ()-[r:ADMIN_ACCESS]->() RETURN r")) == []
+
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE ()-[:AUDITS]->()").consume()
-                assert False, "Limited user should not be able to create AUDITS edge types with NOTHING permission"
-            except Exception:
-                pass  # Expected to fail
 
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE ()-[:ADMIN_ACCESS]->()").consume()
-                assert (
-                    False
-                ), "Limited user should not be able to create ADMIN_ACCESS edge types with NOTHING permission"
-            except Exception:
-                pass  # Expected to fail
 
             # Should NOT be able to UPDATE any edge types (only READ permission)
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("MATCH (p:Person)-[r:WORKS_FOR]->(c:Company) SET r.since = '2024'").consume()
-                assert False, "Limited user should not be able to update WORKS_FOR with READ permission"
-            except Exception:
-                pass  # Expected to fail
 
             # Should NOT be able to DELETE any edge types (only READ permission)
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("MATCH (p:Person)-[r:WORKS_FOR]->(c:Company) DELETE r").consume()
-                assert False, "Limited user should not be able to delete WORKS_FOR with READ permission"
-            except Exception:
-                pass  # Expected to fail
 
 
 def test_multi_role_database_switching(multi_tenant_setup):
@@ -776,13 +758,10 @@ def test_multi_role_database_switching(multi_tenant_setup):
             session.run("USE DATABASE architect_db;").consume()
             session.run("CREATE (n:ArchitectNode {name: 'architect_switch'})").consume()
 
-            # Should NOT be able to access user_db (architect only has access to architect_db)
-            try:
+            # Should NOT be able to create UserNode in user_db (user role lacks CREATE on :UserNode)
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("USE DATABASE user_db;").consume()
                 session.run("CREATE (n:UserNode {name: 'user_switch'})").consume()
-                assert False, "Architect should not be able to access user_db"
-            except Exception:
-                pass  # Expected to fail
 
             # Switch back to architect_db
             session.run("USE DATABASE architect_db;").consume()
@@ -803,25 +782,16 @@ def test_privilege_escalation_prevention(multi_tenant_setup):
             assert len(current_user_result) == 1 and current_user_result[0]["user"] == "regular_user"
 
             # Should NOT be able to create roles
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE ROLE new_role;").consume()
-                assert False, "Regular user should not be able to create roles"
-            except Exception:
-                pass  # Expected to fail
 
             # Should NOT be able to grant privileges
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("GRANT ALL PRIVILEGES TO new_role;").consume()
-                assert False, "Regular user should not be able to grant privileges"
-            except Exception:
-                pass  # Expected to fail
 
             # Should NOT be able to create databases
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE DATABASE new_db;").consume()
-                assert False, "Regular user should not be able to create databases"
-            except Exception:
-                pass  # Expected to fail
 
 
 def test_wrong_data_types_handling(multi_tenant_setup):
@@ -832,12 +802,9 @@ def test_wrong_data_types_handling(multi_tenant_setup):
 
     with GraphDatabase.driver(MG_URI, auth=MG_AUTH) as client:
         # Should fail due to wrong data types
-        try:
+        with pytest.raises((neo4j.exceptions.ServiceUnavailable, neo4j.exceptions.ClientError)):
             with client.session() as session:
                 list(session.run("SHOW CURRENT USER;"))
-            assert False, "Should fail due to wrong data types in role mapping"
-        except Exception:
-            pass  # Expected to fail
 
 
 def test_no_main_database_user(multi_tenant_setup):
@@ -912,6 +879,13 @@ def test_label_based_authorization_hierarchy(multi_tenant_setup):
                 session.run("MATCH (a:Audit) SET a.action = 'updated'").consume()
                 session.run("MATCH (admin:Admin) SET admin.role = 'updated'").consume()
 
+                assert [r["v"] for r in session.run("MATCH (p:Person) RETURN p.name AS v")] == ["UpdatedPerson"]
+                assert [r["v"] for r in session.run("MATCH (c:Company) RETURN c.name AS v")] == ["UpdatedCompany"]
+                assert [r["v"] for r in session.run("MATCH (prod:Product) RETURN prod.name AS v")] == ["UpdatedProduct"]
+                assert [r["v"] for r in session.run("MATCH (r:Review) RETURN r.rating AS v")] == [5]
+                assert [r["v"] for r in session.run("MATCH (a:Audit) RETURN a.action AS v")] == ["updated"]
+                assert [r["v"] for r in session.run("MATCH (admin:Admin) RETURN admin.role AS v")] == ["updated"]
+
                 # Test DELETE operations
                 session.run("MATCH (p:Person) DELETE p").consume()
                 session.run("MATCH (c:Company) DELETE c").consume()
@@ -920,9 +894,24 @@ def test_label_based_authorization_hierarchy(multi_tenant_setup):
                 session.run("MATCH (a:Audit) DELETE a").consume()
                 session.run("MATCH (admin:Admin) DELETE admin").consume()
 
+                assert list(session.run("MATCH (p:Person) RETURN p")) == []
+                assert list(session.run("MATCH (c:Company) RETURN c")) == []
+                assert list(session.run("MATCH (prod:Product) RETURN prod")) == []
+                assert list(session.run("MATCH (r:Review) RETURN r")) == []
+                assert list(session.run("MATCH (a:Audit) RETURN a")) == []
+                assert list(session.run("MATCH (admin:Admin) RETURN admin")) == []
+
 
 def test_label_permission_denial(multi_tenant_setup):
     """Test that users cannot access labels they don't have permission for."""
+
+    # Seed restricted nodes as admin so read filtering is exercised against real data.
+    admin_auth = Auth(scheme="saml-entra-id", credentials=base64.b64encode(b"admin_user").decode("utf-8"), principal="")
+    with GraphDatabase.driver(MG_URI, auth=admin_auth) as admin_client:
+        with admin_client.session() as admin_session:
+            admin_session.run("USE DATABASE limited_db;").consume()
+            admin_session.run("CREATE (a:Audit {action: 'seed_denied'})").consume()
+            admin_session.run("CREATE (admin:Admin {role: 'seed_denied'})").consume()
 
     # Test limited user with NOTHING permission on Audit and Admin
     response = base64.b64encode(b"multi_role_limited").decode("utf-8")
@@ -935,29 +924,23 @@ def test_label_permission_denial(multi_tenant_setup):
             # Should NOT be able to see Audit nodes (NOTHING permission)
             try:
                 audit_nodes = list(session.run("MATCH (a:Audit) RETURN a"))
-                assert len(audit_nodes) == 0, "Limited user should not see Audit nodes with NOTHING permission"
-            except Exception:
-                pass  # Expected to fail
+            except neo4j.exceptions.ClientError:
+                audit_nodes = []
+            assert len(audit_nodes) == 0, "Limited user should not see Audit nodes with NOTHING permission"
 
             # Should NOT be able to see Admin nodes (NOTHING permission)
             try:
                 admin_nodes = list(session.run("MATCH (admin:Admin) RETURN admin"))
-                assert len(admin_nodes) == 0, "Limited user should not see Admin nodes with NOTHING permission"
-            except Exception:
-                pass  # Expected to fail
+            except neo4j.exceptions.ClientError:
+                admin_nodes = []
+            assert len(admin_nodes) == 0, "Limited user should not see Admin nodes with NOTHING permission"
 
             # Should NOT be able to create Audit or Admin nodes
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (a:Audit {action: 'denied'})").consume()
-                assert False, "Limited user should not be able to create Audit nodes"
-            except Exception:
-                pass  # Expected to fail
 
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (admin:Admin {role: 'denied'})").consume()
-                assert False, "Limited user should not be able to create Admin nodes"
-            except Exception:
-                pass  # Expected to fail
 
 
 def test_edge_type_authorization_hierarchy(multi_tenant_setup):
@@ -1020,6 +1003,22 @@ def test_edge_type_authorization_hierarchy(multi_tenant_setup):
                 session.run("MATCH (p:Person)-[r:AUDITS]->(c:Company) SET r.action = 'updated'").consume()
                 session.run("MATCH (admin:Admin)-[r:ADMIN_ACCESS]->(c:Company) SET r.level = 'high'").consume()
 
+                assert [
+                    r["v"] for r in session.run("MATCH (p:Person)-[r:WORKS_FOR]->(c:Company) RETURN r.since AS v")
+                ] == ["2023"]
+                assert [
+                    r["v"] for r in session.run("MATCH (p:Person)-[r:OWNS]->(c:Company) RETURN r.percentage AS v")
+                ] == [100]
+                assert [
+                    r["v"] for r in session.run("MATCH (p:Person)-[r:REVIEWS]->(prod:Product) RETURN r.rating AS v")
+                ] == [5]
+                assert [
+                    r["v"] for r in session.run("MATCH (p:Person)-[r:AUDITS]->(c:Company) RETURN r.action AS v")
+                ] == ["updated"]
+                assert [
+                    r["v"] for r in session.run("MATCH (admin:Admin)-[r:ADMIN_ACCESS]->(c:Company) RETURN r.level AS v")
+                ] == ["high"]
+
                 # Test DELETE operations
                 session.run("MATCH (p:Person)-[r:WORKS_FOR]->(c:Company) DELETE r").consume()
                 session.run("MATCH (p:Person)-[r:OWNS]->(c:Company) DELETE r").consume()
@@ -1027,9 +1026,27 @@ def test_edge_type_authorization_hierarchy(multi_tenant_setup):
                 session.run("MATCH (p:Person)-[r:AUDITS]->(c:Company) DELETE r").consume()
                 session.run("MATCH (admin:Admin)-[r:ADMIN_ACCESS]->(c:Company) DELETE r").consume()
 
+                assert list(session.run("MATCH ()-[r:WORKS_FOR]->() RETURN r")) == []
+                assert list(session.run("MATCH ()-[r:OWNS]->() RETURN r")) == []
+                assert list(session.run("MATCH ()-[r:REVIEWS]->() RETURN r")) == []
+                assert list(session.run("MATCH ()-[r:AUDITS]->() RETURN r")) == []
+                assert list(session.run("MATCH ()-[r:ADMIN_ACCESS]->() RETURN r")) == []
+
 
 def test_edge_type_permission_denial(multi_tenant_setup):
     """Test that users cannot access edge types they don't have permission for."""
+
+    # Seed restricted edges as admin so read filtering is exercised against real data.
+    admin_auth = Auth(scheme="saml-entra-id", credentials=base64.b64encode(b"admin_user").decode("utf-8"), principal="")
+    with GraphDatabase.driver(MG_URI, auth=admin_auth) as admin_client:
+        with admin_client.session() as admin_session:
+            admin_session.run("USE DATABASE limited_db;").consume()
+            admin_session.run(
+                "CREATE (p:Person {name: 'Auditor'})-[:AUDITS]->(c:Company {name: 'AuditCorp'})"
+            ).consume()
+            admin_session.run(
+                "CREATE (admin:Admin {role: 'root'})-[:ADMIN_ACCESS]->(c:Company {name: 'AdminCorp'})"
+            ).consume()
 
     # Test limited user with NOTHING permission on AUDITS and ADMIN_ACCESS
     response = base64.b64encode(b"multi_role_limited").decode("utf-8")
@@ -1042,35 +1059,29 @@ def test_edge_type_permission_denial(multi_tenant_setup):
             # Should NOT be able to see AUDITS edge types (NOTHING permission)
             try:
                 audits_result = list(session.run("MATCH (p:Person)-[:AUDITS]->(c:Company) RETURN p.name, c.name"))
-                assert len(audits_result) == 0, "Limited user should not see AUDITS edge types with NOTHING permission"
-            except Exception:
-                pass  # Expected to fail
+            except neo4j.exceptions.ClientError:
+                audits_result = []
+            assert len(audits_result) == 0, "Limited user should not see AUDITS edge types with NOTHING permission"
 
             # Should NOT be able to see ADMIN_ACCESS edge types (NOTHING permission)
             try:
                 admin_access_result = list(
                     session.run("MATCH (admin:Admin)-[:ADMIN_ACCESS]->(c:Company) RETURN admin.role, c.name")
                 )
-                assert (
-                    len(admin_access_result) == 0
-                ), "Limited user should not see ADMIN_ACCESS edge types with NOTHING permission"
-            except Exception:
-                pass  # Expected to fail
+            except neo4j.exceptions.ClientError:
+                admin_access_result = []
+            assert (
+                len(admin_access_result) == 0
+            ), "Limited user should not see ADMIN_ACCESS edge types with NOTHING permission"
 
             # Should NOT be able to create AUDITS or ADMIN_ACCESS edge types
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run("CREATE (p:Person {name: 'denied'})-[:AUDITS]->(c:Company {name: 'denied'})").consume()
-                assert False, "Limited user should not be able to create AUDITS edge types"
-            except Exception:
-                pass  # Expected to fail
 
-            try:
+            with pytest.raises(neo4j.exceptions.ClientError):
                 session.run(
                     "CREATE (admin:Admin {role: 'denied'})-[:ADMIN_ACCESS]->(c:Company {name: 'denied'})"
                 ).consume()
-                assert False, "Limited user should not be able to create ADMIN_ACCESS edge types"
-            except Exception:
-                pass  # Expected to fail
 
 
 def test_privileges_per_role_and_database(multi_tenant_setup):
@@ -1079,27 +1090,77 @@ def test_privileges_per_role_and_database(multi_tenant_setup):
     response = base64.b64encode(b"multi_role_admin").decode("utf-8")
     MG_AUTH = Auth(scheme="saml-entra-id", credentials=response, principal="")
 
+    def _priv_pairs(rows):
+        return {(row["privilege"], row["effective"]) for row in rows}
+
+    all_labels_crud = (
+        "CREATE, READ, UPDATE(SET LABEL, REMOVE LABEL, SET PROPERTY, CREATE EDGE, DELETE EDGE), DELETE ON ALL LABELS"
+    )
+    all_edges_crud = "CREATE, READ, UPDATE(SET PROPERTY), DELETE ON ALL EDGE_TYPES"
+
     with GraphDatabase.driver(MG_URI, auth=MG_AUTH) as client:
         with client.session() as session:
-            # Check admin privileges - should have full access to all databases
-            admin_privileges = list(session.run("SHOW PRIVILEGES FOR admin ON MAIN;"))
-            assert len(admin_privileges) > 0, "Admin should have privileges"
+            # Check admin privileges - should have full access on admin_db
+            admin_privs = _priv_pairs(list(session.run("SHOW PRIVILEGES FOR admin ON MAIN;")))
+            for priv in ("MATCH", "CREATE", "DELETE", "SET", "AUTH", "MULTI_DATABASE_EDIT", "MULTI_DATABASE_USE"):
+                assert (priv, "GRANT") in admin_privs, f"Admin missing {priv} grant"
+            assert (all_labels_crud, "GRANT") in admin_privs
+            assert (all_edges_crud, "GRANT") in admin_privs
+            assert not any(eff == "DENY" for _, eff in admin_privs)
 
-            # Check architect privileges - should have access to architect_db only
-            architect_privileges = list(session.run("SHOW PRIVILEGES FOR architect ON MAIN;"))
-            assert len(architect_privileges) > 0, "Architect should have privileges"
+            # Check architect privileges - should have full access on architect_db
+            architect_privs = _priv_pairs(list(session.run("SHOW PRIVILEGES FOR architect ON MAIN;")))
+            for priv in ("MATCH", "CREATE", "DELETE", "SET", "AUTH", "MULTI_DATABASE_EDIT", "MULTI_DATABASE_USE"):
+                assert (priv, "GRANT") in architect_privs, f"Architect missing {priv} grant"
+            assert (all_labels_crud, "GRANT") in architect_privs
+            assert (all_edges_crud, "GRANT") in architect_privs
+            assert not any(eff == "DENY" for _, eff in architect_privs)
 
-            # Check user privileges - should have access to user_db only
-            user_privileges = list(session.run("SHOW PRIVILEGES FOR user ON MAIN;"))
-            assert len(user_privileges) > 0, "User should have privileges"
+            # Check user privileges - should have scoped grants on user_db
+            user_privs = _priv_pairs(list(session.run("SHOW PRIVILEGES FOR user ON MAIN;")))
+            for priv in ("MATCH", "CREATE", "DELETE", "SET", "REMOVE", "INDEX", "MULTI_DATABASE_USE"):
+                assert (priv, "GRANT") in user_privs, f"User missing {priv} grant"
+            for priv in ("AUTH", "MULTI_DATABASE_EDIT"):
+                assert (priv, "GRANT") not in user_privs, f"User should not have {priv} grant"
+            assert (
+                "UPDATE(SET LABEL, REMOVE LABEL, SET PROPERTY, CREATE EDGE, DELETE EDGE) ON NODES CONTAINING LABELS :Company, :Person, :Product MATCHING ANY",
+                "GRANT",
+            ) in user_privs
+            assert ("READ ON NODES CONTAINING LABELS :Audit, :Review MATCHING ANY", "GRANT") in user_privs
+            for edge_type in ("WORKS_FOR", "OWNS", "REVIEWS"):
+                assert (f"CREATE, READ, UPDATE(SET PROPERTY), DELETE ON EDGES OF TYPE :{edge_type}", "GRANT") in user_privs
+            for edge_type in ("AUDITS", "ADMIN_ACCESS"):
+                assert (f"READ ON EDGES OF TYPE :{edge_type}", "GRANT") in user_privs
+            assert not any(eff == "DENY" for _, eff in user_privs)
 
-            # Check readonly privileges - should have access to readonly_db only
-            readonly_privileges = list(session.run("SHOW PRIVILEGES FOR readonly ON MAIN;"))
-            assert len(readonly_privileges) > 0, "Readonly should have privileges"
+            # Check readonly privileges - should have READ-only grants on readonly_db
+            readonly_privs = _priv_pairs(list(session.run("SHOW PRIVILEGES FOR readonly ON MAIN;")))
+            for priv in ("MATCH", "MULTI_DATABASE_USE"):
+                assert (priv, "GRANT") in readonly_privs, f"Readonly missing {priv} grant"
+            for priv in ("CREATE", "SET", "DELETE", "AUTH", "MULTI_DATABASE_EDIT"):
+                assert (priv, "GRANT") not in readonly_privs, f"Readonly should not have {priv} grant"
+            assert ("READ ON ALL LABELS", "GRANT") in readonly_privs
+            assert ("READ ON ALL EDGE_TYPES", "GRANT") in readonly_privs
+            assert not any(eff == "DENY" for _, eff in readonly_privs)
 
-            # Check limited privileges - should have access to limited_db only
-            limited_privileges = list(session.run("SHOW PRIVILEGES FOR limited ON MAIN;"))
-            assert len(limited_privileges) > 0, "Limited should have privileges"
+            # Check limited privileges - should have READ grants and explicit DENY rules on limited_db
+            limited_privs = _priv_pairs(list(session.run("SHOW PRIVILEGES FOR limited ON MAIN;")))
+            for priv in ("MATCH", "CREATE", "MULTI_DATABASE_USE"):
+                assert (priv, "GRANT") in limited_privs, f"Limited missing {priv} grant"
+            for priv in ("SET", "DELETE", "AUTH", "MULTI_DATABASE_EDIT"):
+                assert (priv, "GRANT") not in limited_privs, f"Limited should not have {priv} grant"
+            assert ("READ ON NODES CONTAINING LABELS :Company, :Person MATCHING ANY", "GRANT") in limited_privs
+            assert (
+                "CREATE, READ, UPDATE(SET LABEL, REMOVE LABEL, SET PROPERTY, CREATE EDGE, DELETE EDGE), DELETE ON NODES CONTAINING LABELS :Admin, :Audit MATCHING ANY",
+                "DENY",
+            ) in limited_privs
+            assert ("READ ON EDGES OF TYPE :WORKS_FOR", "GRANT") in limited_privs
+            assert ("READ ON EDGES OF TYPE :OWNS", "GRANT") in limited_privs
+            assert ("CREATE, READ, UPDATE(SET PROPERTY), DELETE ON EDGES OF TYPE :AUDITS", "DENY") in limited_privs
+            assert (
+                "CREATE, READ, UPDATE(SET PROPERTY), DELETE ON EDGES OF TYPE :ADMIN_ACCESS",
+                "DENY",
+            ) in limited_privs
 
 
 def test_database_access_per_role(multi_tenant_setup):
@@ -1118,7 +1179,7 @@ def test_database_access_per_role(multi_tenant_setup):
             session.run("USE DATABASE limited_db;").consume()
 
             # Test architect access - should only have access to architect_db
-            response = base64.b64encode(b"multi_role_architect").decode("utf-8")
+            response = base64.b64encode(b"architect_user").decode("utf-8")
             MG_AUTH = Auth(scheme="saml-entra-id", credentials=response, principal="")
 
         with GraphDatabase.driver(MG_URI, auth=MG_AUTH) as client:
@@ -1127,29 +1188,9 @@ def test_database_access_per_role(multi_tenant_setup):
                 session.run("USE DATABASE architect_db;").consume()
 
                 # Should NOT be able to access other databases
-                try:
-                    session.run("USE DATABASE admin_db;").consume()
-                    assert False, "Architect should not have access to admin_db"
-                except Exception:
-                    pass  # Expected to fail
-
-                try:
-                    session.run("USE DATABASE user_db;").consume()
-                    assert False, "Architect should not have access to user_db"
-                except Exception:
-                    pass  # Expected to fail
-
-                try:
-                    session.run("USE DATABASE readonly_db;").consume()
-                    assert False, "Architect should not have access to readonly_db"
-                except Exception:
-                    pass  # Expected to fail
-
-                try:
-                    session.run("USE DATABASE limited_db;").consume()
-                    assert False, "Architect should not have access to limited_db"
-                except Exception:
-                    pass  # Expected to fail
+                for db_name in ["admin_db", "user_db", "readonly_db", "limited_db"]:
+                    with pytest.raises(neo4j.exceptions.ClientError):
+                        session.run(f"USE DATABASE {db_name};").consume()
 
 
 def test_show_databases_for_role_sso(multi_tenant_setup):
@@ -1164,6 +1205,7 @@ def test_show_databases_for_role_sso(multi_tenant_setup):
             # Test SHOW DATABASE PRIVILEGES FOR <role> for each role
             # Admin role: should have access to all databases (*)
             result = list(session.run("SHOW DATABASE PRIVILEGES FOR admin;"))
+            assert len(result) == 1, f"admin database privileges should return 1 row, got {result}"
             for row in result:
                 grants = row.get("grants", [])
                 denies = row.get("denies", [])
@@ -1173,6 +1215,7 @@ def test_show_databases_for_role_sso(multi_tenant_setup):
 
             # Architect role: should have access to architect_db only
             result = list(session.run("SHOW DATABASE PRIVILEGES FOR architect;"))
+            assert len(result) == 1, f"architect database privileges should return 1 row, got {result}"
             for row in result:
                 grants = row.get("grants", [])
                 denies = row.get("denies", [])
@@ -1184,6 +1227,7 @@ def test_show_databases_for_role_sso(multi_tenant_setup):
 
             # User role: should have access to user_db only
             result = list(session.run("SHOW DATABASE PRIVILEGES FOR user;"))
+            assert len(result) == 1, f"user database privileges should return 1 row, got {result}"
             for row in result:
                 grants = row.get("grants", [])
                 denies = row.get("denies", [])
@@ -1192,6 +1236,7 @@ def test_show_databases_for_role_sso(multi_tenant_setup):
 
             # Readonly role: should have access to readonly_db only
             result = list(session.run("SHOW DATABASE PRIVILEGES FOR readonly;"))
+            assert len(result) == 1, f"readonly database privileges should return 1 row, got {result}"
             for row in result:
                 grants = row.get("grants", [])
                 denies = row.get("denies", [])
@@ -1203,6 +1248,7 @@ def test_show_databases_for_role_sso(multi_tenant_setup):
 
             # Limited role: should have access to limited_db only
             result = list(session.run("SHOW DATABASE PRIVILEGES FOR limited;"))
+            assert len(result) == 1, f"limited database privileges should return 1 row, got {result}"
             for row in result:
                 grants = row.get("grants", [])
                 denies = row.get("denies", [])
@@ -1215,14 +1261,13 @@ def test_show_databases_for_role_sso(multi_tenant_setup):
             # Test with non-existent role - should return empty or throw error
             try:
                 result = list(session.run("SHOW DATABASE PRIVILEGES FOR nonexistent_role;"))
-                # If it doesn't throw, it should return empty
-                assert len(result) == 0, f"non-existent role should return empty, got {result}"
-            except Exception:
-                pass  # Expected to fail for non-existent role
+            except neo4j.exceptions.ClientError:
+                result = []
+            assert len(result) == 0, f"non-existent role should return empty, got {result}"
 
             # Test that the results match what each role can actually access
             # Verify architect can only access architect_db
-            response = base64.b64encode(b"multi_role_architect").decode("utf-8")
+            response = base64.b64encode(b"architect_user").decode("utf-8")
             MG_AUTH = Auth(scheme="saml-entra-id", credentials=response, principal="")
 
         with GraphDatabase.driver(MG_URI, auth=MG_AUTH) as client:
@@ -1233,12 +1278,8 @@ def test_show_databases_for_role_sso(multi_tenant_setup):
 
                 # Should NOT be able to access other databases
                 for db_name in ["admin_db", "user_db", "readonly_db", "limited_db"]:
-                    try:
+                    with pytest.raises(neo4j.exceptions.ClientError):
                         session.run(f"USE DATABASE {db_name};").consume()
-                        session.run("CREATE ({name: 'test'})").consume()
-                        assert False, f"architect should not have access to {db_name}"
-                    except Exception:
-                        pass  # Expected to fail
 
             # Verify user can only access user_db
             response = base64.b64encode(b"multi_role_user").decode("utf-8")
@@ -1252,12 +1293,8 @@ def test_show_databases_for_role_sso(multi_tenant_setup):
 
                 # Should NOT be able to access other databases
                 for db_name in ["admin_db", "architect_db", "readonly_db", "limited_db"]:
-                    try:
+                    with pytest.raises(neo4j.exceptions.ClientError):
                         session.run(f"USE DATABASE {db_name};").consume()
-                        session.run("CREATE ({name: 'test'})").consume()
-                        assert False, f"user should not have access to {db_name}"
-                    except Exception:
-                        pass  # Expected to fail
 
 
 if __name__ == "__main__":

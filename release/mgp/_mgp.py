@@ -118,7 +118,7 @@ class Graph:
     def is_mutable(self) -> bool:  # type: ignore
         pass
 
-    def start_timestamp(self) -> int:  # type: ignore
+    def get_start_timestamp(self) -> int:  # type: ignore
         pass
 
     def get_vertex_by_id(self, vertex_id: int) -> Vertex:  # type: ignore
@@ -140,6 +140,9 @@ class Graph:
         pass
 
     def delete_edge(self, edge: Edge) -> None:
+        pass
+
+    def must_abort(self) -> bool:  # type: ignore
         pass
 
 

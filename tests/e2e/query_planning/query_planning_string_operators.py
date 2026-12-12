@@ -12,6 +12,8 @@
 import sys
 
 from common import memgraph
+from gqlalchemy.exceptions import GQLAlchemyDatabaseError
+import mgclient
 import pytest
 
 QUERY_PLAN = "QUERY PLAN"
@@ -493,9 +495,18 @@ def test_unicode_prefix_bounds_match_an_unindexed_scan(memgraph, prefix):
 
 @pytest.mark.parametrize("op", ["STARTS WITH", "CONTAINS", "ENDS WITH"])
 def test_non_string_subject_compares_to_null(memgraph, op):
-    memgraph.execute("CREATE (:SUBJ {v: 1}), (:SUBJ {v: true}), (:SUBJ {v: [1, 2]}), (:SUBJ {v: 'abc'});")
+    memgraph.execute(
+        "CREATE (:SUBJ {id: 1, v: 1}), (:SUBJ {id: 2, v: true}), (:SUBJ {id: 3, v: [1, 2]}), (:SUBJ {id: 4, v: 'abc'});"
+    )
     q = f"MATCH (n:SUBJ) WHERE n.v {op} 'zzz' RETURN count(n) AS c"
     assert list(memgraph.execute_and_fetch(q))[0]["c"] == 0
+    q_val = f"MATCH (n:SUBJ) RETURN n.id AS id, (n.v {op} 'zzz') AS res ORDER BY id"
+    assert [(r["id"], r["res"]) for r in memgraph.execute_and_fetch(q_val)] == [
+        (1, None),
+        (2, None),
+        (3, None),
+        (4, False),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -622,9 +633,11 @@ def test_invalid_regex_does_not_raise_before_a_row_is_read(memgraph):
 def test_invalid_regex_still_raises_when_a_row_reaches_the_filter(memgraph):
     memgraph.execute("CREATE INDEX ON :RXROW(p);")
     memgraph.execute("CREATE (:RXROW {p: 'aa'});")
-    with pytest.raises(Exception):
-        list(memgraph.execute_and_fetch("MATCH (n:RXROW) WHERE n.p =~ '[' RETURN n.p AS v"))
-    memgraph.execute("DROP INDEX ON :RXROW(p);")
+    try:
+        with pytest.raises((mgclient.DatabaseError, GQLAlchemyDatabaseError), match="Regex error in"):
+            list(memgraph.execute_and_fetch("MATCH (n:RXROW) WHERE n.p =~ '[' RETURN n.p AS v"))
+    finally:
+        memgraph.execute("DROP INDEX ON :RXROW(p);")
 
 
 def test_non_string_regex_pattern_raises_with_and_without_an_index(memgraph):
@@ -632,10 +645,15 @@ def test_non_string_regex_pattern_raises_with_and_without_an_index(memgraph):
     # Null, so narrowing the range must not quietly swallow it.
     memgraph.execute("CREATE (:RXNOIDX {p: 'aa'}), (:RXIDX {p: 'aa'});")
     memgraph.execute("CREATE INDEX ON :RXIDX(p);")
-    for label in ("RXNOIDX", "RXIDX"):
-        with pytest.raises(Exception):
-            list(memgraph.execute_and_fetch(f"MATCH (n:{label}) WHERE n.p =~ 5 RETURN n.p AS v"))
-    memgraph.execute("DROP INDEX ON :RXIDX(p);")
+    try:
+        for label in ("RXNOIDX", "RXIDX"):
+            with pytest.raises(
+                (mgclient.DatabaseError, GQLAlchemyDatabaseError),
+                match="Regular expression must evaluate to a string",
+            ):
+                list(memgraph.execute_and_fetch(f"MATCH (n:{label}) WHERE n.p =~ 5 RETURN n.p AS v"))
+    finally:
+        memgraph.execute("DROP INDEX ON :RXIDX(p);")
 
 
 def test_null_regex_pattern_matches_nothing(memgraph):
@@ -699,13 +717,19 @@ def test_row_varying_search_term_is_answered_the_same_on_a_global_edge_index(mem
 
 
 @pytest.mark.parametrize(
-    "scan,create,drop,pattern",
+    "scan,create,drop,pattern,expected_scan",
     [
-        ("node", "CREATE INDEX ON :RD(p);", "DROP INDEX ON :RD(p);", "MATCH (n:RD)"),
-        ("edge", "CREATE EDGE INDEX ON :RD(p);", "DROP EDGE INDEX ON :RD(p);", "MATCH ()-[n:RD]->()"),
+        ("node", "CREATE INDEX ON :RD(p);", "DROP INDEX ON :RD(p);", "MATCH (n:RD)", "ScanAllByLabelProperties"),
+        (
+            "edge",
+            "CREATE EDGE INDEX ON :RD(p);",
+            "DROP EDGE INDEX ON :RD(p);",
+            "MATCH ()-[n:RD]->()",
+            "ScanAllByEdgeTypeProperty",
+        ),
     ],
 )
-def test_a_search_term_is_read_again_for_each_input_row(memgraph, scan, create, drop, pattern):
+def test_a_search_term_is_read_again_for_each_input_row(memgraph, scan, create, drop, pattern, expected_scan):
     # A scan narrows by one search term for the whole pass it makes, so the term belongs to the input
     # row that drove the pass. Read once for the cursor instead, it would answer every later input row
     # with the first one's term, and a term that differs between rows would be lost.
@@ -716,8 +740,12 @@ def test_a_search_term_is_read_again_for_each_input_row(memgraph, scan, create, 
     term = "CASE WHEN toInteger(rand() * 2) = 0 THEN 'aa' ELSE 'bb' END"
     query = f"UNWIND range(1, 100) AS i {pattern} WHERE n.p CONTAINS {term} RETURN DISTINCT n.p AS p ORDER BY p"
     memgraph.execute(create)
-    found = [r["p"] for r in memgraph.execute_and_fetch(query)]
-    memgraph.execute(drop)
+    try:
+        plan = get_plan(memgraph, query)
+        assert any(expected_scan in line for line in plan), f"Expected {expected_scan} in plan, got: {plan}"
+        found = [r["p"] for r in memgraph.execute_and_fetch(query)]
+    finally:
+        memgraph.execute(drop)
     # Each input row rolls its own term, so over this many rows both values turn up unless the term
     # was read once for the whole cursor, in which case only one of them ever can.
     assert found == ["aa", "bb"], f"a term read once per cursor cannot return both values: {found}"

@@ -82,11 +82,11 @@ def get_global_storage_info(cursor):
 
 
 def parse_size_bytes(size_str):
-    if not size_str:
-        return 0
+    if not isinstance(size_str, str) or not size_str.strip():
+        raise ValueError(f"Unrecognized size reading: {size_str!r}")
     match = re.match(r"^(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)$", size_str.strip())
     if not match:
-        return 0
+        raise ValueError(f"Unrecognized size reading: {size_str!r}")
     units = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
     return int(float(match.group(1)) * units[match.group(2)])
 
@@ -275,6 +275,8 @@ def release_query_memory_hold(cursor, signal_id):
 def run_sleeping_query_memory_proc(database, signal_id, mebibytes=32, max_wait_ms=15000, autocommit=True):
     state = {
         "started": threading.Event(),
+        "query_finished": threading.Event(),
+        "allow_commit": threading.Event(),
         "finished": threading.Event(),
         "result": None,
         "error": None,
@@ -288,25 +290,62 @@ def run_sleeping_query_memory_proc(database, signal_id, mebibytes=32, max_wait_m
             driver = GraphDatabase.driver(f"bolt://localhost:{BOLT_PORT}", auth=("", ""))
             with driver.session(database=database) as session:
                 session.run("SET SESSION TRANSACTION ISOLATION LEVEL READ UNCOMMITTED").consume()
-                state["timeline"].append(("worker_ready", time.monotonic()))
-                debug_log(f"worker ready db={database} signal_id={signal_id}")
-                state["started"].set()
-                state["timeline"].append(("worker_execute_start", time.monotonic()))
-                debug_log(
-                    f"worker execute start db={database} signal_id={signal_id} mebibytes={mebibytes} max_wait_ms={max_wait_ms}"
-                )
-                result = session.run(
+                query = (
                     "CALL libdb_query_tracking_proc.hold_query_memory($signal_id, $mebibytes, $max_wait_ms) "
-                    "YIELD allocated_bytes RETURN allocated_bytes",
-                    signal_id=signal_id,
-                    mebibytes=mebibytes,
-                    max_wait_ms=max_wait_ms,
+                    "YIELD allocated_bytes RETURN allocated_bytes"
                 )
-                state["timeline"].append(("worker_execute_done", time.monotonic()))
-                debug_log(f"worker execute done db={database} signal_id={signal_id}")
-                state["result"] = [tuple(record.values()) for record in result]
-                state["timeline"].append(("worker_fetch_done", time.monotonic()))
-                debug_log(f"worker fetch done db={database} signal_id={signal_id} result={state['result']}")
+                if autocommit:
+                    state["timeline"].append(("worker_ready", time.monotonic()))
+                    debug_log(f"worker ready db={database} signal_id={signal_id}")
+                    state["started"].set()
+                    state["timeline"].append(("worker_execute_start", time.monotonic()))
+                    debug_log(
+                        f"worker execute start db={database} signal_id={signal_id} mebibytes={mebibytes} max_wait_ms={max_wait_ms}"
+                    )
+                    result = session.run(
+                        query,
+                        signal_id=signal_id,
+                        mebibytes=mebibytes,
+                        max_wait_ms=max_wait_ms,
+                    )
+                    state["timeline"].append(("worker_execute_done", time.monotonic()))
+                    debug_log(f"worker execute done db={database} signal_id={signal_id}")
+                    state["result"] = [tuple(record.values()) for record in result]
+                    state["timeline"].append(("worker_fetch_done", time.monotonic()))
+                    debug_log(f"worker fetch done db={database} signal_id={signal_id} result={state['result']}")
+                    state["query_finished"].set()
+                else:
+                    tx = session.begin_transaction()
+                    try:
+                        state["timeline"].append(("worker_ready", time.monotonic()))
+                        debug_log(f"worker ready (explicit tx) db={database} signal_id={signal_id}")
+                        state["started"].set()
+                        state["timeline"].append(("worker_execute_start", time.monotonic()))
+                        debug_log(
+                            f"worker execute start (explicit tx) db={database} signal_id={signal_id} "
+                            f"mebibytes={mebibytes} max_wait_ms={max_wait_ms}"
+                        )
+                        result = tx.run(
+                            query,
+                            signal_id=signal_id,
+                            mebibytes=mebibytes,
+                            max_wait_ms=max_wait_ms,
+                        )
+                        state["timeline"].append(("worker_execute_done", time.monotonic()))
+                        debug_log(f"worker execute done (explicit tx) db={database} signal_id={signal_id}")
+                        state["result"] = [tuple(record.values()) for record in result]
+                        state["timeline"].append(("worker_fetch_done", time.monotonic()))
+                        debug_log(
+                            f"worker fetch done (explicit tx) db={database} signal_id={signal_id} result={state['result']}"
+                        )
+                        state["query_finished"].set()
+                        if not state["allow_commit"].wait(timeout=30.0):
+                            raise TimeoutError("Timed out waiting for explicit transaction commit signal")
+                        tx.commit()
+                        state["timeline"].append(("worker_commit_done", time.monotonic()))
+                        debug_log(f"worker commit done db={database} signal_id={signal_id}")
+                    finally:
+                        tx.close()
         except Exception as exc:
             state["error"] = exc
             state["timeline"].append(("worker_error", time.monotonic(), repr(exc)))
@@ -316,6 +355,7 @@ def run_sleeping_query_memory_proc(database, signal_id, mebibytes=32, max_wait_m
                 driver.close()
             state["timeline"].append(("worker_finished", time.monotonic()))
             debug_log(f"worker finished db={database} signal_id={signal_id}")
+            state["query_finished"].set()
             state["finished"].set()
 
     thread = threading.Thread(target=worker, daemon=True)
@@ -660,6 +700,8 @@ def test_query_memory_in_explicit_transaction_drops_after_query_finishes_before_
 
     query_growth_threshold = 8 * 1024 * 1024
     during = None
+    after_before_commit = None
+    released = False
     try:
         deadline = time.time() + 5.0
         while time.time() < deadline:
@@ -674,9 +716,27 @@ def test_query_memory_in_explicit_transaction_drops_after_query_finishes_before_
                 debug_log(f"query explicit-tx memory became visible signal_id={signal_id} during={during}")
                 break
             time.sleep(0.2)
-    finally:
+
         debug_log(f"query explicit-tx releasing signal_id={signal_id} thread_alive={worker.is_alive()}")
         release_query_memory_hold(inspect_cursor, signal_id)
+        released = True
+        assert state["query_finished"].wait(timeout=10.0), "query memory helper query did not finish"
+        assert state["error"] is None, f"query memory helper failed: {state['error']}"
+        assert state["result"] == [(32 * 1024 * 1024,)]
+        assert not state["finished"].is_set(), "explicit transaction closed before commit was allowed"
+
+        assert_metric_returns_near_baseline(
+            inspect_cursor,
+            "db_query_memory_tracked",
+            before["db_query_memory_tracked"],
+            128 * 1024,
+            message="explicit transaction query memory did not return near baseline before commit",
+        )
+        after_before_commit = metric_triplet(inspect_cursor)
+    finally:
+        if not released:
+            release_query_memory_hold(inspect_cursor, signal_id)
+        state["allow_commit"].set()
         worker.join(timeout=10.0)
         debug_log(
             f"query explicit-tx after join signal_id={signal_id} thread_alive={worker.is_alive()} "
@@ -687,20 +747,13 @@ def test_query_memory_in_explicit_transaction_drops_after_query_finishes_before_
         assert state["result"] == [(32 * 1024 * 1024,)]
 
     assert during is not None, "explicit transaction query memory did not become visible while the query was executing"
-    assert_metric_returns_near_baseline(
-        inspect_cursor,
-        "db_query_memory_tracked",
-        before["db_query_memory_tracked"],
-        128 * 1024,
-        message="explicit transaction query memory did not return near baseline after the query finished",
-    )
-    after = metric_triplet(inspect_cursor)
+    assert after_before_commit is not None
 
     inspect_conn.close()
     admin.close()
 
     assert during["db_query_memory_tracked"] >= before["db_query_memory_tracked"] + query_growth_threshold
-    assert after["db_query_memory_tracked"] <= before["db_query_memory_tracked"] + 128 * 1024
+    assert after_before_commit["db_query_memory_tracked"] <= before["db_query_memory_tracked"] + 128 * 1024
 
 
 def test_query_memory_stays_high_while_result_is_partially_pulled():

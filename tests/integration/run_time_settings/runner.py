@@ -29,11 +29,25 @@ METRICS_PORT = int(os.environ.get("MG_INTEGRATION_METRICS_PORT", 9091))
 PORT_ARGS = [f"--bolt-port={BOLT_PORT}", f"--monitoring-port={MONITORING_PORT}", f"--metrics-port={METRICS_PORT}"]
 
 
-def wait_for_server(port: int, delay: float = 0.1) -> float:
+def wait_for_server(port: int, delay: float = 0.1, process: subprocess.Popen = None) -> None:
     cmd = ["nc", "-z", "-w", "1", "127.0.0.1", str(port)]
-    while subprocess.call(cmd) != 0:
+    while True:
+        if process is not None and process.poll() is not None:
+            stdout, stderr = process.communicate()
+            raise RuntimeError(
+                f"Memgraph process died prematurely with return code {process.returncode}!\n"
+                f"Stdout:\n{stdout}\nStderr:\n{stderr}"
+            )
+        if subprocess.call(cmd) == 0:
+            break
         time.sleep(0.01)
     time.sleep(delay)
+    if process is not None and process.poll() is not None:
+        stdout, stderr = process.communicate()
+        raise RuntimeError(
+            f"Memgraph process died prematurely with return code {process.returncode}!\n"
+            f"Stdout:\n{stdout}\nStderr:\n{stderr}"
+        )
 
 
 def execute_tester(
@@ -76,8 +90,18 @@ def start_memgraph(memgraph_args: List[any], env=None) -> subprocess:
     )
     atexit.register(cleanup, memgraph)
     time.sleep(0.1)
-    assert memgraph.poll() is None, "Memgraph process died prematurely!"
-    wait_for_server(BOLT_PORT)
+    if memgraph.poll() is not None:
+        stdout, stderr = memgraph.communicate()
+        atexit.unregister(cleanup)
+        raise RuntimeError(
+            f"Memgraph process died prematurely with return code {memgraph.returncode}!\n"
+            f"Stdout:\n{stdout}\nStderr:\n{stderr}"
+        )
+    try:
+        wait_for_server(BOLT_PORT, process=memgraph)
+    except Exception:
+        stop(memgraph)
+        raise
     # Make the stdout and stderr pipes non-blocking
     make_non_blocking(memgraph.stdout.fileno())
     make_non_blocking(memgraph.stderr.fileno())

@@ -56,9 +56,7 @@ class VertexChecker:
         return self.last_n < last_n_prev
 
     def is_same(self):
-        last_n_prev = self.last_n
-        self.last_n = self._check()
-        return self.last_n == last_n_prev
+        return self._check() == self.last_n
 
     def update(self):
         self.last_n = self._check()
@@ -226,11 +224,14 @@ def test_ttl_on_replica(connection, test_name):
     # 3/
     execute_and_fetch_all(cursor, "SET REPLICATION ROLE TO REPLICA WITH PORT 10000;")
 
-    # 4/
+    # 4/ A running 1s TTL would expire at least one vertex and one edge during this window
     v_checker.update()
     e_checker.update()
-    mg_sleep_and_assert(True, v_checker.is_same, max_duration=3)
-    mg_sleep_and_assert(True, e_checker.is_same, max_duration=3)
+    assert v_checker.last_n > 0
+    assert e_checker.last_n > 0
+    time.sleep(3)
+    assert v_checker.is_same(), "Vertices were expired while instance was REPLICA"
+    assert e_checker.is_same(), "Edges were expired while instance was REPLICA"
 
     # 5/
     execute_and_fetch_all(cursor, "SET REPLICATION ROLE TO MAIN;")

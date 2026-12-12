@@ -169,41 +169,71 @@ def test_a_stream_checks_auth_statements_against_the_system_database(kafka_produ
     # The owner holds AUTH on the stream's database only. An auth statement needs it on the system database, as it
     # does from a session, whichever database the stream runs in.
     cursor = connection.cursor()
-    create_admin_user(cursor, "admin_user")
-    for query in [
-        "CREATE DATABASE tenant",
-        "CREATE ROLE tenant_auth",
-        "GRANT STREAM, AUTH TO tenant_auth",
-        "GRANT DATABASE tenant TO tenant_auth",
-        "CREATE USER owner",
-        "GRANT DATABASE tenant TO owner",
-        "SET ROLE FOR owner TO tenant_auth ON tenant",
-        "SET MAIN DATABASE tenant FOR owner",
-    ]:
-        common.execute_and_fetch_all(cursor, query)
-    owner = common.connect(username="owner", password="")
+    db_created = False
+    role_created = False
+    user_created = False
+    stream_created = False
+    owner = None
+    test_failed = False
     try:
+        create_admin_user(cursor, "admin_user")
+        common.execute_and_fetch_all(cursor, "CREATE DATABASE tenant")
+        db_created = True
+        common.execute_and_fetch_all(cursor, "CREATE ROLE tenant_auth")
+        role_created = True
+        common.execute_and_fetch_all(cursor, "GRANT STREAM, AUTH TO tenant_auth")
+        common.execute_and_fetch_all(cursor, "GRANT DATABASE tenant TO tenant_auth")
+        common.execute_and_fetch_all(cursor, "CREATE USER owner")
+        user_created = True
+        common.execute_and_fetch_all(cursor, "GRANT DATABASE tenant TO owner")
+        common.execute_and_fetch_all(cursor, "SET ROLE FOR owner TO tenant_auth ON tenant")
+        common.execute_and_fetch_all(cursor, "SET MAIN DATABASE tenant FOR owner")
+
+        owner = common.connect(username="owner", password="")
         owner_cursor = owner.cursor()
         common.execute_and_fetch_all(
             owner_cursor,
             f"CREATE KAFKA STREAM tenant_stream TOPICS {kafka_topics[0]} TRANSFORM kafka_transform.create_user",
         )
+        stream_created = True
         common.start_stream(owner_cursor, "tenant_stream")
 
         kafka_producer.send(kafka_topics[0], b"streamed").get(timeout=60)
         assert common.timed_wait(lambda: not common.get_is_running(owner_cursor, "tenant_stream"))
         assert "streamed" not in usernames(cursor)
+    except BaseException:
+        test_failed = True
+        raise
     finally:
-        owner.close()
-        for query in [
-            "USE DATABASE tenant",
-            "DROP STREAM tenant_stream",
-            "USE DATABASE memgraph",
-            "DROP DATABASE tenant",
-            "DROP USER owner",
-            "DROP ROLE tenant_auth",
+        cleanup_errors = []
+        if owner is not None:
+            try:
+                owner.close()
+            except Exception as err:
+                cleanup_errors.append(err)
+        if stream_created:
+            try:
+                common.execute_and_fetch_all(cursor, "USE DATABASE tenant")
+                common.execute_and_fetch_all(cursor, "DROP STREAM tenant_stream")
+            except Exception as err:
+                cleanup_errors.append(err)
+            finally:
+                try:
+                    common.execute_and_fetch_all(cursor, "USE DATABASE memgraph")
+                except Exception as err:
+                    cleanup_errors.append(err)
+        for created, query in [
+            (db_created, "DROP DATABASE tenant"),
+            (user_created, "DROP USER owner"),
+            (role_created, "DROP ROLE tenant_auth"),
         ]:
-            common.execute_and_fetch_all(cursor, query)
+            if created:
+                try:
+                    common.execute_and_fetch_all(cursor, query)
+                except Exception as err:
+                    cleanup_errors.append(err)
+        if not test_failed and cleanup_errors:
+            raise cleanup_errors[0]
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@
 
 # The metrics endpoints are an enterprise feature: they serve nothing without a valid licence.
 
+import json
 import os
 import sys
 import time
@@ -88,7 +89,18 @@ def test_metrics_need_licence(request, metrics_format):
     cursor.execute(f"SET DATABASE SETTING 'organization.name' TO '{ORGANIZATION_NAME}';")
     cursor.execute(f"SET DATABASE SETTING 'enterprise.license' TO '{LICENSE_KEY}';")
 
-    assert scrape()[0] == 200
+    status, body = scrape()
+    assert status == 200
+    assert body.strip(), f"Expected non-empty {metrics_format} metrics body after setting licence"
+    if metrics_format == "JSON":
+        payload = json.loads(body)
+        assert isinstance(payload, dict), f"Expected JSON object for metrics payload, got {type(payload).__name__}"
+        assert "General" in payload and "vertex_count" in payload["General"], (
+            f"Expected JSON metrics payload with General.vertex_count, got keys {sorted(payload.keys())}"
+        )
+    else:
+        assert "memgraph_vertex_count" in body, f"Expected OpenMetrics payload containing memgraph_vertex_count"
+        assert "# TYPE " in body, "Expected OpenMetrics payload containing # TYPE declarations"
 
 
 if __name__ == "__main__":

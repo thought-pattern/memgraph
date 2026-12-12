@@ -9,6 +9,7 @@
 # by the Apache License, Version 2.0, included in the file
 # licenses/APL.txt.
 
+from collections import Counter
 from functools import partial
 import json
 import sys
@@ -63,51 +64,62 @@ def test_spec(connect):
     edges = schema_json["edges"]
     assert len(edges) == 5  # Tested via unit tests
     node_constraints = schema_json["node_constraints"]
-    assert len(node_constraints) == 3
-    for constraint in node_constraints:
-        if constraint["type"] == "unique":
-            assert constraint["labels"] == ["School"]
-            assert constraint["properties"] == ["title"]
-        elif constraint["type"] == "existence":
-            assert constraint["labels"] == ["Person"]
-            assert constraint["properties"] == ["name"]
-        else:
-            assert constraint["type"] == "data_type"
-            assert constraint["labels"] == ["Person"]
-            assert constraint["properties"] == ["age"]
-            assert constraint["data_type"] == "INTEGER"
+    actual_constraints = Counter(
+        (
+            constraint.get("type"),
+            tuple(constraint.get("labels", [])),
+            tuple(constraint.get("properties", [])),
+            constraint.get("data_type"),
+        )
+        for constraint in node_constraints
+    )
+    expected_constraints = Counter(
+        [
+            ("unique", ("School",), ("title",), None),
+            ("existence", ("Person",), ("name",), None),
+            ("data_type", ("Person",), ("age",), "INTEGER"),
+        ]
+    )
+    assert actual_constraints == expected_constraints
+
     node_indexes = schema_json["node_indexes"]
-    assert len(node_indexes) == 5
-    for index in node_indexes:
-        if index["labels"] == ["Student"]:
-            assert index["properties"] == []
-            assert index["count"] == 1
-        elif index["labels"] == ["School"]:
-            assert index["type"] == "label+property_point"
-            assert index["properties"] == ["location"]
-            assert index["count"] == 1
-        elif index["labels"] == ["Node"]:
-            assert index["type"] == "label+property_vector"
-            assert index["properties"] == ["embedding"]
-            assert index["count"] == 1
-        else:
-            assert index["labels"] == ["Person"]
-            if index.get("type", {}) == "label_text":
-                assert index["properties"] == []
-                assert index["count"] == 4
-            else:
-                assert index["properties"] == ["name"]
-                assert index["count"] == 4
+    actual_node_indexes = Counter(
+        (
+            index.get("type"),
+            tuple(index.get("labels", [])),
+            tuple(index.get("properties", [])),
+            index.get("count"),
+        )
+        for index in node_indexes
+    )
+    expected_node_indexes = Counter(
+        [
+            ("label", ("Student",), (), 1),
+            ("label+properties", ("Person",), ("name",), 4),
+            ("label_text", ("Person",), (), 4),
+            ("label+property_point", ("School",), ("location",), 1),
+            ("label+property_vector", ("Node",), ("embedding",), 1),
+        ]
+    )
+    assert actual_node_indexes == expected_node_indexes
+
     edge_indexes = schema_json["edge_indexes"]
-    assert len(edge_indexes) == 2
-    for index in edge_indexes:
-        if index["edge_type"] == ["IS_STUDENT"]:
-            assert index["properties"] == []
-            assert index["count"] == 1
-        else:
-            assert index["edge_type"] == ["IS_FAMILY"]
-            assert index["properties"] == ["since"]
-            assert index["count"] == 4
+    actual_edge_indexes = Counter(
+        (
+            index.get("type"),
+            tuple(index.get("edge_type", [])),
+            tuple(index.get("properties", [])),
+            index.get("count"),
+        )
+        for index in edge_indexes
+    )
+    expected_edge_indexes = Counter(
+        [
+            ("edge_type", ("IS_STUDENT",), (), 1),
+            ("edge_type+property", ("IS_FAMILY",), ("since",), 4),
+        ]
+    )
+    assert actual_edge_indexes == expected_edge_indexes
     enums = schema_json["enums"]
     assert len(enums) == 1
     assert enums[0]["name"] == "Status"

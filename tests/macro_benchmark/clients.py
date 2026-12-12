@@ -43,48 +43,50 @@ class QueryClient:
         client = get_absolute_path(client_path, "build")
 
         queries_fd, queries_path = tempfile.mkstemp()
+        output = None
         try:
-            queries_file = os.fdopen(queries_fd, "w")
-            queries_file.write("\n".join(queries))
-            queries_file.close()
-        except:
-            queries_file.close()
-            os.remove(queries_path)
-            raise Exception("Writing queries to temporary file failed")
+            try:
+                with os.fdopen(queries_fd, "w") as queries_file:
+                    queries_file.write("\n".join(queries))
+            except Exception:
+                raise Exception("Writing queries to temporary file failed")
 
-        output_fd, output = tempfile.mkstemp()
-        os.close(output_fd)
+            output_fd, output = tempfile.mkstemp()
+            os.close(output_fd)
 
-        client_args = ["--port", database.args.port, "--num-workers", str(num_workers), "--output", output]
+            client_args = ["--port", database.args.port, "--num-workers", str(num_workers), "--output", output]
 
-        cpu_time_start = database.database_bin.get_usage()["cpu"]
-        # TODO make the timeout configurable per query or something
-        return_code = self.client.run_and_wait(
-            client, client_args, timeout=600, stdin=queries_path, env=os.environ.copy()
-        )
-        usage = database.database_bin.get_usage()
-        cpu_time_end = usage["cpu"]
-        os.remove(queries_path)
-        if return_code != 0:
-            with open(self.client.get_stderr()) as f:
-                stderr = f.read()
-            self.log.error(
-                "Error while executing queries '%s'. " "Failed with return_code %d and stderr:\n%s",
-                str(queries),
-                return_code,
-                stderr,
+            cpu_time_start = database.database_bin.get_usage()["cpu"]
+            # TODO make the timeout configurable per query or something
+            return_code = self.client.run_and_wait(
+                client, client_args, timeout=600, stdin=queries_path, env=os.environ.copy()
             )
-            raise Exception("BoltClient execution failed")
+            usage = database.database_bin.get_usage()
+            cpu_time_end = usage["cpu"]
+            if return_code != 0:
+                with open(self.client.get_stderr()) as f:
+                    stderr = f.read()
+                self.log.error(
+                    "Error while executing queries '%s'. " "Failed with return_code %d and stderr:\n%s",
+                    str(queries),
+                    return_code,
+                    stderr,
+                )
+                raise Exception("BoltClient execution failed")
 
-        data = {"groups": []}
-        with open(output) as f:
-            for line in f:
-                data["groups"].append(json.loads(line))
-        data[CPU_TIME] = cpu_time_end - cpu_time_start
-        data[MAX_MEMORY] = usage["max_memory"]
+            data = {"groups": []}
+            with open(output) as f:
+                for line in f:
+                    data["groups"].append(json.loads(line))
+            data[CPU_TIME] = cpu_time_end - cpu_time_start
+            data[MAX_MEMORY] = usage["max_memory"]
 
-        os.remove(output)
-        return data
+            return data
+        finally:
+            if os.path.exists(queries_path):
+                os.remove(queries_path)
+            if output is not None and os.path.exists(output):
+                os.remove(output)
 
 
 class LongRunningClient:
@@ -106,55 +108,57 @@ class LongRunningClient:
         client = get_absolute_path(client_path, "build")
 
         config_fd, config_path = tempfile.mkstemp()
+        output = None
         try:
-            config_file = os.fdopen(config_fd, "w")
-            print(json.dumps(config, indent=4), file=config_file)
-            config_file.close()
-        except:
-            config_file.close()
-            os.remove(config_path)
-            raise Exception("Writing config to temporary file failed")
+            try:
+                with os.fdopen(config_fd, "w") as config_file:
+                    print(json.dumps(config, indent=4), file=config_file)
+            except Exception:
+                raise Exception("Writing config to temporary file failed")
 
-        output_fd, output = tempfile.mkstemp()
-        os.close(output_fd)
+            output_fd, output = tempfile.mkstemp()
+            os.close(output_fd)
 
-        client_args = [
-            "--port",
-            database.args.port,
-            "--num-workers",
-            str(num_workers),
-            "--output",
-            output,
-            "--duration",
-            str(duration),
-            "--db",
-            database.name,
-            "--scenario",
-            self.workload,
-        ]
+            client_args = [
+                "--port",
+                database.args.port,
+                "--num-workers",
+                str(num_workers),
+                "--output",
+                output,
+                "--duration",
+                str(duration),
+                "--db",
+                database.name,
+                "--scenario",
+                self.workload,
+            ]
 
-        return_code = self.client.run_and_wait(
-            client, client_args, timeout=600, stdin=config_path, env=os.environ.copy()
-        )
-        os.remove(config_path)
-        if return_code != 0:
-            with open(self.client.get_stderr()) as f:
-                stderr = f.read()
-            self.log.error(
-                "Error while executing config '%s'. " "Failed with return_code %d and stderr:\n%s",
-                str(config),
-                return_code,
-                stderr,
+            return_code = self.client.run_and_wait(
+                client, client_args, timeout=600, stdin=config_path, env=os.environ.copy()
             )
-            raise Exception("BoltClient execution failed")
+            if return_code != 0:
+                with open(self.client.get_stderr()) as f:
+                    stderr = f.read()
+                self.log.error(
+                    "Error while executing config '%s'. " "Failed with return_code %d and stderr:\n%s",
+                    str(config),
+                    return_code,
+                    stderr,
+                )
+                raise Exception("BoltClient execution failed")
 
-        # TODO: We shouldn't wait for process to finish to start reading output.
-        # We should implement periodic reading of data and stream data when it
-        # becomes available.
-        data = []
-        with open(output) as f:
-            for line in f:
-                data.append(json.loads(line))
+            # TODO: We shouldn't wait for process to finish to start reading output.
+            # We should implement periodic reading of data and stream data when it
+            # becomes available.
+            data = []
+            with open(output) as f:
+                for line in f:
+                    data.append(json.loads(line))
 
-        os.remove(output)
-        return data
+            return data
+        finally:
+            if os.path.exists(config_path):
+                os.remove(config_path)
+            if output is not None and os.path.exists(output):
+                os.remove(output)

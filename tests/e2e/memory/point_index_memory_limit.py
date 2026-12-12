@@ -56,12 +56,15 @@ def point_index_graph():
     ids=["set_point_property", "change_label", "detach_delete"],
 )
 def test_point_index_survives_query_memory_limit(query):
+    refusals = 0
     for limit_kb in LIMITS_KB:
         try:
             execute_and_fetch_all(cursor(), query.format(limit_kb))
         except mgclient.DatabaseError as e:
             assert "Memory limit exceeded" in str(e), f"limit {limit_kb} KB: unexpected error: {e}"
+            refusals += 1
 
+    assert refusals > 0, "Expected at least one memory-limit refusal during the limit sweep"
     assert execute_and_fetch_all(cursor(), "RETURN 1") == [(1,)]
 
 

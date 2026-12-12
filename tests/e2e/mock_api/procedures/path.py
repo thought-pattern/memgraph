@@ -66,10 +66,26 @@ def compare_apis(ctx: mgp.ProcCtx) -> mgp.Record(results_dict=mgp.Map):
 
     path_copy = copy.copy(path)
     mock_path_copy = copy.copy(mock_path)
-    results["__copy__"] = test_utils.all_equal(
-        path_copy.is_valid(),
-        mock_path_copy.is_valid(),
-        True,
+    results["__copy__"] = (
+        test_utils.all_equal(
+            path_copy.is_valid(),
+            mock_path_copy.is_valid(),
+            True,
+        )
+        and test_utils.all_equal(
+            [vertex.properties["permanent_id"] for vertex in path_copy.vertices],
+            [vertex.properties["permanent_id"] for vertex in mock_path_copy.vertices],
+            [vertex.properties["permanent_id"] for vertex in path.vertices],
+            [vertex.properties["permanent_id"] for vertex in mock_path.vertices],
+            [START_ID, NEXT_ID],
+        )
+        and test_utils.all_equal(
+            [edge.properties["permanent_id"] for edge in path_copy.edges],
+            [edge.properties["permanent_id"] for edge in mock_path_copy.edges],
+            [edge.properties["permanent_id"] for edge in path.edges],
+            [edge.properties["permanent_id"] for edge in mock_path.edges],
+            [EDGE_ID],
+        )
     )
 
     return mgp.Record(results_dict=results)

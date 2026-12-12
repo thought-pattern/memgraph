@@ -159,9 +159,10 @@ def find_instance_and_assert_instances(
     start_time = time.time()
 
     def find_instances():
-        all_instances = []
+        per_coordinator = {}
         for i in range(0, num_coordinators):
-            if (i + 1) in coord_ids_to_skip_validation:
+            coord_id = i + 1
+            if coord_id in coord_ids_to_skip_validation:
                 continue
             coord_cursor = connect(host="localhost", port=7690 + i).cursor()
 
@@ -171,30 +172,39 @@ def find_instance_and_assert_instances(
                 )
 
             instances = show_instances()
-            for instance in instances:
-                if instance[-1] == instance_role and instance[-2] == "up":
-                    all_instances.append(instance[0])  # coordinator name
+            per_coordinator[coord_id] = [
+                instance[0] for instance in instances if instance[-1] == instance_role and instance[-2] == "up"
+            ]
 
-        return all_instances
+        return per_coordinator
 
-    all_instances = find_instances()
-    expected_num_instances = num_coordinators - len(coord_ids_to_skip_validation)
-    while True:
-        if len(all_instances) == expected_num_instances or time.time() - start_time > wait_period:
-            break
-        all_instances = find_instances()
+    def all_coordinators_agree(per_coordinator):
+        if not per_coordinator:
+            return False
+        if any(len(matches) != 1 for matches in per_coordinator.values()):
+            return False
+        return len({matches[0] for matches in per_coordinator.values()}) == 1
+
+    per_coordinator = find_instances()
+    while not all_coordinators_agree(per_coordinator) and time.time() - start_time <= wait_period:
         time.sleep(0.5)
+        per_coordinator = find_instances()
 
     assert (
-        len(all_instances) == expected_num_instances
-    ), f"{instance_role}s not found, got {all_instances}, expected {expected_num_instances}, as num_coordinators: {num_coordinators}, coord_ids_to_skip_validation: {coord_ids_to_skip_validation}"
+        per_coordinator
+    ), f"No coordinators checked for {instance_role}, num_coordinators: {num_coordinators}, coord_ids_to_skip_validation: {coord_ids_to_skip_validation}"
 
-    instance = all_instances[0]
+    for coord_id, matches in per_coordinator.items():
+        assert (
+            len(matches) == 1
+        ), f"Coordinator {coord_id} reported {len(matches)} up {instance_role}s ({matches}), expected exactly 1; all coordinators: {per_coordinator}"
 
-    for inst in all_instances:
-        assert inst == instance, "Leaders are not the same"
+    reported = {coord_id: matches[0] for coord_id, matches in per_coordinator.items()}
+    unique_instances = set(reported.values())
+    assert len(unique_instances) == 1, f"{instance_role}s are not the same across coordinators: {reported}"
 
-    assert instance is not None and instance != "" and len(all_instances) > 0, f"{instance_role} not found"
+    instance = next(iter(unique_instances))
+    assert instance is not None and instance != "", f"{instance_role} not found"
     return instance
 
 

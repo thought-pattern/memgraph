@@ -18,16 +18,17 @@ import neo4j
 
 
 def check_md(tx_md):
-    n = 0
+    session_matches = 0
+    tx_matches = 0
     for record in tx_md:
         md = record[4]
         # Background-task rows (GC, snapshot) also appear in SHOW TRANSACTIONS with
         # their own metadata keys, so match with .get() instead of indexing.
         if md.get("ver") == "session" and md.get("str") == "aha" and md.get("num") == 123:
-            n = n + 1
+            session_matches += 1
         elif md.get("ver") == "transaction" and md.get("str") == "oho" and md.get("num") == 456:
-            n = n + 1
-    return n
+            tx_matches += 1
+    return session_matches, tx_matches
 
 
 def session_run(driver):
@@ -35,7 +36,7 @@ def session_run(driver):
     with driver.session() as session:
         query = neo4j.Query("SHOW TRANSACTIONS", timeout=2, metadata={"ver": "session", "str": "aha", "num": 123})
         result = session.run(query).values()
-        assert check_md(result) == 1, "metadata info error!"
+        assert check_md(result) == (1, 0), "metadata info error!"
 
 
 def show_tx(driver, tx_md):
@@ -56,7 +57,7 @@ def transaction_run(driver):
         if th.is_alive():
             th.join()
         tx.commit()
-        assert check_md(tx_md) == 2, "metadata info error!"
+        assert check_md(tx_md) == (1, 1), "metadata info error!"
 
 
 if __name__ == "__main__":

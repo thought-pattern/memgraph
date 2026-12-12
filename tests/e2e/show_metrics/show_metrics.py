@@ -12,6 +12,7 @@
 import sys
 
 from common import connect, execute_and_fetch_all, memgraph
+import mgclient
 import pytest
 
 
@@ -310,12 +311,21 @@ def test_constraint_metrics_are_updated(memgraph):
     memgraph.execute("CREATE CONSTRAINT ON (n:Person) ASSERT n.email IS UNIQUE;")
     assert get_metric_value(memgraph, "ActiveUniqueConstraints") == 2
 
-    # Clean up
+    # Clean up and verify decrements
     memgraph.execute("DROP CONSTRAINT ON (n:Person) ASSERT EXISTS (n.name);")
+    assert get_metric_value(memgraph, "ActiveExistenceConstraints") == 1
+
     memgraph.execute("DROP CONSTRAINT ON (n:Person) ASSERT n.id IS UNIQUE;")
+    assert get_metric_value(memgraph, "ActiveUniqueConstraints") == 1
+
     memgraph.execute("DROP CONSTRAINT ON (n:Person) ASSERT n.age IS TYPED INTEGER;")
+    assert get_metric_value(memgraph, "ActiveTypeConstraints") == 0
+
     memgraph.execute("DROP CONSTRAINT ON (n:Person) ASSERT EXISTS (n.email);")
+    assert get_metric_value(memgraph, "ActiveExistenceConstraints") == 0
+
     memgraph.execute("DROP CONSTRAINT ON (n:Person) ASSERT n.email IS UNIQUE;")
+    assert get_metric_value(memgraph, "ActiveUniqueConstraints") == 0
 
 
 def test_index_metrics_are_updated(memgraph):
@@ -334,11 +344,18 @@ def test_index_metrics_are_updated(memgraph):
     memgraph.execute("CREATE INDEX ON :Company(name);")
     assert get_metric_value(memgraph, "ActiveLabelPropertyIndices") == initial_label_prop + 2
 
-    # Clean up
+    # Clean up and verify decrements
     memgraph.execute("DROP INDEX ON :Company;")
+    assert get_metric_value(memgraph, "ActiveLabelIndices") == initial_label + 1
+
     memgraph.execute("DROP INDEX ON :Person;")
+    assert get_metric_value(memgraph, "ActiveLabelIndices") == initial_label
+
     memgraph.execute("DROP INDEX ON :Company(name);")
+    assert get_metric_value(memgraph, "ActiveLabelPropertyIndices") == initial_label_prop + 1
+
     memgraph.execute("DROP INDEX ON :Person(name);")
+    assert get_metric_value(memgraph, "ActiveLabelPropertyIndices") == initial_label_prop
 
 
 def test_transaction_and_query_type_counters_are_updated(memgraph):
@@ -388,9 +405,19 @@ def test_general_gauges_reflect_graph_state(memgraph):
     assert get_metric_value(memgraph, "EdgeCount") == 0
 
 
-def test_query_execution_latency_histogram_has_observations(memgraph):
-    memgraph.execute("MATCH (n) RETURN n")
-    assert get_metric_value(memgraph, "QueryExecutionLatency_us_50p") > 0
+def test_query_execution_latency_histogram_has_observations(connect):
+    cursor = connect.cursor()
+    execute_and_fetch_all(cursor, "CREATE DATABASE alt")
+    execute_and_fetch_all(cursor, "USE DATABASE alt")
+    before = next(
+        row[3] for row in execute_and_fetch_all(cursor, "SHOW METRICS INFO") if row[0] == "QueryExecutionLatency_us_50p"
+    )
+    assert before == 0
+    execute_and_fetch_all(cursor, "MATCH (n) RETURN n")
+    after = next(
+        row[3] for row in execute_and_fetch_all(cursor, "SHOW METRICS INFO") if row[0] == "QueryExecutionLatency_us_50p"
+    )
+    assert after > 0
 
 
 def test_session_metrics_reflect_active_connection(memgraph):
@@ -412,11 +439,9 @@ def test_failed_query_incremented_on_parse_error(connect):
 def test_failed_prepare_incremented_on_prepare_error(connect):
     cursor = connect.cursor()
     initial = next(row[3] for row in execute_and_fetch_all(cursor, "SHOW METRICS INFO") if row[0] == "FailedPrepare")
-    try:
-        cursor.execute("BEGIN")
+    cursor.execute("BEGIN")
+    with pytest.raises(mgclient.DatabaseError):
         cursor.execute("CREATE INDEX ON :Label")
-    except Exception:
-        pass
     after = next(row[3] for row in execute_and_fetch_all(cursor, "SHOW METRICS INFO") if row[0] == "FailedPrepare")
     assert after == initial + 1
 

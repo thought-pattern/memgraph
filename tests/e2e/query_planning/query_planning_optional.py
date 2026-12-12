@@ -18,14 +18,18 @@ QUERY_PLAN = "QUERY PLAN"
 
 
 def test_optional_match_doesnt_use_edge_indices(memgraph):
-    memgraph.execute("CREATE (org :Org{name: 'big corp'})")
-    memgraph.execute("CREATE (org)-[:WORKS_AT]->(person1 :Person{name: 'john'})")
-    memgraph.execute("CREATE (org)-[:WORKS_AT]->(person2 :Person{name: 'ada'})")
-    memgraph.execute("CREATE (org)-[:WORKS_AT]->(person3 :Person{name: 'mary'})")
-    memgraph.execute("CREATE (org)-[:WORKS_AT]->(person4 :Person{name: 'kate'})")
-    memgraph.execute("CREATE (person1)-[:HAS_KID]->(child1 :Child{name: 'alex'})")
-    memgraph.execute("CREATE (person1)-[:HAS_KID]->(child2 :Child{name: 'sarah'})")
-    memgraph.execute("CREATE (person4)-[:HAS_KID]->(child3 :Child{name: 'ben'})")
+    memgraph.execute(
+        """
+        CREATE (org :Org{name: 'big corp'})
+        CREATE (org)-[:WORKS_AT]->(person1 :Person{name: 'john'})
+        CREATE (org)-[:WORKS_AT]->(person2 :Person{name: 'ada'})
+        CREATE (org)-[:WORKS_AT]->(person3 :Person{name: 'mary'})
+        CREATE (org)-[:WORKS_AT]->(person4 :Person{name: 'kate'})
+        CREATE (person1)-[:HAS_KID]->(child1 :Child{name: 'alex'})
+        CREATE (person1)-[:HAS_KID]->(child2 :Child{name: 'sarah'})
+        CREATE (person4)-[:HAS_KID]->(child3 :Child{name: 'ben'})
+        """
+    )
     memgraph.execute("CREATE EDGE INDEX ON :HAS_KID")
 
     expected_explain = [

@@ -13,7 +13,6 @@ Workaround would be to add API to create nodes by ids on Memgraph when importing
 
 import json
 import logging
-import re
 from typing import Any, Dict, List
 
 import gqlalchemy
@@ -159,15 +158,26 @@ class Graph:
         return sorted(self._edges)
 
 
-def get_neo4j_data_json(driver) -> str:
+def get_neo4j_data_json(driver) -> List[Dict[str, Any]]:
     with driver.session() as session:
         query = neo4j.Query("CALL apoc.export.json.all(null,{useTypes:true, stream:true}) YIELD data RETURN data;")
         result = session.run(query).values()
 
-        res_str = re.sub(r"\\n", ",\n", str(result[0]))
-        res_str = re.sub(r"'", "", res_str)
-
-        return json.loads(res_str)
+        records: List[Dict[str, Any]] = []
+        for row in result:
+            data = row[0]
+            if not data:
+                continue
+            for line in data.splitlines():
+                line = line.strip()
+                if not line:
+                    continue
+                parsed = json.loads(line)
+                if isinstance(parsed, list):
+                    records.extend(parsed)
+                else:
+                    records.append(parsed)
+        return records
 
 
 def get_memgraph_data_json_format(memgraph: gqlalchemy.Memgraph):

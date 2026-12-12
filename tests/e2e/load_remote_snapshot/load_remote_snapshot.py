@@ -42,13 +42,12 @@ def test_file_exists_no_s3_config():
     cursor = connect(host="localhost", port=7687).cursor()
 
     load_query = f"RECOVER SNAPSHOT 's3://{BUCKET_NAME}/{SNAPSHOT_FILE}' FORCE"
-    try:
+    with pytest.raises(DatabaseError) as exc_info:
         execute_and_fetch_all(cursor, load_query)
-    except Exception as e:
-        assert (
-            str(e)
-            == "AWS region configuration parameter not provided. Please provide it through the query, run-time setting aws_region or env variable AWS_REGION"
-        )
+    assert (
+        str(exc_info.value)
+        == "AWS region configuration parameter not provided. Please provide it through the query, run-time setting aws_region or env variable AWS_REGION"
+    )
 
 
 def test_file_exists_s3_db_settings():
@@ -86,12 +85,11 @@ def test_http_file_not_existing():
     execute_and_fetch_all(cursor, setting_query)
     res = dict(execute_and_fetch_all(cursor, "show database settings"))
     assert res[SETTING_KEY] == "400"
-    try:
-        load_query = f"RECOVER SNAPSHOT '{AWS_ENDPOINT_URL}/{BUCKET_NAME}/{SNAPSHOT_FILE}_why' FORCE"
-    except DatabaseError as e:
-        assert (
-            str(e) == "Failed to download snapshot file from http://localhost:4566/deps.memgraph.io/test_snapshot_why"
-        )
+    missing_url = f"{AWS_ENDPOINT_URL}/{BUCKET_NAME}/{SNAPSHOT_FILE}_why"
+    load_query = f"RECOVER SNAPSHOT '{missing_url}' FORCE"
+    with pytest.raises(DatabaseError) as exc_info:
+        execute_and_fetch_all(cursor, load_query)
+    assert str(exc_info.value) == f"Failed to download snapshot file from {missing_url}"
 
 
 def prepare_file():

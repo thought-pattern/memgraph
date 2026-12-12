@@ -106,15 +106,18 @@ def test_load_csv_dynamic_labels_with_parameter_for_label(memgraph):
 
     with GraphDatabase.driver(URI, auth=AUTH) as client:
         with client.session(database="memgraph") as session:
-            results = session.run(
-                f"""MATCH (n {{prop: 1}}) LOAD CSV
-                FROM $file WITH HEADER AS row
-                CREATE (:Person {{name: $node_label}})
-                RETURN n""",
-                file=get_file_path(SIMPLE_NODES_CSV_FILE),
-                node_label="NODE_LABEL",
+            results = list(
+                session.run(
+                    """MATCH (n {prop: 1}) LOAD CSV
+                    FROM $file WITH HEADER AS row
+                    CREATE (p:$node_label {name: row.name})
+                    RETURN labels(p) AS labels""",
+                    file=get_file_path(SIMPLE_NODES_CSV_FILE),
+                    node_label="NODE_LABEL",
+                )
             )
-            assert len(list(results)) == 4
+            assert len(results) == 4
+            assert all(record["labels"] == ["NODE_LABEL"] for record in results)
 
 
 def test_creating_edge_types_with_load_csv_variable(memgraph):
@@ -175,10 +178,9 @@ def test_creating_edge_types_with_load_csv_parameter(memgraph):
 
 
 def test_non_existing_file_err_msg(memgraph):
-    try:
+    with pytest.raises(DatabaseError) as exc_info:
         next(memgraph.execute_and_fetch("load csv from 'nonexisting' with header as row return row limit 1"))
-    except Exception as e:
-        assert str(e) == "CSV file not found: nonexisting"
+    assert str(exc_info.value) == "CSV file not found: nonexisting"
 
 
 if __name__ == "__main__":

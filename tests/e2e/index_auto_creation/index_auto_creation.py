@@ -21,25 +21,25 @@ def get_index_stats(cursor):
     return execute_and_fetch_all(cursor, "SHOW INDEX INFO")
 
 
-def index_exists(indices, index_name):
+def index_exists(indices, index_name, index_type):
     for index in indices:
-        if index[1] == index_name:
+        if index[0] == index_type and index[1] == index_name:
             return True
 
     return False
 
 
-def index_count_is(indices, index_name, count):
-    return count == index_count(indices, index_name)
+def index_count_is(indices, index_name, count, index_type):
+    return count == index_count(indices, index_name, index_type)
 
 
 def number_of_index_structures_are(indices, predicted_size):
     return len(indices) == predicted_size
 
 
-def index_count(indices, index_name):
+def index_count(indices, index_name, index_type):
     for index in indices:
-        if index[1] == index_name:
+        if index[0] == index_type and index[1] == index_name:
             return index[3]
 
     return 0
@@ -86,7 +86,9 @@ def assert_single_label_index(cursor, label):
 
     def condition(stats):
         return (
-            number_of_index_structures_are(stats, 1) and index_exists(stats, label) and index_count_is(stats, label, 1)
+            number_of_index_structures_are(stats, 1)
+            and index_exists(stats, label, "label")
+            and index_count_is(stats, label, 1, "label")
         )
 
     assert_index_condition(cursor, condition, f"Expected single index for label {label}")
@@ -117,7 +119,7 @@ def assert_multiple_labels_with_counts(cursor, label_counts_dict, expected_total
         if not number_of_index_structures_are(stats, expected_total):
             return False
         for label, expected_count in label_counts_dict.items():
-            if not (index_exists(stats, label) and index_count_is(stats, label, expected_count)):
+            if not (index_exists(stats, label, "label") and index_count_is(stats, label, expected_count, "label")):
                 return False
         return True
 
@@ -130,10 +132,10 @@ def assert_edge_and_label_indexes(cursor, label_from, label_to, edge_type, edge_
 
     def condition(stats):
         return (
-            index_exists(stats, label_from)
-            and index_exists(stats, label_to)
-            and index_exists(stats, edge_type)
-            and index_count_is(stats, edge_type, edge_count)
+            index_exists(stats, label_from, "label")
+            and index_exists(stats, label_to, "label")
+            and index_exists(stats, edge_type, "edge-type")
+            and index_count_is(stats, edge_type, edge_count, "edge-type")
             and number_of_index_structures_are(stats, 3)
         )  # 2 labels + 1 edge-type
 
@@ -148,10 +150,13 @@ def assert_multiple_edges_with_labels(cursor, label_from, label_to, edge_counts_
     def condition(stats):
         if not number_of_index_structures_are(stats, expected_total):
             return False
-        if not (index_exists(stats, label_from) and index_exists(stats, label_to)):
+        if not (index_exists(stats, label_from, "label") and index_exists(stats, label_to, "label")):
             return False
         for edge_type, expected_count in edge_counts_dict.items():
-            if not (index_exists(stats, edge_type) and index_count_is(stats, edge_type, expected_count)):
+            if not (
+                index_exists(stats, edge_type, "edge-type")
+                and index_count_is(stats, edge_type, expected_count, "edge-type")
+            ):
                 return False
         return True
 
@@ -437,7 +442,7 @@ def test_auto_create_edge_type_index_plan_invalidation(cursor):
 
         # Wait for index to be created using helper function that checks for edge indexes
         def condition(stats):
-            return index_exists(stats, edge_type) and index_count_is(stats, edge_type, 1)
+            return index_exists(stats, edge_type, "edge-type") and index_count_is(stats, edge_type, 1, "edge-type")
 
         assert_index_condition(cursor, condition, f"Expected edge index for {edge_type}")
 

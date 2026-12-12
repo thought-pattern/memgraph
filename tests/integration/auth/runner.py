@@ -185,20 +185,30 @@ def execute_test(memgraph_binary, tester_binary, checker_binary):
 
     # Start the memgraph binary
     memgraph = subprocess.Popen(list(map(str, memgraph_args)))
-    time.sleep(0.1)
-    assert memgraph.poll() is None, "Memgraph process died prematurely!"
-    wait_for_server(BOLT_PORT)
+
+    def shutdown_memgraph(check_exit=True):
+        if memgraph.poll() is None:
+            memgraph.terminate()
+            try:
+                memgraph.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                memgraph.kill()
+                memgraph.wait()
+                raise RuntimeError("Memgraph process did not terminate in time")
+        else:
+            memgraph.wait()
+        if check_exit and memgraph.returncode != 0:
+            raise RuntimeError(f"Memgraph exited with non-zero return code {memgraph.returncode}")
 
     # Register cleanup function
     @atexit.register
     def cleanup():
         if memgraph.poll() is None:
-            pid = memgraph.pid
-            try:
-                os.kill(pid, SIGNAL_SIGTERM)
-            except os.OSError:
-                assert False
-            time.sleep(1)
+            shutdown_memgraph(check_exit=False)
+
+    time.sleep(0.1)
+    assert memgraph.poll() is None, "Memgraph process died prematurely!"
+    wait_for_server(BOLT_PORT)
 
     # Prepare the multi database environment
     execute_admin_queries(
@@ -600,12 +610,7 @@ def execute_test(memgraph_binary, tester_binary, checker_binary):
     print("\033[1;36m~~ Finished checking connections and database switching ~~\033[0m\n")
 
     # Shutdown the memgraph binary
-    pid = memgraph.pid
-    try:
-        os.kill(pid, SIGNAL_SIGTERM)
-    except os.OSError:
-        assert False
-    time.sleep(1)
+    shutdown_memgraph(check_exit=True)
 
 
 if __name__ == "__main__":

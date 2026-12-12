@@ -12,6 +12,7 @@
 import os
 import shutil
 import sys
+import tempfile
 
 from common import connect, corrupt_snapshots, execute_and_fetch_all, get_data_path
 import interactive_mg_runner
@@ -68,42 +69,45 @@ def test_recover_snapshot_cures_broken(test_name):
     assert storage_info(cursor)["health"] == "ready"
     interactive_mg_runner.kill_all()
 
-    # Stash a known-good copy of the snapshot outside the data directory before corrupting it.
+    # Stash a known-good copy of the snapshot in a per-invocation directory outside the data
+    # directory before corrupting it, and remove it on every exit.
     snapshot_dir = os.path.join(full_data_directory, "snapshots")
     snapshot_files = [
         os.path.join(snapshot_dir, f) for f in os.listdir(snapshot_dir) if os.path.isfile(os.path.join(snapshot_dir, f))
     ]
     assert len(snapshot_files) == 1, f"Expected exactly one snapshot, got {snapshot_files}"
-    good_snapshot_copy = os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "data", "recover_snapshot_good_copy")
-    shutil.copyfile(snapshot_files[0], good_snapshot_copy)
+    with tempfile.TemporaryDirectory(
+        dir=os.path.join(interactive_mg_runner.BUILD_DIR, "e2e", "data"),
+        prefix="recover_snapshot_good_copy_",
+    ) as staging_dir:
+        good_snapshot_copy = os.path.join(staging_dir, "good_snapshot")
+        shutil.copyfile(snapshot_files[0], good_snapshot_copy)
 
-    # Corrupt the in-place snapshot and restart with the recovery-failure flag -> broken.
-    corrupt_snapshots(full_data_directory)
-    instances["default"]["args"].append("--storage-allow-recovery-failure=true")
-    interactive_mg_runner.start(instances, "default")
+        # Corrupt the in-place snapshot and restart with the recovery-failure flag -> broken.
+        corrupt_snapshots(full_data_directory)
+        instances["default"]["args"].append("--storage-allow-recovery-failure=true")
+        interactive_mg_runner.start(instances, "default")
 
-    cursor = connect(host="localhost", port=7687).cursor()
-    assert storage_info(cursor)["health"] == "broken"
+        cursor = connect(host="localhost", port=7687).cursor()
+        assert storage_info(cursor)["health"] == "broken"
 
-    # Cure the broken database in place with the known-good snapshot copy.
-    execute_and_fetch_all(cursor, f"RECOVER SNAPSHOT '{good_snapshot_copy}'")
+        # Cure the broken database in place with the known-good snapshot copy.
+        execute_and_fetch_all(cursor, f"RECOVER SNAPSHOT '{good_snapshot_copy}'")
 
-    # The data is back and the tenant reports ready.
-    count = execute_and_fetch_all(cursor, "MATCH (n:Node) RETURN count(n)")[0][0]
-    assert count == 5000
-    assert storage_info(cursor)["health"] == "ready"
-    interactive_mg_runner.kill_all()
+        # The data is back and the tenant reports ready.
+        count = execute_and_fetch_all(cursor, "MATCH (n:Node) RETURN count(n)")[0][0]
+        assert count == 5000
+        assert storage_info(cursor)["health"] == "ready"
+        interactive_mg_runner.kill_all()
 
-    # Restart: the cure left the durability directory restart-clean, so the tenant recovers
-    # healthy with the data intact and does not re-enter the broken state.
-    interactive_mg_runner.start(instances, "default")
-    cursor = connect(host="localhost", port=7687).cursor()
-    assert storage_info(cursor)["health"] == "ready"
-    count = execute_and_fetch_all(cursor, "MATCH (n:Node) RETURN count(n)")[0][0]
-    assert count == 5000
-    interactive_mg_runner.stop_all()
-
-    os.remove(good_snapshot_copy)
+        # Restart: the cure left the durability directory restart-clean, so the tenant recovers
+        # healthy with the data intact and does not re-enter the broken state.
+        interactive_mg_runner.start(instances, "default")
+        cursor = connect(host="localhost", port=7687).cursor()
+        assert storage_info(cursor)["health"] == "ready"
+        count = execute_and_fetch_all(cursor, "MATCH (n:Node) RETURN count(n)")[0][0]
+        assert count == 5000
+        interactive_mg_runner.stop_all()
 
 
 if __name__ == "__main__":

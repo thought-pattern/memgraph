@@ -20,6 +20,7 @@ class State(IntEnum):
     READER_READY = 1
     WRITER_READY = 2
     AT_LEAST_ONE_WRITE_DONE = 3
+    FAILED = 4
 
 
 def update_global_state():
@@ -39,76 +40,106 @@ condition = multiprocessing.Condition()
 global_state = multiprocessing.Value("i", State.BEGIN)
 
 
+def mark_failed():
+    global condition
+    global global_state
+
+    with condition:
+        global_state.value = State.FAILED
+        condition.notify_all()
+
+
 def wait_for_state(func):
     global condition
     global global_state
 
     with condition:
-        condition.wait_for(lambda: func(State(global_state.value)))
+        condition.wait_for(lambda: global_state.value == State.FAILED or func(State(global_state.value)))
+        if global_state.value == State.FAILED:
+            raise RuntimeError("Peer operation failed while synchronizing storage-mode test")
         update_global_state()
         condition.notify_all()
 
 
+def wait_for_reader_turn():
+    try:
+        wait_for_state(lambda state: state == State.BEGIN or state == State.AT_LEAST_ONE_WRITE_DONE)
+        wait_for_state(lambda state: state == State.AT_LEAST_ONE_WRITE_DONE)
+    except Exception:
+        mark_failed()
+        raise
+
+
 @mgp.read_proc
 def reset(ctx: mgp.ProcCtx, arg: mgp.Nullable[str] = None):
+    global condition
     global global_state
-    global_state.value = State.BEGIN
+
+    with condition:
+        global_state.value = State.BEGIN
+        condition.notify_all()
 
 
 @mgp.write_proc
 def delete_vertex(ctx: mgp.ProcCtx, node: mgp.Vertex):
-    wait_for_state(lambda state: state == State.READER_READY)
-    ctx.graph.detach_delete_vertex(node)
-    wait_for_state(lambda state: state == state == State.WRITER_READY)
+    try:
+        wait_for_state(lambda state: state == State.READER_READY)
+        ctx.graph.detach_delete_vertex(node)
+        wait_for_state(lambda state: state == State.WRITER_READY)
+    except Exception:
+        mark_failed()
+        raise
 
 
 @mgp.write_proc
 def delete_edge(ctx: mgp.ProcCtx, edge: mgp.Edge) -> mgp.Record():
-    wait_for_state(lambda state: state == State.READER_READY)
-    ctx.graph.delete_edge(edge)
-    wait_for_state(lambda state: state == State.WRITER_READY)
-    return mgp.Record()
+    try:
+        wait_for_state(lambda state: state == State.READER_READY)
+        ctx.graph.delete_edge(edge)
+        wait_for_state(lambda state: state == State.WRITER_READY)
+        return mgp.Record()
+    except Exception:
+        mark_failed()
+        raise
 
 
 @mgp.read_proc
 def pass_node_with_id(ctx: mgp.ProcCtx, node: mgp.Vertex) -> mgp.Record(node=mgp.Vertex, id=int):
-    wait_for_state(lambda state: state == State.BEGIN or state == State.AT_LEAST_ONE_WRITE_DONE)
-    wait_for_state(lambda state: state == State.AT_LEAST_ONE_WRITE_DONE)
-    return mgp.Record(node=node, id=node.id)
+    try:
+        wait_for_reader_turn()
+        return mgp.Record(node=node, id=node.id)
+    except Exception:
+        mark_failed()
+        raise
 
 
 @mgp.function
 def pass_node(ctx: mgp.FuncCtx, node: mgp.Vertex):
-    wait_for_state(lambda state: state == State.BEGIN or state == State.AT_LEAST_ONE_WRITE_DONE)
-    wait_for_state(lambda state: state == State.AT_LEAST_ONE_WRITE_DONE)
+    wait_for_reader_turn()
     return node
 
 
 @mgp.function
 def pass_relationship(ctx: mgp.FuncCtx, relationship: mgp.Edge):
-    wait_for_state(lambda state: state == State.BEGIN or state == State.AT_LEAST_ONE_WRITE_DONE)
-    wait_for_state(lambda state: state == State.AT_LEAST_ONE_WRITE_DONE)
+    wait_for_reader_turn()
     return relationship
 
 
 @mgp.function
 def pass_path(ctx: mgp.FuncCtx, path: mgp.Path):
-    wait_for_state(lambda state: state == State.BEGIN or state == State.AT_LEAST_ONE_WRITE_DONE)
-    wait_for_state(lambda state: state == State.AT_LEAST_ONE_WRITE_DONE)
+    wait_for_reader_turn()
     return path
 
 
 @mgp.function
 def pass_list(ctx: mgp.FuncCtx, list_: mgp.List[mgp.Any]):
-    wait_for_state(lambda state: state == State.BEGIN or state == State.AT_LEAST_ONE_WRITE_DONE)
-    wait_for_state(lambda state: state == State.AT_LEAST_ONE_WRITE_DONE)
+    wait_for_reader_turn()
     return list_
 
 
 @mgp.function
 def pass_map(ctx: mgp.FuncCtx, map_: mgp.Map):
-    wait_for_state(lambda state: state == State.BEGIN or state == State.AT_LEAST_ONE_WRITE_DONE)
-    wait_for_state(lambda state: state == State.AT_LEAST_ONE_WRITE_DONE)
+    wait_for_reader_turn()
     return map_
 
 

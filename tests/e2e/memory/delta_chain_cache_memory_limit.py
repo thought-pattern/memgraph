@@ -51,23 +51,29 @@ def read_after_concurrent_writes(writer_cursor, query, limit_kb):
     # Takes the reader's snapshot, so it has to walk the delta chains of the writes below.
     execute_and_fetch_all(reader_cursor, "MATCH (n) RETURN count(n)")
     execute_and_fetch_all(writer_cursor, f"MATCH (n:L) SET n.p = 'v{limit_kb}', n.q = {limit_kb}")
+    refused = False
     try:
         execute_and_fetch_all(reader_cursor, query.format(limit_kb))
     except mgclient.DatabaseError as e:
         assert "Memory limit exceeded" in str(e), f"limit {limit_kb} KB: unexpected error: {e}"
+        refused = True
     try:
         reader.rollback()
     except mgclient.DatabaseError:
         pass
     reader.close()
+    return refused
 
 
 @pytest.mark.parametrize("query", [READ_QUERY, EDGE_READ_QUERY], ids=["properties_and_labels", "edges_and_degree"])
 def test_delta_chain_cache_survives_query_memory_limit(query):
     writer_cursor = connection().cursor()
+    refusals = 0
     for limit_kb in LIMITS_KB:
-        read_after_concurrent_writes(writer_cursor, query, limit_kb)
+        if read_after_concurrent_writes(writer_cursor, query, limit_kb):
+            refusals += 1
 
+    assert refusals > 0, "Expected at least one memory-limit refusal during the limit sweep"
     assert execute_and_fetch_all(connection().cursor(), "RETURN 1") == [(1,)]
 
 

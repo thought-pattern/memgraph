@@ -36,6 +36,9 @@ class TextSearchEdgeIndex(Workload):
         self._nodes_count = self._size["vertices"]
         self._edges_count = self._size["edges"]
         self._next_edge_id = self._edges_count
+        self._delete_edge_ids = list(range(self._edges_count))
+        random.Random(self.NAME).shuffle(self._delete_edge_ids)
+        self._delete_edge_idx = 0
 
     def indexes_generator(self):
         return [
@@ -70,6 +73,11 @@ class TextSearchEdgeIndex(Workload):
 
     def _get_random_edge(self):
         return random.randint(0, self._edges_count - 1)
+
+    def _next_delete_edge(self):
+        edge_id = self._delete_edge_ids[self._delete_edge_idx]
+        self._delete_edge_idx = (self._delete_edge_idx + 1) % self._edges_count
+        return edge_id
 
     def _get_random_category(self):
         return random.choice(TextSearchEdgeIndex.CATEGORIES)
@@ -163,7 +171,7 @@ class TextSearchEdgeIndex(Workload):
             case GraphVendors.MEMGRAPH:
                 return (
                     "MATCH ()-[e:Edge {id: $id}]->() DELETE e;",
-                    {"id": self._get_random_edge()},
+                    {"id": self._next_delete_edge()},
                 )
             case _:
                 raise Exception(f"Unknown vendor {self._vendor}")

@@ -80,11 +80,7 @@ def test_periodic_commit_acid_guarantee_in_batches(memgraph):
     connection1.commit()
 
     results = list(memgraph.execute_and_fetch("MATCH (n) RETURN n.id as id"))
-    assert len(results) == 4
-    assert results[0]["id"] == 101
-    assert results[1]["id"] == 102
-    assert results[2]["id"] == 5
-    assert results[3]["id"] == 4
+    assert sorted(row["id"] for row in results) == [4, 5, 101, 102]
 
 
 def test_periodic_commit_unique_constraint_violation_does_not_crash(memgraph):

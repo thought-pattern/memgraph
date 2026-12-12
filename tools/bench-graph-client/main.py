@@ -69,9 +69,14 @@ def post_measurement(args):
         except IOError:
             log.error(f"Failed to load {args.benchmark_results_ha_path}.")
 
+    if args.max_retries < 1:
+        raise ValueError(f"--max-retries must be at least 1, got {args.max_retries}")
+
     # The default values should result in a maximum time of about 5 minutes
     sleep_time = 10
     backoff_factor = 1.2
+    req = None
+    last_error = None
     for i in range(args.max_retries):
         try:
             req = requests.post(
@@ -92,12 +97,26 @@ def post_measurement(args):
                 },
                 timeout=3,
             )
-            break
+            if req.status_code == 200:
+                log.info(f"{args.benchmark_name} data sent to " f"{BENCH_GRAPH_SERVER_ENDPOINT}")
+                return
+            last_error = None
+            log.error(f"Failed to upload {args.benchmark_name} data: HTTP {req.status_code}: {req.text}")
         except Exception as e:
+            req = None
+            last_error = e
             log.error(f"Failed to upload {args.benchmark_name} data: {e}")
+        if i + 1 < args.max_retries:
             time.sleep(sleep_time * backoff_factor ** (i + 1))
-    assert req.status_code == 200, f"Uploading {args.benchmark_name} data failed."
-    log.info(f"{args.benchmark_name} data sent to " f"{BENCH_GRAPH_SERVER_ENDPOINT}")
+
+    if last_error is not None:
+        raise RuntimeError(
+            f"Uploading {args.benchmark_name} data failed after {args.max_retries} attempt(s): {last_error}"
+        ) from last_error
+    raise RuntimeError(
+        f"Uploading {args.benchmark_name} data failed after {args.max_retries} attempt(s): "
+        f"HTTP {req.status_code}: {req.text}"
+    )
 
 
 if __name__ == "__main__":

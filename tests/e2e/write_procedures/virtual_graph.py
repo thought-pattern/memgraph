@@ -122,6 +122,30 @@ class TestVirtualEdgesWithProcedures:
         assert by_person["A1"] == by_person["A2"], "A1 and A2 both in eng → same community"
         assert by_person["A1"] != by_person["A3"], "A3 in sales → different community"
 
+        edge_results = execute_and_fetch_all(
+            cursor,
+            """
+            MATCH p=(a:Person)-[:WORKS_AT]->(:Company)<-[:WORKS_AT]-(b:Person)
+            WHERE id(a) < id(b)
+            WITH derive(p, {
+                virtualEdgeType: 'COLLEAGUES',
+                relationshipProperties: {strength: 1},
+                sourceNodeLabels: ['Employee'],
+                targetNodeLabels: ['Employee'],
+                sourceNodeProperties: {name: a.name, dept: a.dept},
+                targetNodeProperties: {name: b.name, dept: b.dept}
+            }) AS subgraph
+            UNWIND subgraph.edges AS e
+            RETURN type(e) AS edge_type, e.strength AS strength, startNode(e).name AS src, endNode(e).name AS dst;
+            """,
+        )
+
+        assert len(edge_results) == 3
+        assert all(edge_type == "COLLEAGUES" for edge_type, _, _, _ in edge_results)
+        assert all(strength == 1 for _, strength, _, _ in edge_results)
+        colleague_pairs = {tuple(sorted((src, dst))) for _, _, src, dst in edge_results}
+        assert colleague_pairs == {("A1", "A2"), ("A1", "A3"), ("A2", "A3")}
+
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-rA"]))

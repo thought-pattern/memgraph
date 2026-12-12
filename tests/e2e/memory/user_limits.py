@@ -11,6 +11,7 @@
 
 from functools import partial
 import os
+import re
 import sys
 
 from common import *
@@ -147,6 +148,21 @@ def show_roles_for_profile_func(cursor, profilename):
         return set(execute_and_fetch_all(cursor, f"SHOW ROLES FOR PROFILE {profilename};"))
 
     return func
+
+
+def _parse_size_bytes(size_str):
+    assert isinstance(size_str, str), f"Expected readable size string, got: {size_str!r}"
+    match = re.match(r"^(\d+(?:\.\d+)?)\s*(B|KiB|MiB|GiB|TiB)$", size_str.strip())
+    assert match is not None, f"Unrecognized size reading: {size_str!r}"
+    units = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3, "TiB": 1024**4}
+    return float(match.group(1)) * units[match.group(2)]
+
+
+def _assert_positive_transactions_memory(result, message):
+    rows = {row[0]: row[1] for row in result}
+    assert "transactions_memory" in rows, f"Missing transactions_memory row in: {result}"
+    memory_usage = rows["transactions_memory"]
+    assert memory_usage is not None and _parse_size_bytes(memory_usage) > 0, f"{message}, got: {memory_usage!r}"
 
 
 def show_resource_usage_func(cursor, user):
@@ -578,12 +594,7 @@ def test_user_profile_explicit_tx_memory_tracking(connection, test_name):
 
     # Check memory usage increased
     result = execute_and_fetch_all(cursor_main, "SHOW RESOURCE USAGE FOR tracking_user1")
-    memory_usage = None
-    for row in result:
-        if row[0] == "transactions_memory":
-            memory_usage = row[1]
-            break
-    assert memory_usage != "0B", f"Memory usage should increase, got: {memory_usage}"
+    _assert_positive_transactions_memory(result, "Memory usage should increase")
 
     # Commit transaction
     connection_user1_tx.commit()
@@ -597,18 +608,17 @@ def test_user_profile_explicit_tx_memory_tracking(connection, test_name):
     )
 
     # Try to exceed memory limit with large data creation
-    try:
+    with pytest.raises(mgclient.DatabaseError) as exc:
         # Create a large number of nodes to exceed 50MB limit
         for i in range(10000):
             execute_and_fetch_all(
                 connection_user1_limit.cursor(), f"CREATE (n:BigNode {{id: {i}, data: '{'x' * 1000}'}})"
             )
-        # If we get here, the limit wasn't enforced
-        assert False, "Memory limit should have been exceeded and transaction aborted"
-    except Exception as e:
-        # Expected behavior - transaction should be aborted due to memory limit
-        print(f"Expected memory limit enforcement: {e}")
-        connection_user1_limit.rollback()
+    assert "user memory limit exceeded" in str(exc.value).lower(), (
+        f"Expected user memory limit enforcement error, got: {exc.value}"
+    )
+    print(f"Expected memory limit enforcement: {exc.value}")
+    connection_user1_limit.rollback()
 
     # Test multiple explicit transactions by same user
     connection_user1_multi1 = connect_no_autocommit(
@@ -624,12 +634,7 @@ def test_user_profile_explicit_tx_memory_tracking(connection, test_name):
 
     # Check combined memory usage
     result = execute_and_fetch_all(cursor_main, "SHOW RESOURCE USAGE FOR tracking_user1")
-    memory_usage = None
-    for row in result:
-        if row[0] == "transactions_memory":
-            memory_usage = row[1]
-            break
-    assert memory_usage != "0B", f"Combined memory usage should be tracked, got: {memory_usage}"
+    _assert_positive_transactions_memory(result, "Combined memory usage should be tracked")
 
     # Commit both transactions
     connection_user1_multi1.commit()

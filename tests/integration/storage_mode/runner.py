@@ -42,19 +42,39 @@ def prepare_memgraph(memgraph_args):
         memgraph_args = memgraph_args + ["--metrics-format=OpenMetrics"]
     memgraph_args = memgraph_args + PORT_ARGS
     memgraph = subprocess.Popen(list(map(str, memgraph_args)))
-    time.sleep(0.1)
-    assert memgraph.poll() is None, "Memgraph process died prematurely!"
-    wait_for_server(BOLT_PORT)
+    try:
+        time.sleep(0.1)
+        assert memgraph.poll() is None, "Memgraph process died prematurely!"
+        wait_for_server(BOLT_PORT)
+    except BaseException:
+        cleanup_memgraph(memgraph)
+        raise
     return memgraph
+
+
+def cleanup_memgraph(memgraph):
+    if memgraph is None or memgraph.poll() is not None:
+        return
+    memgraph.terminate()
+    try:
+        memgraph.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        memgraph.kill()
+        memgraph.wait()
 
 
 def terminate_memgraph(memgraph):
     pid = memgraph.pid
     try:
         os.kill(pid, SIGNAL_SIGTERM)
-    except os.OSError:
+    except OSError:
         assert False, "Memgraph process didn't exit cleanly!"
-    memgraph.wait(timeout=30)
+    try:
+        memgraph.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        memgraph.kill()
+        memgraph.wait()
+        raise
 
 
 def execute_tester(
@@ -75,134 +95,135 @@ def execute_test_analytical_mode(memgraph_binary: str, tester_binary: str) -> No
     def execute_queries(queries):
         return execute_tester(tester_binary, queries, should_fail=False, check_failure=True, username="", password="")
 
-    storage_directory = tempfile.TemporaryDirectory()
-    memgraph = prepare_memgraph([memgraph_binary, "--data-directory", storage_directory.name])
+    with tempfile.TemporaryDirectory() as storage_directory:
+        memgraph = None
+        try:
+            memgraph = prepare_memgraph([memgraph_binary, "--data-directory", storage_directory])
 
-    print("\033[1;36m~~ Starting creating & loading snapshot test ~~\033[0m")
+            print("\033[1;36m~~ Starting creating & loading snapshot test ~~\033[0m")
 
-    execute_queries(["STORAGE MODE IN_MEMORY_ANALYTICAL"])
+            execute_queries(["STORAGE MODE IN_MEMORY_ANALYTICAL"])
 
-    # Prepare all nodes
-    execute_queries(node_queries)
+            # Prepare all nodes
+            execute_queries(node_queries)
 
-    # Prepare all edges
-    execute_queries(edge_queries)
+            # Prepare all edges
+            execute_queries(edge_queries)
 
-    execute_queries(["CREATE SNAPSHOT;"])
+            execute_queries(["CREATE SNAPSHOT;"])
 
-    print("\033[1;36m~~ Created snapshot ~~\033[0m\n")
+            print("\033[1;36m~~ Created snapshot ~~\033[0m\n")
 
-    # Shutdown the memgraph binary with wait
-    terminate_memgraph(memgraph)
+            # Shutdown the memgraph binary with wait
+            terminate_memgraph(memgraph)
+            memgraph = None
 
-    # Start the memgraph binary
-    memgraph = prepare_memgraph(
-        [memgraph_binary, "--data-directory", storage_directory.name, "--data-recovery-on-startup=true"]
-    )
+            # Start the memgraph binary
+            memgraph = prepare_memgraph(
+                [memgraph_binary, "--data-directory", storage_directory, "--data-recovery-on-startup=true"]
+            )
 
-    execute_queries(assertion_queries)
+            execute_queries(assertion_queries)
 
-    pid = memgraph.pid
-    try:
-        os.kill(pid, SIGNAL_SIGTERM)
-    except os.OSError:
-        assert False, "Memgraph process didn't exit cleanly!"
-    memgraph.wait(timeout=30)
+            terminate_memgraph(memgraph)
+            memgraph = None
+        finally:
+            cleanup_memgraph(memgraph)
 
 
 def execute_test_switch_analytical_transactional(memgraph_binary: str, tester_binary: str) -> None:
     def execute_queries(queries):
         return execute_tester(tester_binary, queries, should_fail=False, check_failure=True, username="", password="")
 
-    storage_directory = tempfile.TemporaryDirectory()
+    with tempfile.TemporaryDirectory() as storage_directory:
+        memgraph = None
+        try:
+            # Start the memgraph binary
+            memgraph = prepare_memgraph([memgraph_binary, "--data-directory", storage_directory])
 
-    # Start the memgraph binary
-    memgraph = prepare_memgraph([memgraph_binary, "--data-directory", storage_directory.name])
+            print("\033[1;36m~~ Starting switch storage modes test ~~\033[0m")
 
-    print("\033[1;36m~~ Starting switch storage modes test ~~\033[0m")
+            # switch to IN_MEMORY_ANALYTICAL
+            execute_queries(["STORAGE MODE IN_MEMORY_ANALYTICAL"])
 
-    # switch to IN_MEMORY_ANALYTICAL
-    execute_queries(["STORAGE MODE IN_MEMORY_ANALYTICAL"])
+            # Prepare all nodes
+            execute_queries(node_queries)
 
-    # Prepare all nodes
-    execute_queries(node_queries)
+            # switch back to IN_MEMORY_TRANSACTIONAL
+            execute_queries(["STORAGE MODE IN_MEMORY_TRANSACTIONAL"])
 
-    # switch back to IN_MEMORY_TRANSACTIONAL
-    execute_queries(["STORAGE MODE IN_MEMORY_TRANSACTIONAL"])
+            # Prepare all edges
+            execute_queries(edge_queries)
 
-    # Prepare all edges
-    execute_queries(edge_queries)
+            execute_queries(["CREATE SNAPSHOT;"])
 
-    execute_queries(["CREATE SNAPSHOT;"])
+            print("\033[1;36m~~ Created snapshot ~~\033[0m\n")
 
-    print("\033[1;36m~~ Created snapshot ~~\033[0m\n")
+            print("\033[1;36m~~ Terminating memgraph ~~\033[0m\n")
 
-    print("\033[1;36m~~ Terminating memgraph ~~\033[0m\n")
+            # Shutdown the memgraph binary with wait
+            terminate_memgraph(memgraph)
+            memgraph = None
 
-    # Shutdown the memgraph binary with wait
-    terminate_memgraph(memgraph)
+            print("\033[1;36m~~ Starting memgraph with snapshot recovery ~~\033[0m\n")
 
-    print("\033[1;36m~~ Starting memgraph with snapshot recovery ~~\033[0m\n")
+            memgraph = prepare_memgraph(
+                [memgraph_binary, "--data-directory", storage_directory, "--data-recovery-on-startup=true"]
+            )
 
-    memgraph = prepare_memgraph(
-        [memgraph_binary, "--data-directory", storage_directory.name, "--data-recovery-on-startup=true"]
-    )
+            execute_queries(assertion_queries)
 
-    execute_queries(assertion_queries)
-
-    print("\033[1;36m~~ Terminating memgraph ~~\033[0m\n")
-    pid = memgraph.pid
-    try:
-        os.kill(pid, SIGNAL_SIGTERM)
-    except os.OSError:
-        assert False, "Memgraph process didn't exit cleanly!"
-    memgraph.wait(timeout=30)
+            print("\033[1;36m~~ Terminating memgraph ~~\033[0m\n")
+            terminate_memgraph(memgraph)
+            memgraph = None
+        finally:
+            cleanup_memgraph(memgraph)
 
 
 def execute_test_switch_transactional_analytical(memgraph_binary: str, tester_binary: str) -> None:
     def execute_queries(queries):
         return execute_tester(tester_binary, queries, should_fail=False, check_failure=True, username="", password="")
 
-    storage_directory = tempfile.TemporaryDirectory()
+    with tempfile.TemporaryDirectory() as storage_directory:
+        memgraph = None
+        try:
+            # Start the memgraph binary
+            memgraph = prepare_memgraph([memgraph_binary, "--data-directory", storage_directory])
 
-    # Start the memgraph binary
-    memgraph = prepare_memgraph([memgraph_binary, "--data-directory", storage_directory.name])
+            print("\033[1;36m~~ Starting switch storage modes test ~~\033[0m")
 
-    print("\033[1;36m~~ Starting switch storage modes test ~~\033[0m")
+            # Prepare all nodes
+            execute_queries(node_queries)
 
-    # Prepare all nodes
-    execute_queries(node_queries)
+            # switch to IN_MEMORY_ANALYTICAL
+            execute_queries(["STORAGE MODE IN_MEMORY_ANALYTICAL"])
 
-    # switch to IN_MEMORY_ANALYTICAL
-    execute_queries(["STORAGE MODE IN_MEMORY_ANALYTICAL"])
+            # Prepare all edges
+            execute_queries(edge_queries)
 
-    # Prepare all edges
-    execute_queries(edge_queries)
+            execute_queries(["CREATE SNAPSHOT;"])
 
-    execute_queries(["CREATE SNAPSHOT;"])
+            print("\033[1;36m~~ Created snapshot ~~\033[0m\n")
 
-    print("\033[1;36m~~ Created snapshot ~~\033[0m\n")
+            print("\033[1;36m~~ Terminating memgraph ~~\033[0m\n")
 
-    print("\033[1;36m~~ Terminating memgraph ~~\033[0m\n")
+            # Shutdown the memgraph binary with wait
+            terminate_memgraph(memgraph)
+            memgraph = None
 
-    # Shutdown the memgraph binary with wait
-    terminate_memgraph(memgraph)
+            print("\033[1;36m~~ Starting memgraph with snapshot recovery ~~\033[0m\n")
 
-    print("\033[1;36m~~ Starting memgraph with snapshot recovery ~~\033[0m\n")
+            memgraph = prepare_memgraph(
+                [memgraph_binary, "--data-directory", storage_directory, "--data-recovery-on-startup=true"]
+            )
 
-    memgraph = prepare_memgraph(
-        [memgraph_binary, "--data-directory", storage_directory.name, "--data-recovery-on-startup=true"]
-    )
+            execute_queries(assertion_queries)
 
-    execute_queries(assertion_queries)
-
-    print("\033[1;36m~~ Terminating memgraph ~~\033[0m\n")
-    pid = memgraph.pid
-    try:
-        os.kill(pid, SIGNAL_SIGTERM)
-    except os.OSError:
-        assert False, "Memgraph process didn't exit cleanly!"
-    memgraph.wait(timeout=30)
+            print("\033[1;36m~~ Terminating memgraph ~~\033[0m\n")
+            terminate_memgraph(memgraph)
+            memgraph = None
+        finally:
+            cleanup_memgraph(memgraph)
 
 
 if __name__ == "__main__":

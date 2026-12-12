@@ -106,7 +106,12 @@ def main():
         )
         edge_count = result[0]["cnt"] if result else 0
 
-        print(f"\nFinal counts: {node_count:,} nodes, {edge_count:,} edges")
+        expected_nodes = NUM_NODES
+        expected_edges = NUM_NODES * (NUM_NODES - 1) // 2
+        print(
+            f"\nFinal counts: {node_count:,} nodes (expected {expected_nodes:,}), "
+            f"{edge_count:,} edges (expected {expected_edges:,})"
+        )
 
         print("\nWaiting 30 seconds before final verification...")
         time.sleep(30)
@@ -114,7 +119,14 @@ def main():
         print("\nFinal replica status:")
         monitor.show_replicas()
 
-        ok = monitor.verify_all_ready() and monitor.verify_instances_up()
+        counts_ok = node_count == expected_nodes and edge_count == expected_edges
+        if not counts_ok:
+            print(
+                f"ERROR: Count mismatch — got {node_count:,} nodes and {edge_count:,} edges, "
+                f"expected {expected_nodes:,} nodes and {expected_edges:,} edges"
+            )
+
+        ok = counts_ok and monitor.verify_all_ready() and monitor.verify_instances_up()
         if not ok:
             sys.exit(1)
         print("Workload completed successfully!")

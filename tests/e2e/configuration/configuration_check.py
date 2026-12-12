@@ -31,7 +31,9 @@ def test_does_default_config_match():
         use the DEFINE_HIDDEN_* macro instead of DEFINE_* to
         prevent SHOW CONFIG from returning it.
     """
-    assert len(config) == len(default_config.startup_config_dict), define_msg
+    returned_names = [flag[0] for flag in config]
+    assert len(returned_names) == len(set(returned_names)), f"Duplicate flags in SHOW CONFIG: {returned_names}"
+    assert set(returned_names) == set(default_config.startup_config_dict.keys()), define_msg
 
     for flag in config:
         flag_name = flag[0]

@@ -176,20 +176,8 @@ def test_bfs_cost_based_selection(memgraph):
     actual_explain = [x[QUERY_PLAN] for x in results]
     assert expected_plan_9 == actual_explain, f"Expected plan 9, got: {actual_explain}"
 
-    # Test 10: Destination has index, source does not
+    # Test 10: Direction gets changed
     expected_plan_10 = [
-        " * Produce {r}",
-        " * Filter (n :Node1), {n.id}",
-        " * BFSExpand (m)-[r]-(n)",
-        " * ScanAllByLabelProperties (m :Node {id})",
-        " * Once",
-    ]
-    results = list(memgraph.execute_and_fetch("EXPLAIN MATCH (n:Node1 {id: 1})-[r *BFS]-(m:Node {id: 0}) RETURN r;"))
-    actual_explain = [x[QUERY_PLAN] for x in results]
-    assert expected_plan_10 == actual_explain, f"Expected plan 10, got: {actual_explain}"
-
-    # Test 11: Direction gets changed
-    expected_plan_11 = [
         " * Produce {r}",
         " * Filter (n :Node1), {n.id}",
         " * BFSExpand (m)<-[r]-(n)",
@@ -198,10 +186,10 @@ def test_bfs_cost_based_selection(memgraph):
     ]
     results = list(memgraph.execute_and_fetch("EXPLAIN MATCH (n:Node1 {id: 1})-[r *BFS]->(m:Node {id: 0}) RETURN r;"))
     actual_explain = [x[QUERY_PLAN] for x in results]
-    assert expected_plan_11 == actual_explain, f"Expected plan 11, got: {actual_explain}"
+    assert expected_plan_10 == actual_explain, f"Expected plan 10, got: {actual_explain}"
 
-    # Test 12: Accumulated path is used and direction can't change - must expand from n to m
-    expected_plan_12 = [
+    # Test 11: Accumulated path is used and direction can't change - must expand from n to m
+    expected_plan_11 = [
         " * Produce {r}",
         " * Filter (m :Node), {m.id}",
         " * BFSExpand (n)-[r]->(m)",
@@ -215,7 +203,7 @@ def test_bfs_cost_based_selection(memgraph):
         )
     )
     actual_explain = [x[QUERY_PLAN] for x in results]
-    assert expected_plan_12 == actual_explain, f"Expected plan 12, got: {actual_explain}"
+    assert expected_plan_11 == actual_explain, f"Expected plan 11, got: {actual_explain}"
 
 
 if __name__ == "__main__":

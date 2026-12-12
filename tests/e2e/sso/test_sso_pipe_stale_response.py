@@ -18,6 +18,7 @@ import time
 from common import get_data_path, get_logs_path
 import interactive_mg_runner
 from neo4j import Auth, GraphDatabase
+import neo4j.exceptions
 import pytest
 
 interactive_mg_runner.SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
@@ -103,12 +104,18 @@ def test_second_connection_gets_correct_user_after_first_times_out():
     delay_token = base64.b64encode(b"delay_then_anthony").decode("utf-8")
     auth_delay = Auth(scheme="saml-entra-id", credentials=delay_token, principal="")
 
-    try:
+    t0 = time.monotonic()
+    with pytest.raises(
+        (neo4j.exceptions.ServiceUnavailable, neo4j.exceptions.ClientError),
+        match="Authentication failure",
+    ):
         with GraphDatabase.driver(MG_URI, auth=auth_delay) as client:
             client.verify_connectivity()
-    except Exception:
-        # First connection may fail (timeout) or succeed after drain; both are ok
-        pass
+    elapsed = time.monotonic() - t0
+    assert elapsed >= AUTH_MODULE_TIMEOUT_MS / 1000 * 0.8, (
+        f"Delayed SSO login failed too quickly ({elapsed:.3f}s); expected it to hit "
+        f"the {AUTH_MODULE_TIMEOUT_MS}ms auth module timeout."
+    )
 
     # Second connection: different user. Without the drain fix we would read the
     # first response (anthony) from the pipe and get the wrong user.

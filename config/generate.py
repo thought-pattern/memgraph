@@ -90,8 +90,35 @@ def split_macro_args(arg_str):
     return args
 
 
-def normalize_default_value(flag_type, raw_expr):
+def resolve_cpp_constant(ident, file_text):
+    if not file_text:
+        return None
+    decl_m = re.search(
+        rf"(?m)^[ \t]*(?:(?:inline|static)\s+)*(?:constexpr|const)\s+[^\n;=(){{}}]*?\b{re.escape(ident)}\b\s*(?:=\s*([^;\n]+)|\{{\s*([^}}\n]+)\s*\}})\s*;",
+        file_text,
+    )
+    if decl_m:
+        expr = decl_m.group(1) if decl_m.group(1) is not None else decl_m.group(2)
+        expr = re.sub(r"//.*$", "", expr)
+        expr = re.sub(r"/\*.*?\*/", "", expr)
+        return expr.strip()
+    define_m = re.search(rf"(?m)^[ \t]*#[ \t]*define[ \t]+{re.escape(ident)}[ \t]+([^\n]+)", file_text)
+    if define_m:
+        expr = re.sub(r"//.*$", "", define_m.group(1))
+        expr = re.sub(r"/\*.*?\*/", "", expr)
+        return expr.strip()
+    return None
+
+
+def normalize_default_value(flag_type, raw_expr, file_text="", seen=None):
     cleaned = raw_expr.strip()
+    if file_text and re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", cleaned) and cleaned not in ("true", "false"):
+        seen_ids = set() if seen is None else set(seen)
+        if cleaned not in seen_ids:
+            resolved = resolve_cpp_constant(cleaned, file_text)
+            if resolved is not None:
+                seen_ids.add(cleaned)
+                return normalize_default_value(flag_type, resolved, file_text, seen_ids)
     if flag_type == "bool":
         if cleaned in ("true", "1"):
             return "true"
@@ -100,7 +127,7 @@ def normalize_default_value(flag_type, raw_expr):
         return cleaned.lower()
     if flag_type == "string":
         if '"' in cleaned:
-            return parse_cpp_string_literals(cleaned)
+            return parse_cpp_string_literals(cleaned, file_text)
         return ""
     # Strip C++ integer/float literal suffixes and digit separators (e.g. 100'000ULL, 0.5f).
     cleaned = cleaned.replace("'", "")
@@ -171,7 +198,7 @@ def extract_flags_from_sources(source_dir):
             ret[name_tok] = {
                 "name": name_tok,
                 "meaning": parse_cpp_string_literals(help_tok, text),
-                "default": normalize_default_value(flag_type, default_tok),
+                "default": normalize_default_value(flag_type, default_tok, text),
                 "type": flag_type,
                 "override": False,
             }

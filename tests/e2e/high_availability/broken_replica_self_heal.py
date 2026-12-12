@@ -198,6 +198,16 @@ def tenant_vertex_count(cursor):
     return execute_and_fetch_all(cursor, "MATCH (n) RETURN count(n)")[0][0]
 
 
+def tenant_node_ids(cursor):
+    execute_and_fetch_all(cursor, f"USE DATABASE {TENANT}")
+    return [row[0] for row in execute_and_fetch_all(cursor, "MATCH (n:Node) RETURN n.id ORDER BY n.id")]
+
+
+def tenant_heal_count(cursor):
+    execute_and_fetch_all(cursor, f"USE DATABASE {TENANT}")
+    return execute_and_fetch_all(cursor, "MATCH (n:Heal) RETURN count(n)")[0][0]
+
+
 @pytest.mark.parametrize("recovery_path", ["snapshot", "wal"])
 def test_broken_replica_tenant_self_heals_from_main(test_name, recovery_path):
     # 1. Bring up a coordinator-managed cluster: instance_3 (7687) MAIN, instance_1 (7688) and
@@ -258,13 +268,26 @@ def test_broken_replica_tenant_self_heals_from_main(test_name, recovery_path):
         os.makedirs(wal_dir, exist_ok=True)
     corrupt_snapshots(tenant_dir)
 
-    # 4: restart instance_1 with the recovery-failure flag so the corrupted tenant boots broken
-    #    instead of crashing the whole instance.
+    # 4: unregister instance_1 before restarting it so the main cannot heal it before we observe
+    #    the broken startup state. Restart instance_1 with the recovery-failure flag so the
+    #    corrupted tenant boots broken instead of crashing the whole instance.
+    execute_and_fetch_all(coord_cursor, "UNREGISTER INSTANCE instance_1")
     instances["instance_1"]["args"].append("--storage-allow-recovery-failure=true")
     interactive_mg_runner.start(instances, "instance_1")
 
-    # 5a: the main is unaffected.
+    # 5a: confirm instance_1 booted with broken_db broken (and memgraph healthy) before allowing
+    #     repair to proceed, and that the main is unaffected.
+    instance_1_cursor = connect(host="localhost", port=7688).cursor()
+    assert tenant_health(instance_1_cursor).get(TENANT) == "broken"
+    assert tenant_health(instance_1_cursor).get("memgraph") == "ready"
     assert tenant_health(main_cursor).get(TENANT) == "ready"
+
+    # Re-register instance_1 so the main can detect it is behind and drive recovery.
+    execute_and_fetch_all(
+        coord_cursor,
+        "REGISTER INSTANCE instance_1 WITH CONFIG {'bolt_server': 'localhost:7688', 'management_server': 'localhost:10011', 'replication_server': 'localhost:10001'};",
+    )
+    mg_sleep_and_assert(expected_data_on_coord, partial(show_instances, coord_cursor))
 
     # Drive the main to replicate broken_db again. After instance_1 restarts, its broken_db is
     # broken and reports commit-ts 0 with a fresh epoch; the next replicated transaction makes the
@@ -276,24 +299,29 @@ def test_broken_replica_tenant_self_heals_from_main(test_name, recovery_path):
     # the healed replica must converge to.
     execute_and_fetch_all(main_cursor, f"USE DATABASE {TENANT}")
 
-    instance_1_cursor = connect(host="localhost", port=7688).cursor()
-
     def nudge_and_check_healed():
         # A SYNC replica that is mid-recovery does not fail the commit: the write lands on the main and the
         # replica that could not be reached is only reported through a notification.
         execute_and_fetch_all(main_cursor, "CREATE (:Heal)")
-        return tenant_health(instance_1_cursor).get(TENANT)
+        return tenant_health(connect(host="localhost", port=7688).cursor()).get(TENANT)
 
-    # 5b: the replica self-heals to `ready`.
+    # 5b: the replica self-heals from `broken` to `ready`.
     mg_sleep_and_assert("ready", nudge_and_check_healed, max_duration=120, time_between_attempt=2)
 
-    # 5c: the healed replica serves the tenant's data. It must converge to whatever the main holds
-    #     for broken_db (the original NUM_NODES nodes plus however many :Heal nodes were written to
-    #     trigger the heal).
+    # 5c: the healed replica serves the tenant's data. Verify the original :Node identifiers
+    #     separately from the :Heal recovery-trigger writes so extra trigger writes cannot mask
+    #     missing original records.
     instance_1_cursor = connect(host="localhost", port=7688).cursor()
     main_broken_db_count = tenant_vertex_count(main_cursor)
-    assert main_broken_db_count >= NUM_NODES
+    main_heal_count = tenant_heal_count(main_cursor)
+    expected_node_ids = list(range(1, NUM_NODES + 1))
+    assert main_heal_count >= 1
+    assert main_broken_db_count == NUM_NODES + main_heal_count
+    assert tenant_node_ids(main_cursor) == expected_node_ids
+
     mg_sleep_and_assert(main_broken_db_count, partial(tenant_vertex_count, instance_1_cursor))
+    mg_sleep_and_assert(main_heal_count, partial(tenant_heal_count, instance_1_cursor))
+    assert tenant_node_ids(instance_1_cursor) == expected_node_ids
 
     # The default tenant was never affected on the healed replica.
     assert tenant_health(connect(host="localhost", port=7688).cursor()).get("memgraph") == "ready"

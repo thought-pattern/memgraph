@@ -46,7 +46,7 @@ Usage::
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import logging
 import sys
 import threading
@@ -134,7 +134,7 @@ def _run(session, query: str) -> list[dict]:
     return data
 
 
-def _run_system_query(driver, query: str) -> float:
+def _run_system_query(driver, query: str, on_attempt_start=None, on_attempt_end=None) -> float:
     """Execute a system query, retrying only on concurrent-system-query rejection.
 
     Memgraph serializes system queries (CREATE/DROP DATABASE) globally.  When
@@ -152,6 +152,8 @@ def _run_system_query(driver, query: str) -> float:
     deadline = time.monotonic() + SYSTEM_QUERY_RETRY_TIMEOUT_S
     while True:
         t0 = time.monotonic()
+        if on_attempt_start is not None:
+            on_attempt_start(t0)
         try:
             with driver.session() as sess:
                 _run(sess, query)
@@ -171,6 +173,9 @@ def _run_system_query(driver, query: str) -> float:
                 time.sleep(SYSTEM_QUERY_RETRY_S)
             else:
                 raise
+        finally:
+            if on_attempt_end is not None:
+                on_attempt_end()
 
 
 # ---------------------------------------------------------------------------
@@ -252,6 +257,44 @@ class _ControlThread:
 # ---------------------------------------------------------------------------
 
 
+def _make_supervisor_state() -> dict:
+    return {
+        "lock": threading.Lock(),
+        "stop": threading.Event(),
+        "active_pins": {},
+        "active_drops": {},
+    }
+
+
+def _release_all_pins(state: dict) -> int:
+    with state["lock"]:
+        pins = list(state["active_pins"].values())
+        state["active_pins"].clear()
+    for pin_sess, pin_drv in pins:
+        try:
+            pin_sess.close()
+        except Exception:
+            pass
+        try:
+            pin_drv.close()
+        except Exception:
+            pass
+    return len(pins)
+
+
+def _check_drop_stalls(state: dict) -> Optional[str]:
+    now = time.monotonic()
+    with state["lock"]:
+        for wid, (name, started_at) in state["active_drops"].items():
+            age = now - started_at
+            if age > DROP_FORCE_MAX_LATENCY_S:
+                return (
+                    f"worker-{wid} DROP DATABASE {name} FORCE stalled for {age:.1f}s "
+                    f"> {DROP_FORCE_MAX_LATENCY_S}s; instance blocked on the pin"
+                )
+    return None
+
+
 def _worker_iteration(
     worker_id: int,
     rep: int,
@@ -260,6 +303,7 @@ def _worker_iteration(
     username: str,
     password: str,
     ssl: bool,
+    supervisor_state: Optional[dict] = None,
 ) -> float:
     """Perform one CREATE / pin / DROP-FORCE / release cycle.
 
@@ -286,6 +330,9 @@ def _worker_iteration(
     # — remains live while we issue the DROP below.
     pin_drv = _make_driver(endpoint, username, password, ssl)
     pin_sess = pin_drv.session()
+    if supervisor_state is not None:
+        with supervisor_state["lock"]:
+            supervisor_state["active_pins"][worker_id] = (pin_sess, pin_drv)
     drop_latency: float = 0.0
     try:
         _run(pin_sess, f"USE DATABASE {name}")
@@ -297,7 +344,22 @@ def _worker_iteration(
         # _run_system_query retries concurrent-system-query rejections and
         # returns only the latency of the single ACCEPTED attempt — backoff
         # sleep time is excluded so the assertion below stays meaningful.
-        drop_latency = _run_system_query(admin_drv, f"DROP DATABASE {name} FORCE")
+        def _on_drop_start(t0: float) -> None:
+            if supervisor_state is not None:
+                with supervisor_state["lock"]:
+                    supervisor_state["active_drops"][worker_id] = (name, t0)
+
+        def _on_drop_end() -> None:
+            if supervisor_state is not None:
+                with supervisor_state["lock"]:
+                    supervisor_state["active_drops"].pop(worker_id, None)
+
+        drop_latency = _run_system_query(
+            admin_drv,
+            f"DROP DATABASE {name} FORCE",
+            on_attempt_start=_on_drop_start,
+            on_attempt_end=_on_drop_end,
+        )
         log.debug(
             "[worker-%d rep-%d] DROP FORCE returned in %.3fs (pin still held)",
             worker_id,
@@ -317,6 +379,10 @@ def _worker_iteration(
 
     finally:
         # Always release the pin regardless of outcome.
+        if supervisor_state is not None:
+            with supervisor_state["lock"]:
+                supervisor_state["active_pins"].pop(worker_id, None)
+                supervisor_state["active_drops"].pop(worker_id, None)
         try:
             pin_sess.close()
         except Exception:
@@ -336,6 +402,7 @@ def _worker(
     username: str,
     password: str,
     ssl: bool,
+    supervisor_state: Optional[dict] = None,
 ) -> list[float]:
     """Run *repetition_count* CREATE/pin/DROP-FORCE cycles.
 
@@ -345,8 +412,10 @@ def _worker(
     latencies: list[float] = []
     try:
         for rep in range(repetition_count):
+            if supervisor_state is not None and supervisor_state["stop"].is_set():
+                break
             log.info("[worker-%d] iteration %d / %d", worker_id, rep + 1, repetition_count)
-            drop_lat = _worker_iteration(worker_id, rep, admin_drv, endpoint, username, password, ssl)
+            drop_lat = _worker_iteration(worker_id, rep, admin_drv, endpoint, username, password, ssl, supervisor_state)
             latencies.append(drop_lat)
     finally:
         admin_drv.close()
@@ -420,7 +489,12 @@ def _parse_args():
         choices=["DEBUG", "INFO", "WARNING", "ERROR"],
         help="Logging verbosity (default: INFO)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.worker_count <= 0:
+        parser.error("--worker-count must be a positive integer")
+    if args.repetition_count <= 0:
+        parser.error("--repetition-count must be a positive integer")
+    return args
 
 
 # ---------------------------------------------------------------------------
@@ -476,41 +550,65 @@ def main() -> None:
     all_drop_latencies: list[float] = []
     first_worker_error: Optional[str] = None
 
-    with ThreadPoolExecutor(max_workers=args.worker_count, thread_name_prefix="df-worker") as pool:
+    supervisor = _make_supervisor_state()
+    stalled = False
+    pool = ThreadPoolExecutor(max_workers=args.worker_count, thread_name_prefix="df-worker")
+    try:
         futures = {
-            pool.submit(_worker, wid, args.repetition_count, endpoint, username, password, ssl): wid
+            pool.submit(_worker, wid, args.repetition_count, endpoint, username, password, ssl, supervisor): wid
             for wid in range(args.worker_count)
         }
-        for future in as_completed(futures):
-            wid = futures[future]
-            # Check control-thread health while draining completed futures.
-            stale = ctrl.check_staleness()
-            if stale and first_worker_error is None:
-                first_worker_error = stale
-            try:
-                latencies = future.result()
-                all_drop_latencies.extend(latencies)
-                log.info(
-                    "[worker-%d] finished: %d drop(s), max_lat=%.3fs",
-                    wid,
-                    len(latencies),
-                    max(latencies, default=0.0),
-                )
-            except AssertionError as exc:
-                log.error("[worker-%d] ASSERTION FAILURE: %s", wid, exc)
-                if first_worker_error is None:
-                    first_worker_error = str(exc)
-            except Exception as exc:
-                log.error("[worker-%d] UNEXPECTED EXCEPTION: %s", wid, exc)
-                if first_worker_error is None:
-                    first_worker_error = f"worker-{wid} raised: {exc}"
+        pending = set(futures.keys())
+        while pending:
+            done, pending = wait(pending, timeout=CONTROL_POLL_S, return_when=FIRST_COMPLETED)
+            for future in done:
+                wid = futures[future]
+                try:
+                    latencies = future.result()
+                    all_drop_latencies.extend(latencies)
+                    log.info(
+                        "[worker-%d] finished: %d drop(s), max_lat=%.3fs",
+                        wid,
+                        len(latencies),
+                        max(latencies, default=0.0),
+                    )
+                except AssertionError as exc:
+                    log.error("[worker-%d] ASSERTION FAILURE: %s", wid, exc)
+                    if first_worker_error is None:
+                        first_worker_error = str(exc)
+                except Exception as exc:
+                    log.error("[worker-%d] UNEXPECTED EXCEPTION: %s", wid, exc)
+                    if first_worker_error is None:
+                        first_worker_error = f"worker-{wid} raised: {exc}"
+
+            if pending:
+                stall_reason = ctrl.check_staleness() or _check_drop_stalls(supervisor)
+                if stall_reason:
+                    log.error("STALL DETECTED: %s", stall_reason)
+                    if first_worker_error is None:
+                        first_worker_error = stall_reason
+                    stalled = True
+                    supervisor["stop"].set()
+                    released = _release_all_pins(supervisor)
+                    log.warning("Released %d active pin session(s) after stall detection.", released)
+                    done_after_release, pending = wait(pending, timeout=5.0)
+                    for future in done_after_release:
+                        try:
+                            all_drop_latencies.extend(future.result())
+                        except Exception as exc:
+                            log.error("[worker-%d] failed while unwinding: %s", futures[future], exc)
+                    for future in pending:
+                        future.cancel()
+                    break
+    finally:
+        pool.shutdown(wait=not stalled, cancel_futures=stalled)
 
     total_time = time.monotonic() - t_start
     log.info("Phase 2: all workers finished in %.2fs.", total_time)
 
     # Phase 3: stop the control thread and collect its findings.
     log.info("Phase 3: stopping control thread...")
-    ctrl.stop()
+    ctrl.stop(join_timeout=1.0 if stalled else CONTROL_MAX_LATENCY_S * 2)
     if ctrl.failures:
         for msg in ctrl.failures:
             log.error("Control failure: %s", msg)
@@ -523,12 +621,19 @@ def main() -> None:
         first_worker_error = stale
     log.info("Phase 3: control thread stopped.")
 
-    # Phase 4: convergence — wait for every tenant_* husk to drain.
-    log.info(
-        "Phase 4: polling SHOW DATABASES for convergence (timeout=%ds)...",
-        int(CONVERGENCE_TIMEOUT_S),
-    )
-    _wait_for_convergence(endpoint, username, password, ssl)  # sys.exit on timeout
+    expected_ops = args.worker_count * args.repetition_count
+    if first_worker_error is None and len(all_drop_latencies) != expected_ops:
+        first_worker_error = (
+            f"expected {expected_ops} completed DROP FORCE operations, got {len(all_drop_latencies)}"
+        )
+
+    # Phase 4: convergence — wait for every tenant_* husk to drain unless aborted by a stall.
+    if not stalled:
+        log.info(
+            "Phase 4: polling SHOW DATABASES for convergence (timeout=%ds)...",
+            int(CONVERGENCE_TIMEOUT_S),
+        )
+        _wait_for_convergence(endpoint, username, password, ssl)  # sys.exit on timeout
 
     # Record summary metrics.
     output_data.add_measurement("total_time", round(total_time, 3))

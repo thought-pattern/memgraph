@@ -108,12 +108,17 @@ def test_correctness_with_limit(memgraph):
 
 
 def test_correctness_equality_skip(memgraph):
-    """Equality on first column, ORDER BY second -- elimination fires via equality-pinned skip."""
+    """Equality on first column with non-null suffix, ORDER BY second -- elimination fires via equality-pinned skip."""
     memgraph.execute("CREATE INDEX ON :L(a, b);")
     memgraph.execute("UNWIND [3, 1, 4, 1, 5] AS b CREATE (:L {a: 10, b: b})")
     memgraph.execute("CREATE (:L {a: 20, b: 0})")
 
-    results = list(memgraph.execute_and_fetch("MATCH (n:L) WHERE n.a = 10 RETURN n ORDER BY n.b"))
+    query = "MATCH (n:L) WHERE n.a = 10 AND n.b IS NOT NULL RETURN n ORDER BY n.b"
+    plan = get_plan(memgraph, query)
+    assert any("ScanAllByLabelProperties" in step for step in plan), f"Expected index scan in plan: {plan}"
+    assert not any("OrderBy" in step for step in plan), f"OrderBy should be eliminated in plan: {plan}"
+
+    results = list(memgraph.execute_and_fetch(query))
     values = [r["n"]._properties["b"] for r in results]
     assert values == [1, 1, 3, 4, 5]
 

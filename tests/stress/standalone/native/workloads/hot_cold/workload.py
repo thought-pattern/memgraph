@@ -195,12 +195,12 @@ def _writer_worker(
                     if is_transient(exc):
                         time.sleep(RETRY_SLEEP)
                         continue
-                    # Non-transient client error — log and skip this op.
+                    # Non-transient client error — log and propagate to worker result collector.
                     print(
                         f"  [writer-{worker_id}] non-transient error on {tenant}: {exc}",
                         flush=True,
                     )
-                    break
+                    raise
                 except ServiceUnavailable:
                     # Server gone — propagate up so the test catches it.
                     raise
@@ -212,7 +212,7 @@ def _writer_worker(
                         f"  [writer-{worker_id}] unexpected error on {tenant}: {exc}",
                         flush=True,
                     )
-                    break
+                    raise
 
             if committed:
                 local_counts[tenant] += 1
@@ -634,16 +634,17 @@ def main() -> None:
     # the churn window never exercised the state machine and the test is
     # vacuously green — that is a harness bug, not a PASS.
     print("\n==> Phase 6: non-vacuity check", flush=True)
-    print(f"    suspends_ok : {suspends_ok}", flush=True)
-    print(f"    resumes_ok  : {resumes_ok}", flush=True)
-    if suspends_ok == 0 or resumes_ok == 0:
+    print(f"    suspends_ok     : {suspends_ok}", flush=True)
+    print(f"    resumes_ok      : {resumes_ok}", flush=True)
+    print(f"    committed_nodes : {total_expected}", flush=True)
+    if suspends_ok == 0 or resumes_ok == 0 or total_expected == 0:
         sys.exit(
             f"FAIL: non-vacuity check failed — "
-            f"suspends_ok={suspends_ok} resumes_ok={resumes_ok}. "
-            "The churn window did not exercise both SUSPEND and RESUME. "
+            f"suspends_ok={suspends_ok} resumes_ok={resumes_ok} committed_nodes={total_expected}. "
+            "The churn window must exercise SUSPEND, RESUME, and at least one committed write. "
             "Increase --duration-sec or --num-tenants and re-run."
         )
-    print("  non-vacuity: OK (both SUSPEND and RESUME fired at least once)", flush=True)
+    print("  non-vacuity: OK (SUSPEND, RESUME, and committed writes all fired at least once)", flush=True)
 
     # Final verdict.
     print("\n" + "=" * 60, flush=True)

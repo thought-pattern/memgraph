@@ -130,7 +130,7 @@ def test_ScanAllByPointWithinbbox_used_implicit_true(memgraph):
 
     assert EXPECTED_PLAN_WITHINBBOX_WITH == actual_explain
 
-    memgraph.execute("DROP POINT INDEX ON :Node(id);")
+    memgraph.execute("DROP POINT INDEX ON :Node(point);")
 
 
 def test_ScanAllByPointWithinbbox_used_implicit_false(memgraph):
@@ -145,7 +145,7 @@ def test_ScanAllByPointWithinbbox_used_implicit_false(memgraph):
 
     assert EXPECTED_PLAN_WITHINBBOX_WITH == actual_explain
 
-    memgraph.execute("DROP POINT INDEX ON :Node(id);")
+    memgraph.execute("DROP POINT INDEX ON :Node(point);")
 
 
 def test_ScanAllByPointWithinbboxNoWith1(memgraph):
@@ -160,7 +160,7 @@ def test_ScanAllByPointWithinbboxNoWith1(memgraph):
 
     assert EXPECTED_PLAN_WITHINBBOX_NO_WITH == actual_explain
 
-    memgraph.execute("DROP POINT INDEX ON :Node(id);")
+    memgraph.execute("DROP POINT INDEX ON :Node(point);")
 
 
 def test_ScanAllByPointWithinbboxNoWith2(memgraph):
@@ -175,7 +175,7 @@ def test_ScanAllByPointWithinbboxNoWith2(memgraph):
 
     assert EXPECTED_PLAN_WITHINBBOX_NO_WITH == actual_explain
 
-    memgraph.execute("DROP POINT INDEX ON :Node(id);")
+    memgraph.execute("DROP POINT INDEX ON :Node(point);")
 
 
 def test_ScanAllByPointWithinbboxNoWith3(memgraph):
@@ -190,7 +190,7 @@ def test_ScanAllByPointWithinbboxNoWith3(memgraph):
 
     assert EXPECTED_PLAN_WITHINBBOX_NO_WITH == actual_explain
 
-    memgraph.execute("DROP POINT INDEX ON :Node(id);")
+    memgraph.execute("DROP POINT INDEX ON :Node(point);")
 
 
 def test_ScanAllByPointWithinbboxNoWith4(memgraph):
@@ -205,7 +205,7 @@ def test_ScanAllByPointWithinbboxNoWith4(memgraph):
 
     assert EXPECTED_PLAN_WITHINBBOX_NO_WITH == actual_explain
 
-    memgraph.execute("DROP POINT INDEX ON :Node(id);")
+    memgraph.execute("DROP POINT INDEX ON :Node(point);")
 
 
 if __name__ == "__main__":

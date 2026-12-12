@@ -76,10 +76,20 @@ def unpack_gz_and_move_file(input_path, output_path):
     os.rename(input_path, output_path)
 
 
-def unpack_gz(input_path: Path):
+def unpack_gz(input_path: Path, keep: bool = False):
     if input_path.suffix == ".gz":
-        subprocess.run(["gzip", "-d", input_path], capture_output=True, check=True)
-        input_path = input_path.with_suffix("")
+        output_path = input_path.with_suffix("")
+        tmp_path = output_path.with_name(output_path.name + ".tmp")
+        try:
+            with tmp_path.open("wb") as out_f:
+                subprocess.run(["gzip", "-dc", str(input_path)], stdout=out_f, stderr=subprocess.PIPE, check=True)
+            os.replace(tmp_path, output_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        if not keep:
+            input_path.unlink()
+        input_path = output_path
     return input_path
 
 
@@ -211,7 +221,7 @@ def filter_workloads(available_workloads: dict, benchmark_context: BenchmarkCont
     patterns = []
     for target_workload in benchmark_context.benchmark_target_workload:
         pattern = target_workload.split("/")
-        if len(pattern) > 5 or len(pattern) == 0:
+        if len(pattern) > 4 or len(pattern) == 0:
             raise Exception("Invalid benchmark description '" + target_workload + "'!")
         pattern.extend(["", "*", "*"][len(pattern) - 1 :])
         patterns.append(pattern)

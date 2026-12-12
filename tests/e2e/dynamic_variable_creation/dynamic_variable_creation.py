@@ -81,22 +81,22 @@ def test_create_multiple_dynamic_labels_on_node_with_variable(memgraph):
 def test_match_dynamic_variable_relationship_error(memgraph):
     query = """
     WITH {name: 'TYPE'} as d
-    MATCH ()-[:d.name]->()
+    MATCH (n)-[:d.name]->()
     RETURN n;
     """
 
-    with pytest.raises(GQLAlchemyDatabaseError):
+    with pytest.raises(GQLAlchemyDatabaseError, match="expressions with edge types only with CREATE"):
         memgraph.execute(query)
 
 
 def test_merge_dynamic_variable_relationship_error(memgraph):
     query = """
     WITH {name: 'TYPE'} as d
-    MERGE ()-[:d.name]->()
+    MERGE (n)-[:d.name]->()
     RETURN n;
     """
 
-    with pytest.raises(GQLAlchemyDatabaseError):
+    with pytest.raises(GQLAlchemyDatabaseError, match="expressions with edge types only with CREATE"):
         memgraph.execute(query)
 
 

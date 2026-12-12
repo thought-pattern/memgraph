@@ -130,7 +130,13 @@ def run_workload(committed_count: multiprocessing.Value) -> None:
 
     all_node_ids = list(range(1, NUM_NODES + 1))
     batches = [all_node_ids[i : i + BATCH_SIZE] for i in range(0, NUM_NODES, BATCH_SIZE)]
-    tasks = [(batch, random.random() < ABORT_PROBABILITY) for batch in batches]
+    should_aborts = [random.random() < ABORT_PROBABILITY for _ in batches]
+    if len(batches) >= 2 and 0.0 < ABORT_PROBABILITY < 1.0:
+        if not any(should_aborts):
+            should_aborts[random.randrange(len(should_aborts))] = True
+        elif all(should_aborts):
+            should_aborts[random.randrange(len(should_aborts))] = False
+    tasks = list(zip(batches, should_aborts))
 
     aborted_batches = sum(1 for _, should_abort in tasks if should_abort)
     committed_batches = len(tasks) - aborted_batches
