@@ -19,7 +19,6 @@ from memgraph_utils import *
 from neo4j import GraphDatabase, Query
 from neo4j.exceptions import ClientError, TransientError
 
-
 EXPECTED_LOG_COUNTS = {
     """'SHOW TRANSACTIONS' - {num:123, str:"aha", ver:"session"}""": 2,
     """'MATCH (n) RETURN n LIMIT 1' - {num:456, str:"oho", ver:"transaction"}""": 1,

@@ -3,7 +3,6 @@ import sys
 import common
 import pytest
 
-
 EDGE_1 = (("label1",), "edgeType1", ("label2",))
 EDGE_2 = (("label1",), "edgeType2", ("label3",))
 EDGE_3 = (("label1",), "edgeType2", ("label1", "label3"))
